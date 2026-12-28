@@ -1,7 +1,9 @@
-Core 0.1.0 Alpha 2
+Core 0.1.0 Alpha 3
 
-This early Windows build is for private testing. Close any running Core session first. Back up your existing Core folder in %LOCALAPPDATA% before trying this build.
+This early Windows build is for testing. Close any running Core session first. Back up your existing Core folder in %LOCALAPPDATA% before trying this build.
 
 Setup installs the desktop app, its local service and an isolated Python worker for this Windows account. Model files and the inference engine are separate. Start your trusted local model server and open Settings > Models to connect.
 
 Core uses your existing local profile. Chats and backups are stored in plaintext. Uninstalling removes the application and leaves your profile and models in place.
+
+From this version on, Core can check GitHub for updates and download them. It asks before doing so the first time.

@@ -1,13 +1,16 @@
-#define Version "0.1.0-alpha.2"
+; Build.ps1 passes the version from desktop\Cargo.toml.
+#ifndef Version
+  #error Run Build.ps1
+#endif
 [Setup]
 AppId={{1B3B3444-3F7F-4161-9117-2B59367DE677}
 AppName=Core
 AppVersion={#Version}
-AppVerName=Core 0.1.0 Alpha 2
+AppVerName=Core {#Version}
 AppPublisher=Core
 AppSupportURL=https://github.com/jeremymhayes/Core/issues
 AppUpdatesURL=https://github.com/jeremymhayes/Core/releases
-VersionInfoVersion=0.1.0.2
+VersionInfoVersion={#FileVersion}
 VersionInfoDescription=Core Alpha Setup
 VersionInfoProductName=Core
 ArchitecturesAllowed=x64compatible
@@ -21,7 +24,7 @@ WizardStyle=modern
 SetupIconFile=..\desktop\Core.ico
 UninstallDisplayIcon={app}\Core.exe
 OutputDir={#Dest}
-OutputBaseFilename=Core-Setup-0.1.0-alpha.2-x64
+OutputBaseFilename=Core-Setup-{#Version}-x64
 Compression=lzma2/fast
 SolidCompression=yes
 CloseApplications=yes
@@ -37,4 +40,10 @@ Name: "{userprograms}\Core"; Filename: "{app}\Core.exe"; WorkingDir: "{app}"
 Name: "{userdesktop}\Core"; Filename: "{app}\Core.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 [Run]
 Filename: "{app}\Core.exe"; Description: "Open Core"; Flags: nowait postinstall skipifsilent
-
+; The in-app updater runs Setup silently and asks for Core to be reopened.
+Filename: "{app}\Core.exe"; WorkingDir: "{app}"; Flags: nowait; Check: Relaunch
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;

@@ -1,6 +1,6 @@
 [package]
 name = "core-desktop"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 rust-version = "1.89"
 description = "Core local AI desktop"
@@ -8,14 +8,17 @@ description = "Core local AI desktop"
 [features]
 default = ["gpu-renderer"]
 gpu-renderer = ["iced/wgpu"]
+# Test builds only: reads CORE_UPDATE_URL so a local server can stand in for GitHub.
+update-test = []
 
 [dependencies]
 async-stream = "=0.3.6"
 futures-util = "=0.3.34"
 iced = { version = "=0.14.0", default-features = false, features = ["advanced", "highlighter", "markdown", "tiny-skia", "tokio", "wayland", "x11"] }
-reqwest = { version = "=0.13.5", default-features = false, features = ["json", "stream"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "native-tls", "stream"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+sha2 = "=0.10.9"
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["macros", "time"] }
 tracing = "=0.1.44"

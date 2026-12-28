@@ -8,20 +8,22 @@
 
 Chat with a local model, bring documents into the conversation, and review code alongside the checks that ran.
 
-[Download Core Alpha 1](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.1/Core-Setup-0.1.0-alpha.1-x64.exe) · [Setup guide](docs/SETUP.md) · [Benchmarks](docs/BENCHMARKS.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
+[Download Core Alpha 3](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.3/Core-Setup-0.1.0-alpha.3-x64.exe) · [Setup guide](docs/SETUP.md) · [Benchmarks](docs/BENCHMARKS.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
 
 </div>
 
 ![Core in dark mode with the chat composer, projects and local tasks](docs/images/home.png)
 
-> **Private alpha · Windows x64**  
+> **Alpha · Windows x64**  
 > This build is unsigned. Back up your profile before upgrading. The installer includes the app, its local service and an isolated Python worker. Inference requires a separate local model server. No weights are included.
 
 ## Try it
 
-1. Download the [setup executable and checksums](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.1). Run the installer under your normal Windows account.
+1. Download the [setup executable and checksums](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.3). Run the installer under your normal Windows account.
 2. Start your trusted local server. Open **Core → Settings → Models** and confirm the endpoint. The default is `http://127.0.0.1:8080/v1`.
 3. Open a new chat with **Ctrl+N**. Attach a short document with **Ctrl+O**, then ask Core to identify open questions and quote the relevant lines.
+
+Core then offers to keep itself up to date. It downloads new versions from GitHub in the background, and you choose when to restart. [How updates work](docs/SETUP.md#updates)
 
 ## Review the work
 

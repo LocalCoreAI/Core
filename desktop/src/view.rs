@@ -9,6 +9,7 @@ use iced::{
     },
 };
 
+use crate::update::State;
 use crate::{
     app::{
         COMPOSER, CoreApp, Message, Presented, SEARCH_HISTORY, SELECT_TEXT, SetupTab, TRANSCRIPT,
@@ -108,33 +109,33 @@ impl Skin {
         let rgb = Color::from_rgb8;
         if light {
             return Self {
-                base: rgb(247, 249, 249),
-                panel: rgb(235, 240, 240),
+                base: rgb(247, 247, 245),
+                panel: rgb(238, 238, 235),
                 surface: Color::WHITE,
-                hover: rgb(220, 232, 231),
-                line: rgb(103, 120, 122),
-                ink: rgb(17, 28, 31),
-                muted: rgb(51, 69, 74),
-                accent: rgb(0, 87, 78),
+                hover: rgb(230, 230, 226),
+                line: rgb(208, 208, 203),
+                ink: rgb(23, 23, 22),
+                muted: rgb(82, 82, 79),
+                accent: rgb(23, 23, 22),
                 accent_ink: Color::WHITE,
-                accent_bg: rgb(208, 235, 228),
-                good: rgb(0, 93, 67),
-                bad: rgb(148, 30, 45),
+                accent_bg: rgb(214, 214, 209),
+                good: rgb(18, 95, 52),
+                bad: rgb(158, 38, 31),
             };
         }
         Self {
-            base: rgb(21, 22, 24),
-            panel: rgb(14, 15, 17),
-            surface: rgb(34, 36, 39),
-            hover: rgb(49, 54, 58),
-            line: rgb(129, 137, 144),
-            ink: rgb(247, 248, 249),
-            muted: rgb(188, 198, 203),
-            accent: rgb(151, 232, 209),
-            accent_ink: rgb(10, 32, 27),
-            accent_bg: rgb(33, 65, 61),
-            good: rgb(143, 226, 174),
-            bad: rgb(255, 164, 163),
+            base: rgb(20, 20, 21),
+            panel: rgb(13, 13, 14),
+            surface: rgb(33, 33, 35),
+            hover: rgb(44, 44, 46),
+            line: rgb(60, 60, 63),
+            ink: rgb(243, 243, 241),
+            muted: rgb(178, 178, 174),
+            accent: rgb(243, 243, 241),
+            accent_ink: rgb(13, 13, 14),
+            accent_bg: rgb(62, 62, 65),
+            good: rgb(134, 207, 158),
+            bad: rgb(245, 152, 144),
         }
     }
 }
@@ -144,7 +145,8 @@ pub fn theme(light: bool) -> Theme {
     Theme::custom(
         if light { "Core Light" } else { "Core Dark" },
         iced::theme::Palette {
-            background: skin.base,
+            // Iced derives scrollbars from this and exaggerates any tint, so keep it grey.
+            background: Color::from_rgb(skin.base.g, skin.base.g, skin.base.g),
             text: skin.ink,
             primary: skin.accent,
             success: skin.good,
@@ -165,7 +167,7 @@ enum ButtonLook {
 fn styled(skin: Skin, look: ButtonLook, state: button::Status) -> button::Style {
     let (mut background, mut foreground, border_color) = match look {
         ButtonLook::Quiet => (None, skin.muted, Color::TRANSPARENT),
-        ButtonLook::Line => (Some(skin.surface), skin.ink, skin.line),
+        ButtonLook::Line => (Some(skin.hover), skin.ink, Color::TRANSPARENT),
         ButtonLook::Selected => (Some(skin.accent_bg), skin.accent, Color::TRANSPARENT),
         ButtonLook::Primary => (Some(skin.accent), skin.accent_ink, Color::TRANSPARENT),
     };
@@ -173,6 +175,7 @@ fn styled(skin: Skin, look: ButtonLook, state: button::Status) -> button::Style 
         match look {
             ButtonLook::Primary => background = Some(skin.accent.scale_alpha(0.86)),
             ButtonLook::Selected => background = Some(skin.hover),
+            ButtonLook::Line => background = Some(skin.line),
             _ => {
                 background = Some(skin.hover);
                 foreground = skin.ink;
@@ -242,7 +245,7 @@ fn panel(skin: Skin, color: Color, radius: f32) -> container::Style {
         background: Some(color.into()),
         border: border::rounded(radius)
             .width(1)
-            .color(skin.line.scale_alpha(0.34)),
+            .color(skin.line.scale_alpha(0.7)),
         ..container::Style::default()
     }
 }
@@ -342,7 +345,7 @@ fn divider(skin: Skin) -> Element<'static, Message> {
     container(Space::new().height(1))
         .width(Fill)
         .style(move |_| container::Style {
-            background: Some(skin.line.scale_alpha(0.32).into()),
+            background: Some(skin.line.scale_alpha(0.7).into()),
             ..Default::default()
         })
         .into()
@@ -414,15 +417,12 @@ pub fn render(app: &CoreApp) -> Element<'_, Message> {
         .style(|_| flat(Color::BLACK.scale_alpha(0.53), 0.));
         body = iced::widget::stack![body, iced::widget::opaque(overlay)].into();
     }
-    if !app.chrome {
-        return body;
-    }
     let skin = Skin::new(app.light());
     if let Some(key) = app.review_key
         && let Some(answer) = app.transcript.last().map(|t| &t.turn)
         && let Some(run) = answer.tool_runs.iter().find(|r| r.approval == Some(key))
     {
-        return container(
+        body = container(
             column![
                 row![
                     text("Review operation")
@@ -483,6 +483,9 @@ pub fn render(app: &CoreApp) -> Element<'_, Message> {
         .height(Fill)
         .padding(24)
         .into();
+    }
+    if !app.chrome {
+        return body;
     }
     let chrome_button = |symbol, label, action| {
         hint(
@@ -622,10 +625,10 @@ fn project_editor(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         subtitle("Project name",skin),
         input(skin,"Name",&app.project_name).id("project-name").on_input(Message::ProjectName).on_submit(Message::SaveProject),
         subtitle("Instructions for every chat in this project (optional)",skin),
-text_editor(&app.instructions).placeholder("Add conventions, constraints or goals…").height(105).padding(12).on_action(Message::Instructions).style(move |_,status|text_editor::Style{background:skin.base.into(),border:border::rounded(10).width(1).color(if matches!(status,text_editor::Status::Focused{..}){skin.accent}else{skin.line}),placeholder:skin.muted,value:skin.ink,selection:skin.accent_bg}),
+text_editor(&app.instructions).placeholder("Add conventions, constraints or goals…").height(105).padding(12).on_action(Message::Instructions).style(move |_,status|text_editor::Style{background:skin.surface.into(),border:border::rounded(10).width(1).color(if matches!(status,text_editor::Status::Focused{..}){skin.accent}else{skin.line}),placeholder:skin.muted,value:skin.ink,selection:skin.accent_bg}),
         divider(skin),text("Project access").font(semibold()),
 subtitle("Inherit follows global permissions, including any approval prompts. It grants nothing new. Block always denies access here. Alt+1–6 toggles each row.",skin)
-    ].spacing(10).padding([8,16]);
+    ].spacing(10).padding(iced::Padding::ZERO.right(16));
     for k in crate::app::PROJECT_ACCESS {
         let blocked = app.denied.iter().any(|x| x == k);
         fields = fields.push(
@@ -664,42 +667,38 @@ subtitle("Inherit follows global permissions, including any approval prompts. It
         );
     }
     container(
-        container(
-            scrollable(
-                column![
-                    text(if editing {
-                        "Edit project"
+        column![
+            text(if editing {
+                "Edit project"
+            } else {
+                "New project"
+            })
+            .font(semibold())
+            .size(24),
+            scrollable(fields).width(Fill).height(Fill),
+            app.error.as_ref().map(|e| text(e).size(14).color(skin.bad)),
+            row![
+                Space::new().width(Fill),
+                action("Cancel", Some(Message::Escape), skin, ButtonLook::Quiet),
+                action(
+                    if editing {
+                        "Save changes"
                     } else {
-                        "New project"
-                    })
-                    .font(semibold())
-                    .size(24),
-                    container(fields).style(move |_| panel(skin, skin.surface, 16.)),
-                    app.error.as_ref().map(|e| text(e).size(14).color(skin.bad)),
-                    row![
-                        Space::new().width(Fill),
-                        action("Cancel", Some(Message::Escape), skin, ButtonLook::Quiet),
-                        action(
-                            if editing {
-                                "Save changes"
-                            } else {
-                                "Create project"
-                            },
-                            (editable && !app.project_name.trim().is_empty())
-                                .then_some(Message::SaveProject),
-                            skin,
-                            ButtonLook::Primary
-                        )
-                    ]
-                    .align_y(Alignment::Center)
-                ]
-                .spacing(12)
-                .width(Fill),
-            )
-            .width(Fill)
-            .height(Fill),
-        )
-        .max_width(900),
+                        "Create project"
+                    },
+                    (editable && !app.project_name.trim().is_empty())
+                        .then_some(Message::SaveProject),
+                    skin,
+                    ButtonLook::Primary
+                )
+            ]
+            .spacing(8)
+            .padding(iced::Padding::ZERO.right(16))
+            .align_y(Alignment::Center)
+        ]
+        .spacing(12)
+        .max_width(640)
+        .height(Fill),
     )
     .center_x(Fill)
     .height(Fill)
@@ -752,6 +751,7 @@ fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column
         app.selected
     };
     let mut any = false;
+    let today = crate::day::today();
     for pinned in [true, false] {
         let mut group = String::new();
         for item in app.conversations.iter().filter(|c| {
@@ -763,16 +763,16 @@ fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column
                     || app.hits.contains_key(&c.id))
         }) {
             let date = if pinned {
-                "Pinned"
+                "Pinned".into()
             } else {
-                item.updated_at.get(..10).unwrap_or("Recents")
+                crate::day::heading(&item.updated_at, today).unwrap_or_else(|| "Recents".into())
             };
             if date != group {
                 history = history.push(
-                    container(text(date).size(13).font(semibold()).color(skin.muted))
+                    container(text(date.clone()).size(13).font(semibold()).color(skin.muted))
                         .padding([11, 12]),
                 );
-                group = date.to_owned();
+                group = date;
                 any = true;
             }
             let selected = first == Some(item.id);
@@ -854,7 +854,6 @@ fn nav<'a>(
     selected: bool,
 ) -> Element<'a, Message> {
     let title: Cow<'a, str> = name.into();
-    let primary = title == "New chat";
     button(
         row![
             icon(glyph, 17.),
@@ -870,16 +869,14 @@ fn nav<'a>(
     .style(move |_, s| {
         let mut style = styled(
             skin,
-            if primary {
-                ButtonLook::Primary
-            } else if selected {
+            if selected {
                 ButtonLook::Selected
             } else {
                 ButtonLook::Quiet
             },
             s,
         );
-        if !primary && s != button::Status::Disabled {
+        if s != button::Status::Disabled {
             style.text_color = skin.ink;
         }
         style.border = border::rounded(11);
@@ -1640,7 +1637,7 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             && app.provider.as_ref().is_some_and(|p| p.online)
             && app.model().is_some();
         let mut name =
-            row![icon("\u{e950}", 16.).color(if ready { skin.good } else { skin.muted })]
+            row![icon("\u{e950}", 16.).color(if ready { skin.ink } else { skin.muted })]
                 .spacing(8)
                 .align_y(Alignment::Center);
         if app.width >= 740.0 {
@@ -1836,6 +1833,9 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .width(Fill),
         );
     }
+    if let Some(banner) = update_banner(app, skin) {
+        body = body.push(banner);
+    }
     if let Some(id) = app.selected
         && app.conversations.iter().any(|c| c.id == id && c.archived)
     {
@@ -1865,6 +1865,141 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .push(composer(app, skin, true))
             .into()
     }
+}
+
+/// Asks once on Home, then only speaks up when a verified update is waiting.
+fn update_banner(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
+    let (label, no, yes) = if !app.updatable || app.update_later {
+        return None;
+    } else if let State::Ready(offer) = &app.update {
+        (
+            format!("Core {} is ready to install.", offer.version),
+            action("Later", Some(Message::UpdateLater), skin, ButtonLook::Quiet),
+            action(
+                "Restart and update",
+                app.can_restart().then_some(Message::InstallUpdate),
+                skin,
+                ButtonLook::Line,
+            ),
+        )
+    } else if app.updates().is_none() && app.transcript.is_empty() {
+        (
+            "Let Core check GitHub for updates and download them?".into(),
+            action("No", Some(Message::Updates(false)), skin, ButtonLook::Quiet),
+            action(
+                "Turn on",
+                Some(Message::Updates(true)),
+                skin,
+                ButtonLook::Line,
+            ),
+        )
+    } else {
+        return None;
+    };
+    Some(
+        container(
+            container(
+                row![text(label).size(14).width(Fill), no, yes]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+            )
+            .width(Fill)
+            .padding([7, 10])
+            .style(move |_| panel(skin, skin.surface, 8.0)),
+        )
+        .padding([9, 16])
+        .width(Fill)
+        .into(),
+    )
+}
+
+fn update_settings(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
+    let mut body = column![text("Updates").size(19).font(semibold())].spacing(12);
+    if !app.updatable {
+        return body
+            .push(subtitle(
+                "This copy was not installed with Setup, so it cannot update itself.",
+                skin,
+            ))
+            .into();
+    }
+    body = body.push(
+        row![
+            column![
+                text("Automatic updates").size(16),
+                subtitle(
+                    "Checks GitHub when Core opens and every six hours, then downloads new versions. You choose when to restart. This also runs in Offline mode. GitHub sees your IP address and Core version. No chats or settings are sent.",
+                    skin
+                )
+            ]
+            .spacing(5)
+            .width(Fill),
+            iced::widget::toggler(app.updates() == Some(true))
+                .on_toggle(Message::Updates)
+                .size(21)
+        ]
+        .spacing(18)
+        .align_y(Alignment::Center),
+    );
+    let ready = matches!(app.update, State::Ready(_));
+    let (status, color) = match &app.update {
+        State::Idle => ("Not checked yet.".into(), skin.muted),
+        State::Checking => ("Checking GitHub…".into(), skin.muted),
+        State::Current => ("You have the latest version.".into(), skin.muted),
+        State::Downloading(offer) => (format!("Downloading Core {}…", offer.version), skin.muted),
+        State::Ready(offer) if app.can_restart() => (
+            format!("Core {} is downloaded and verified.", offer.version),
+            skin.ink,
+        ),
+        State::Ready(offer) => (
+            format!(
+                "Core {} is ready. Finish or stop the current work first.",
+                offer.version
+            ),
+            skin.ink,
+        ),
+        State::Failed(error) => (error.clone(), skin.bad),
+    };
+    let next = if ready {
+        action(
+            "Restart and update",
+            app.can_restart().then_some(Message::InstallUpdate),
+            skin,
+            ButtonLook::Primary,
+        )
+    } else {
+        action(
+            "Check now",
+            (!matches!(app.update, State::Checking | State::Downloading(_)))
+                .then_some(Message::CheckUpdate),
+            skin,
+            ButtonLook::Line,
+        )
+    };
+    body = body.push(
+        row![text(status).size(14).color(color).width(Fill), next]
+            .spacing(18)
+            .align_y(Alignment::Center),
+    );
+    if let State::Ready(offer) | State::Downloading(offer) = &app.update
+        && !offer.notes.trim().is_empty()
+    {
+        // Plain text: notes come from the network and need no links or images here.
+        let notes = offer.notes.replace("**", "").replace('`', "");
+        body = body.push(
+            container(
+                column![
+                    text(format!("What’s new in {}", offer.version)).font(semibold()),
+                    text(ellipsize(notes.trim(), 1500).to_string()).size(14)
+                ]
+                .spacing(8),
+            )
+            .padding(14)
+            .width(Fill)
+            .style(move |_| panel(skin, skin.surface, 10.)),
+        );
+    }
+    body.into()
 }
 
 fn core_mark(skin: Skin, scale: f32, progress: f32) -> Element<'static, Message> {
@@ -1966,7 +2101,7 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         suggestions = suggestions.push(
             button(
                 row![
-                    icon(symbol, 16.0).color(skin.accent),
+                    icon(symbol, 16.0).color(skin.muted),
                     text(label).size(14).color(skin.ink)
                 ]
                 .spacing(8)
@@ -1977,7 +2112,7 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .style(move |_, status| button::Style {
                 border: border::rounded(12)
                     .width(1)
-                    .color(skin.line.scale_alpha(0.36)),
+                    .color(skin.line.scale_alpha(0.7)),
                 ..styled(skin, ButtonLook::Quiet, status)
             }),
         );
@@ -3776,24 +3911,16 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             .width(Fill)
             .clip(true)
             .padding([16., GUTTER as f32])
-            .style(move |_| container::Style {
-                shadow: iced::Shadow {
-                    color: Color::BLACK.scale_alpha(if skin.base.r > 0.5 { 0.13 } else { 0.38 }),
-                    offset: iced::Vector::new(0., 7.),
-                    blur_radius: 24.,
-                },
-                ..flat(skin.surface, 28.)
-            });
+            // No shadow: the software renderer repaints it unclipped on every partial frame.
+            .style(move |_| flat(skin.surface, 28.));
     // Draw one outline after the editor has resolved keyboard focus for this frame.
     let outline = container(Space::new())
         .width(Fill)
         .height(Fill)
         .style(move |_| container::Style {
             border: border::rounded(28)
-                .width(if focused.get() { 2 } else { 1 })
+                .width(1)
                 .color(if focused.get() {
-                    skin.accent
-                } else if active {
                     skin.muted
                 } else {
                     skin.line
@@ -3911,10 +4038,24 @@ fn mono_theme_contrast() {
                 assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
             }
         }
-        for bg in [s.base, s.surface, s.panel, s.hover] {
-            let (a, b) = (luminance(s.line), luminance(bg));
-            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 3.0);
+        // WCAG 1.4.11 covers what identifies a control or its state. Labelled controls
+        // do not need an outline, so quiet edges are allowed and focus is held to 3:1.
+        for bg in [s.base, s.surface, s.panel, s.hover, s.line] {
+            for focus in [s.accent, s.muted] {
+                let (a, b) = (luminance(focus), luminance(bg));
+                assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 3.0);
+            }
         }
+        // Green is reserved for passed checks, so nothing else may share it.
+        assert!(s.accent != s.good && s.accent_bg != s.good);
+        let fill = |look, state| styled(s, look, state).background;
+        for look in [ButtonLook::Line, ButtonLook::Selected, ButtonLook::Primary] {
+            assert_ne!(fill(look, button::Status::Active), fill(look, button::Status::Hovered));
+        }
+        assert_ne!(
+            fill(ButtonLook::Line, button::Status::Active),
+            fill(ButtonLook::Selected, button::Status::Active)
+        );
         for (a, b) in [
             (s.accent_ink, s.accent),
             (s.accent, s.accent_bg),
@@ -3997,7 +4138,7 @@ pub fn matching_sections(query: &str) -> Vec<&'static str> {
             "Advanced",
             "context window chat cap allocation thinking limit budget agent calls rounds tokens",
         ),
-        ("About", "version licenses diagnostics"),
+        ("About", "version licenses diagnostics update upgrade release automatic"),
     ]
     .into_iter()
     .filter(|(name, keywords)| format!("{} {}", name.to_lowercase(), keywords).contains(&search))
@@ -4167,7 +4308,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .push(action("Open performance lab",app.settings_editable().then_some(Message::Lab("open")),skin,ButtonLook::Line));
         }
         if section == "About" {
-            metrics=metrics.push(subtitle("Core  ·  Windows  ·  0.1.0 Alpha 2  ·  Build A2.20261227.2",skin)).push(subtitle("Unsigned development build. Local data is stored in your Windows profile. Third-party notices are in the application folder.",skin));
+            metrics=metrics.push(subtitle(format!("Core {}  ·  Windows x64",crate::update::CURRENT),skin)).push(subtitle("Unsigned development build. Local data is stored in your Windows profile. Third-party notices are in the application folder.",skin)).push(divider(skin)).push(update_settings(app,skin));
         }
         if section == "Appearance" {
             let mut choices = row![].spacing(12);
@@ -4687,8 +4828,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             metrics = metrics.push(
                 text("Context & allocation")
                     .font(semibold())
-                    .size(19)
-                    .color(if context_match { skin.accent } else { skin.ink }),
+                    .size(19),
             );
             if context_match {
                 metrics=metrics.push(subtitle("Matching setting  ·  Chat cap limits this conversation within the loaded engine window.",skin)).push(limit_control(app,skin,TokenLimit::Context,settings.context_window));
@@ -4875,7 +5015,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 format!("Current session  ·  {}  ·  telemetry off",std::env::var("CORE_NETWORK").unwrap_or_else(|_|"offline".into())),
                 skin,
             ))
-            .push(subtitle("Next launch only. Offline keeps requests on this device. Approved web requests share queries or URLs with websites. Approved MCP calls send arguments to configured services. Changing this choice does not affect the current session.",skin));
+            .push(subtitle("Next launch only. Offline keeps requests on this device. Approved web requests share queries or URLs with websites. Approved MCP calls send arguments to configured services. Changing this choice does not affect the current session. Automatic updates are a separate choice in About.",skin));
         for (mode, label) in [
             ("offline", "Offline · loopback only"),
             ("local-first", "Local-first · web by approval"),
@@ -5670,9 +5810,8 @@ fn task_workspace<'a>(
                         if tab == "Changes" && source.lines().take(401).count() <= 400 {
                             let mut lines = column![].spacing(2);
                             for line in source.lines() {
-                                let color = if line.starts_with("@@") {
-                                    skin.accent
-                                } else if line.starts_with("--- ")
+                                let color = if line.starts_with("@@")
+                                    || line.starts_with("--- ")
                                     || line.starts_with("+++ ")
                                     || line.starts_with("\\ ")
                                 {

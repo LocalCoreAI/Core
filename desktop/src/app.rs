@@ -9,6 +9,7 @@ use iced::{
 };
 use uuid::Uuid;
 
+use crate::update;
 use crate::{
     bridge::{Bridge, Change, DEFAULT_URL, Snapshot},
     domain::{
@@ -107,6 +108,9 @@ struct Preferences {
     network_mode: Option<String>,
     #[serde(default)]
     appearance: u8,
+    /// None until the person has answered. Nothing is contacted before that.
+    #[serde(default)]
+    updates: Option<bool>,
     #[serde(default)]
     neutral: bool,
     #[serde(default)]
@@ -152,6 +156,9 @@ impl Preferences {
 }
 
 pub struct CoreApp {
+    pub update: update::State,
+    pub updatable: bool,
+    pub update_later: bool,
     pub profile_page: bool,
     pub search_open: bool,
     pub projects_open: bool,
@@ -386,6 +393,12 @@ pub enum Message {
     Step(i32),
     Choose(usize),
     Preferences(&'static str),
+    Updates(bool),
+    CheckUpdate,
+    UpdateChecked(Result<Option<update::Offer>, String>),
+    UpdateReady(Result<update::Offer, String>),
+    UpdateLater,
+    InstallUpdate,
     SearchHistory,
     SearchDue(u64),
     Found(u64, Result<HashMap<Uuid, crate::domain::SearchHit>, String>),
@@ -524,6 +537,9 @@ impl CoreApp {
         let now = Instant::now();
         let visible = preferences.sidebar_visible;
         let mut state = Self {
+            update: Default::default(),
+            updatable: !cfg!(test) && update::installed(),
+            update_later: false,
             profile_page: false,
             search_open: false,
             projects_open: false,
@@ -670,7 +686,17 @@ impl CoreApp {
             epoch: 0,
             active: None,
         };
-        let start = state.connect();
+        let mut start = state.connect();
+        if state.updatable {
+            match update::finish() {
+                Some(Ok(())) => state.flash("Core was updated"),
+                Some(Err(error)) => state.update = update::State::Failed(error),
+                None => {}
+            }
+            if state.updates() == Some(true) {
+                start = Task::batch([start, state.handle(Message::CheckUpdate)]);
+            }
+        }
         (state, start)
     }
 
@@ -690,6 +716,11 @@ impl CoreApp {
                 },
             ))
             .map(|_| Message::Pulse),
+            if self.updatable && self.updates() == Some(true) {
+                iced::time::every(Duration::from_secs(6 * 60 * 60)).map(|_| Message::CheckUpdate)
+            } else {
+                Subscription::none()
+            },
             if !self.reduced()
                 && (self.sidebar_motion.is_animating(self.now)
                     || self.source_motion.is_animating(self.now)
@@ -843,7 +874,13 @@ impl CoreApp {
             ("Models and connection", Preferences("Models")),
             ("Agents and permissions", Preferences("Agents & tools")),
             ("Last reply details", ToggleInspector),
+            ("Updates and version", Preferences("About")),
         ];
+        if matches!(self.update, update::State::Ready(_)) && self.can_restart() {
+            list.insert(0, ("Restart and update", InstallUpdate));
+        } else if self.updatable {
+            list.push(("Check for updates", CheckUpdate));
+        }
         if self.settings_editable() {
             list.splice(
                 0..0,
@@ -1044,6 +1081,18 @@ impl CoreApp {
     }
     pub fn reduced(&self) -> bool {
         self.preferences.reduce_motion
+    }
+
+    pub fn updates(&self) -> Option<bool> {
+        self.preferences.updates
+    }
+
+    /// Setup has to close Core, so it waits for work that would be lost.
+    pub fn can_restart(&self) -> bool {
+        !self.busy()
+            && !self.saving
+            && self.lab.state != "running"
+            && !self.task_rows.iter().any(|r| r.state == "running")
     }
 
     fn save_preferences(&mut self) {
@@ -2939,6 +2988,48 @@ impl CoreApp {
                     self.notice_until = None;
                 }
             }
+            Message::Updates(on) => {
+                self.preferences.updates = Some(on);
+                self.save_preferences();
+                if on {
+                    return self.handle(Message::CheckUpdate);
+                }
+            }
+            Message::CheckUpdate
+                if self.updatable
+                    && !matches!(
+                        self.update,
+                        update::State::Checking
+                            | update::State::Downloading(_)
+                            | update::State::Ready(_)
+                    ) =>
+            {
+                self.update = update::State::Checking;
+                return Task::perform(update::check(), Message::UpdateChecked);
+            }
+            Message::UpdateChecked(result) => match result {
+                Ok(Some(offer)) => {
+                    self.update = update::State::Downloading(offer.clone());
+                    return Task::perform(update::download(offer), Message::UpdateReady);
+                }
+                Ok(None) => self.update = update::State::Current,
+                Err(error) => self.update = update::State::Failed(error),
+            },
+            Message::UpdateReady(result) => {
+                self.update = match result {
+                    Ok(offer) => update::State::Ready(offer),
+                    Err(error) => update::State::Failed(error),
+                };
+            }
+            Message::UpdateLater => self.update_later = true,
+            Message::InstallUpdate if self.can_restart() => {
+                if let update::State::Ready(offer) = &self.update {
+                    match update::request(offer) {
+                        Ok(()) => return self.handle(Message::Quit),
+                        Err(error) => self.update = update::State::Failed(error),
+                    }
+                }
+            }
             Message::SetTheme(value) if value <= 2 => {
                 self.preferences.appearance = value;
                 self.save_preferences();
@@ -3616,6 +3707,11 @@ mod tests {
             ("failure", 1000, 660, 1.),
             ("commands", 980, 700, 1.),
             ("home", 1190, 770, 1.),
+            ("update-ask", 1190, 770, 1.),
+            ("update-ready", 1000, 700, 1.),
+            ("update-small", 520, 600, 1.),
+            ("about", 1100, 760, 1.),
+            ("about-off", 900, 640, 1.),
             ("tasks", 1100, 720, 1.),
             ("archive", 920, 680, 1.),
             ("plus", 1190, 770, 1.),
@@ -3656,6 +3752,16 @@ mod tests {
                 0
             };
             app.preferences.name = "Alex".into();
+            if scene.starts_with("update") || scene.starts_with("about") {
+                app.updatable = true;
+                if scene != "update-ask" {
+                    app.preferences.updates = Some(scene != "about-off");
+                    app.update = update::State::Ready(update::Offer::sample());
+                }
+                if scene == "about-off" {
+                    app.update = update::State::Failed("The release page is not available to the public.".into());
+                }
+            }
             if scene == "typing" {
                 app.composer = text_editor::Content::with_text(
                     "Help me organize the notes from today's planning meeting.",
@@ -3699,6 +3805,10 @@ mod tests {
             } else {
                 "Appearance"
             };
+            if scene.starts_with("about") {
+                app.inspector_open = true;
+                app.settings_section = "About";
+            }
             app.project_form = matches!(scene, "project" | "light-project");
             if app.project_form {
                 app.project_name = "Study".into();
@@ -4026,6 +4136,30 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn updates_need_consent_and_never_interrupt_work() {
+        let (mut app, _) = CoreApp::boot();
+        assert_eq!(app.updates(), None, "asked, never assumed");
+        let _ = app.update(Message::CheckUpdate);
+        assert!(matches!(app.update, update::State::Idle), "unpacked copies never check");
+        app.updatable = true;
+        let _ = app.update(Message::CheckUpdate);
+        assert!(matches!(app.update, update::State::Checking));
+        let offer = update::Offer::sample();
+        let _ = app.update(Message::UpdateChecked(Ok(Some(offer.clone()))));
+        assert!(matches!(app.update, update::State::Downloading(_)));
+        let _ = app.update(Message::UpdateReady(Ok(offer)));
+        let _ = app.update(Message::CheckUpdate);
+        assert!(matches!(app.update, update::State::Ready(_)), "a timer keeps the finished download");
+        assert!(app.can_restart());
+        app.lab.state = "running".into();
+        assert!(!app.can_restart());
+        let _ = app.update(Message::InstallUpdate);
+        assert!(matches!(app.update, update::State::Ready(_)));
+        let _ = app.update(Message::UpdateReady(Err("No".into())));
+        assert!(matches!(app.update, update::State::Failed(_)));
+    }
+
     #[test]
     fn keyboard_layers_keep_the_draft() {
         let (mut app, _) = CoreApp::boot();

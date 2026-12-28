@@ -3,10 +3,12 @@
 mod app;
 mod bridge;
 mod chrome;
+mod day;
 mod domain;
 mod math;
 mod ocr;
 mod sse;
+mod update;
 mod view;
 mod voice;
 
@@ -50,7 +52,11 @@ fn main() -> iced::Result {
                 std::process::exit(result.ok().and_then(|s| s.code()).unwrap_or(10));
             }
             match result {
-                Ok(status) if status.success() || status.code() == Some(2) => return Ok(()),
+                Ok(status) if status.success() => {
+                    update::launch_pending();
+                    return Ok(());
+                }
+                Ok(status) if status.code() == Some(2) => return Ok(()),
                 Ok(_) if attempt == 0 => std::thread::sleep(std::time::Duration::from_secs(2)),
                 _ => break,
             }
