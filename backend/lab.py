@@ -141,7 +141,7 @@ class Lab:
                 return
             if spec.suite in ("needle","records") and (not model.context or spec.tokens + 640 > model.context):
                 raise AppError("Requested input plus output reserve exceeds the loaded context.", 422)
-            settings = Settings(model=model.id, reasoning="instant" if "instant" in model.capabilities.reasoning else "default",
+            settings = Settings(core_prompt=False, model=model.id, reasoning="instant" if "instant" in model.capabilities.reasoning else "default",
                                 tool_permissions=(), verification="auto" if spec.suite=="agent" else "off", max_tokens=512)
             if spec.suite=="records":
                 if spec.tokens<1024:
@@ -210,7 +210,7 @@ class Lab:
                     arm="core" if assisted else "stock"
                     self.progress=f"{case} · {arm} · {i+1}/{spec.repeats}"
                     budget=6400 if case=="orchard" else 2400 if checks else 512
-                    settings=Settings(model=model.id,reasoning="instant",max_tokens=budget,
+                    settings=Settings(core_prompt=False, model=model.id,reasoning="instant",max_tokens=budget,
                         temperature=0.2,seed=728+i if model.capabilities.seed else None,
                         tool_permissions=("sandbox_python",) if assisted and checks else (),
                         verification="auto" if assisted else "off")

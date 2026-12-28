@@ -1,0 +1,1742 @@
+//! The settings page: a section list, and cards of rows with one control each.
+use iced::{
+    Alignment, Element, Fill, border,
+    widget::{Space, column, container, pick_list, row, scrollable, text, text_editor, text_input},
+};
+
+use super::{
+    Skin, compact_tokens, control,
+    controls::{Choice, Fold, Press, Reveal, Switch, Tone, Working},
+    divider, ellipsize, endpoint_form, field_style, flat, hint, icon, input, menu_surface, panel,
+    project_permission, semibold, subtitle,
+};
+use crate::{
+    app::{CoreApp, Message, SETTINGS_BODY, TokenLimit},
+    domain::{
+        ContextPolicy, Effort, EngineContext, Optimization, Settings, Verbosity, Verification,
+    },
+    update::State,
+};
+
+type El<'a> = Element<'a, Message>;
+
+const CHEVRON: &str = "\u{e76c}";
+const CHECK: &str = "\u{e73e}";
+
+/// Name, icon, introduction and search words for each section.
+const SECTIONS: [(&str, &str, &str, &str); 10] = [
+    (
+        "Appearance",
+        "\u{e790}",
+        "How Core looks and moves.",
+        "general theme light dark system gpu renderer motion",
+    ),
+    (
+        "Profile",
+        "\u{e77b}",
+        "Your name, how Core talks to you, and what you have used.",
+        "personalization core personality system prompt custom instructions display name neutral greeting verbosity length",
+    ),
+    (
+        "Models",
+        "\u{e950}",
+        "Which model answers, how much it can read, and how hard it thinks.",
+        "provider local inference connect reasoning optimization effort engine memory",
+    ),
+    (
+        "Agents & tools",
+        "\u{e90f}",
+        "What Core may do on its own, and what needs your approval.",
+        "python permissions verification mcp web search specialist",
+    ),
+    (
+        "Projects & memory",
+        "\u{e8b7}",
+        "Files and notes Core can draw on.",
+        "files shared knowledge sources",
+    ),
+    (
+        "Privacy",
+        "\u{e72e}",
+        "What may leave this device.",
+        "offline connected network backup export import security data telemetry sharing",
+    ),
+    (
+        "Voice",
+        "\u{e720}",
+        "Dictation with Windows speech input.",
+        "dictation microphone audio speech recognizer diagnostics",
+    ),
+    (
+        "Benchmarks",
+        "\u{e9d9}",
+        "Measure your setup.",
+        "performance lab tests measurements",
+    ),
+    (
+        "Advanced",
+        "\u{e9e9}",
+        "Context and budgets. The defaults suit most work.",
+        "context window chat cap allocation thinking limit budget agent calls rounds tokens",
+    ),
+    (
+        "About",
+        "\u{e946}",
+        "Version and updates.",
+        "version licenses diagnostics update upgrade release automatic",
+    ),
+];
+
+pub fn matching_sections(query: &str) -> Vec<&'static str> {
+    let search = query.trim().to_lowercase();
+    SECTIONS
+        .iter()
+        .filter(|(name, _, _, words)| format!("{} {words}", name.to_lowercase()).contains(&search))
+        .map(|(name, ..)| *name)
+        .collect()
+}
+
+fn wants_context(search: &str) -> bool {
+    !search.is_empty() && "context window chat cap allocation".contains(&search.to_lowercase())
+}
+
+/// What every row needs to know.
+#[derive(Clone, Copy)]
+struct Kit {
+    skin: Skin,
+    still: bool,
+    /// Enough width to keep wide controls beside their label.
+    roomy: bool,
+    /// Large windows get larger text and rows.
+    big: bool,
+    /// Settings can change now.
+    live: bool,
+    /// Like `live`, but steady during the moment a change is being saved.
+    steady: bool,
+}
+
+impl Kit {
+    fn button<'a>(&self, label: &'a str, message: Option<Message>, tone: Tone) -> Press<'a> {
+        let size = if self.big { 15 } else { 14 };
+        Press::new(text(label).size(size), message, tone, self.skin, self.still)
+    }
+
+    fn words<'a>(&self, title: &'a str, help: impl text::IntoFragment<'a>) -> El<'a> {
+        let help = help.into_fragment();
+        let (name, note, gap, edge) = if self.big {
+            (17, 15, 5, 5)
+        } else {
+            (15, 13, 3, 0)
+        };
+        container(
+            column![
+                text(title).size(name).color(self.skin.ink),
+                (!help.is_empty()).then(|| text(help).size(note).color(self.skin.muted))
+            ]
+            .spacing(gap),
+        )
+        .padding([edge, 0])
+        .width(Fill)
+        .into()
+    }
+
+    /// A label with a small control on the right.
+    fn row<'a>(
+        &self,
+        title: &'a str,
+        help: impl text::IntoFragment<'a>,
+        control: impl Into<El<'a>>,
+    ) -> El<'a> {
+        padded(
+            row![self.words(title, help), control.into()]
+                .spacing(20)
+                .align_y(Alignment::Center),
+        )
+    }
+
+    /// A label with a wide control, which moves below the label when space is short.
+    fn wide<'a>(
+        &self,
+        title: &'a str,
+        help: impl text::IntoFragment<'a>,
+        control: impl Into<El<'a>>,
+    ) -> El<'a> {
+        if self.roomy {
+            self.row(title, help, control)
+        } else {
+            self.below(title, help, control)
+        }
+    }
+
+    fn below<'a>(
+        &self,
+        title: &'a str,
+        help: impl text::IntoFragment<'a>,
+        control: impl Into<El<'a>>,
+    ) -> El<'a> {
+        padded(column![self.words(title, help), control.into()].spacing(11))
+    }
+
+    fn switch<'a>(
+        &self,
+        title: &'a str,
+        help: impl text::IntoFragment<'a>,
+        on: bool,
+        message: Option<Message>,
+    ) -> El<'a> {
+        self.row(title, help, self.toggle(on, message))
+    }
+
+    fn toggle(&self, on: bool, message: Option<Message>) -> Switch {
+        Switch {
+            on,
+            message,
+            skin: self.skin,
+            still: self.still,
+        }
+    }
+
+    /// One of a few options, all visible at once.
+    fn track<'a, T: Copy + PartialEq + ToString + 'a>(
+        &self,
+        options: &'a [T],
+        selected: T,
+        live: bool,
+        pick: fn(T) -> Message,
+    ) -> Choice<'a> {
+        Choice::track(
+            options
+                .iter()
+                .map(|option| {
+                    text(option.to_string())
+                        .size(if self.big { 15 } else { 14 })
+                        .into()
+                })
+                .collect(),
+            options.iter().position(|option| *option == selected),
+            self.skin,
+            self.still,
+        )
+        .on_pick(live, move |i| pick(options[i]))
+    }
+
+    /// A line of text that changes softly with the choice above it.
+    fn swap<'a>(&self, key: impl ToString, help: &'a str) -> El<'a> {
+        Reveal::new(
+            key.to_string(),
+            container(
+                text(help)
+                    .size(if self.big { 15 } else { 13 })
+                    .color(self.skin.muted),
+            )
+            .width(Fill),
+            5.,
+            self.skin.surface,
+            self.still,
+        )
+        .into()
+    }
+
+    fn fold<'a>(&self, open: bool, content: impl Into<El<'a>>) -> El<'a> {
+        Fold {
+            open,
+            content: content.into(),
+            still: self.still,
+        }
+        .into()
+    }
+
+    /// A row that leads somewhere else.
+    fn door<'a>(&self, title: &'a str, help: &'a str, message: Option<Message>) -> El<'a> {
+        Press::new(
+            self.words(title, help),
+            message,
+            Tone::Bare,
+            self.skin,
+            self.still,
+        )
+        .lean(icon(CHEVRON, 12.))
+        .padding(15., 18.)
+        .radius(15.)
+        .width(Fill)
+        .into()
+    }
+
+    fn working<'a>(&self, label: &'a str) -> El<'a> {
+        row![
+            Working {
+                skin: self.skin,
+                still: self.still
+            },
+            text(label).size(14).color(self.skin.muted)
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn card<'a>(&self, rows: impl IntoIterator<Item = El<'a>>) -> El<'a> {
+        let skin = self.skin;
+        let mut body = column![].width(Fill);
+        for (i, line) in rows.into_iter().enumerate() {
+            if i > 0 {
+                body = body.push(container(divider(skin)).padding([0, 18]));
+            }
+            body = body.push(line);
+        }
+        container(body)
+            .width(Fill)
+            .style(move |_| flat(skin.surface, 16.))
+            .into()
+    }
+
+    fn group<'a>(&self, title: &'a str, rows: impl IntoIterator<Item = El<'a>>) -> El<'a> {
+        column![
+            container(
+                text(title)
+                    .size(if self.big { 16 } else { 14 })
+                    .font(semibold())
+                    .color(self.skin.muted)
+            )
+            .padding([0, 4]),
+            self.card(rows)
+        ]
+        .spacing(9)
+        .into()
+    }
+}
+
+fn padded<'a>(content: impl Into<El<'a>>) -> El<'a> {
+    container(content).padding([15, 18]).width(Fill).into()
+}
+
+/// Notes under a row, inside the same card.
+fn under<'a>(content: impl Into<El<'a>>) -> El<'a> {
+    container(content)
+        .padding(iced::Padding {
+            top: 0.,
+            right: 18.,
+            bottom: 15.,
+            left: 18.,
+        })
+        .width(Fill)
+        .into()
+}
+
+fn editor<'a>(
+    content: &'a text_editor::Content,
+    placeholder: &'a str,
+    height: f32,
+    skin: Skin,
+    act: fn(text_editor::Action) -> Message,
+) -> El<'a> {
+    text_editor(content)
+        .placeholder(placeholder)
+        .on_action(act)
+        .height(height)
+        .padding(12)
+        .size(14)
+        .style(move |_, state| text_editor::Style {
+            background: skin.base.into(),
+            value: skin.ink,
+            placeholder: skin.muted,
+            selection: skin.ink.scale_alpha(0.22),
+            border: border::rounded(11).width(1).color(
+                if matches!(state, text_editor::Status::Focused { .. }) {
+                    skin.accent
+                } else {
+                    skin.line
+                },
+            ),
+        })
+        .into()
+}
+
+pub fn page(app: &CoreApp, skin: Skin) -> El<'_> {
+    let wide = app.width >= 780.;
+    let kit = Kit {
+        skin,
+        still: app.reduced(),
+        big: app.width >= 1640. && !app.profile_page,
+        roomy: app.width >= 940. || (app.profile_page && app.width >= 720.),
+        live: app.settings_editable(),
+        steady: app.settings_editable() || app.saving,
+    };
+    let search = app.settings_query.trim();
+    let sections = matching_sections(search);
+    let section = if search.is_empty() || app.match_open {
+        app.settings_section
+    } else {
+        ""
+    };
+
+    // Large windows get two columns, so a section uses the screen and lines stay readable.
+    let split = kit.big;
+    let mut body = column![].spacing(26).width(Fill);
+    if section.is_empty() {
+        let found = sections.iter().filter_map(|name| {
+            let (name, _, intro, _) = SECTIONS.iter().find(|s| s.0 == *name)?;
+            Some(kit.door(name, intro, Some(Message::Section(name))))
+        });
+        body = body.push(text("Results").size(26).font(semibold()));
+        body = if sections.is_empty() {
+            body.push(subtitle("Nothing matches. Try a simpler word.", skin))
+        } else {
+            body.push(kit.card(found))
+                .push(subtitle("Press Enter to open the first match.", skin))
+        };
+    } else {
+        let intro = SECTIONS.iter().find(|s| s.0 == section).map_or("", |s| s.2);
+        let title = if !app.profile_page {
+            section
+        } else if app.name().is_empty() {
+            "Local profile"
+        } else {
+            app.name()
+        };
+        body = body.push(
+            column![
+                text(title)
+                    .size(if split { 32 } else { 26 })
+                    .font(semibold()),
+                text(intro)
+                    .size(if split { 16 } else { 14 })
+                    .color(skin.muted)
+            ]
+            .spacing(5),
+        );
+        let mut parts = content(app, &kit, section, search);
+        body = if split && parts.len() > 1 {
+            let right = parts.split_off(parts.len().div_ceil(2));
+            body.push(
+                row![
+                    column(parts).spacing(26).width(Fill),
+                    column(right).spacing(26).width(Fill)
+                ]
+                .spacing(26),
+            )
+        } else {
+            body.extend(parts)
+        };
+    }
+    let body = Reveal::new(section, body, 14., skin.base, kit.still);
+
+    let find = input(skin, "Find a setting", &app.settings_query)
+        .id("settings-search")
+        .on_input(Message::SettingsQuery)
+        .on_submit(Message::OpenMatch)
+        .size(14)
+        .padding([10, 12]);
+    let selected = sections.iter().position(|name| *name == section);
+    let options = sections
+        .iter()
+        .map(|name| {
+            let code = SECTIONS.iter().find(|s| s.0 == *name).map_or("", |s| s.1);
+            if wide {
+                row![
+                    icon(code, if split { 18. } else { 16. }),
+                    text(*name).size(if split { 16 } else { 14 })
+                ]
+                .spacing(if split { 14 } else { 12 })
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                hint(container(icon(code, 17.)).center_x(42).center_y(26), name)
+            }
+        })
+        .collect();
+    let targets = sections.clone();
+    let rail = Choice::rail(options, selected, skin, kit.still)
+        .height(if split { 48. } else { 40. })
+        .centered(!wide)
+        .on_pick(true, move |i| Message::Section(targets[i]));
+
+    let saved = app.notice.map(|note| {
+        row![icon(CHECK, 12.), text(note).size(13)]
+            .spacing(7)
+            .align_y(Alignment::Center)
+    });
+    let head = row![
+        control(
+            "\u{e72b}",
+            "Return to conversation",
+            Some(Message::ToggleInspector),
+            skin
+        ),
+        text(if app.profile_page {
+            "My profile"
+        } else {
+            "Settings"
+        })
+        .font(semibold())
+        .size(20),
+        // The slot is always here, so a saved note never moves the page.
+        container(Reveal::new(
+            app.notice.unwrap_or_default(),
+            row![saved].height(20),
+            4.,
+            skin.base,
+            kit.still,
+        ))
+        .center_x(Fill),
+        kit.button(
+            if app.profile_page {
+                "Settings"
+            } else if wide {
+                "Last reply details"
+            } else {
+                "Last reply"
+            },
+            Some(if app.profile_page {
+                Message::OpenSettings
+            } else {
+                Message::InspectorSettings(false)
+            }),
+            Tone::Bare,
+        ),
+        kit.button("Done", Some(Message::ToggleInspector), Tone::Soft)
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let page = scrollable(container(body).padding(iced::Padding {
+        top: 4.,
+        right: 16.,
+        bottom: 40.,
+        left: 4.,
+    }))
+    .id(SETTINGS_BODY)
+    .direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new().width(6).scroller_width(6),
+    ))
+    .height(Fill)
+    .width(Fill);
+    let main: El<'_> = if app.profile_page {
+        page.into()
+    } else if wide {
+        row![
+            column![find, scrollable(container(rail).padding(4)).height(Fill)]
+                .spacing(12)
+                .width(if split { 290 } else { 222 }),
+            page
+        ]
+        .spacing(if split { 40 } else { 28 })
+        .height(Fill)
+        .into()
+    } else {
+        column![
+            find,
+            row![
+                scrollable(container(rail).padding(3))
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::hidden()
+                    ))
+                    .height(Fill)
+                    .width(48),
+                page
+            ]
+            .spacing(12)
+            .height(Fill)
+        ]
+        .spacing(14)
+        .height(Fill)
+        .into()
+    };
+    let rise = if kit.still {
+        0.
+    } else {
+        app.panel_motion.interpolate(14., 0., app.now)
+    };
+    container(
+        column![
+            head,
+            app.error.as_ref().map(|e| text(e).size(14).color(skin.bad)),
+            main
+        ]
+        .spacing(18)
+        .max_width(if app.profile_page { 780. } else { 2400. })
+        .height(Fill),
+    )
+    .center_x(Fill)
+    .height(Fill)
+    .padding({
+        let edge = if wide { 28. } else { 14. };
+        iced::Padding {
+            top: edge + rise,
+            bottom: 0.,
+            ..iced::Padding::new(edge)
+        }
+    })
+    .style(move |_| flat(skin.base, 0.))
+    .into()
+}
+
+fn content<'a>(app: &'a CoreApp, kit: &Kit, section: &str, search: &str) -> Vec<El<'a>> {
+    match section {
+        "Appearance" => return appearance(app, kit),
+        "Privacy" => return privacy(app, kit),
+        "Voice" => return voice(app, kit),
+        "About" => return about(app, kit),
+        "Projects & memory" => {
+            return vec![
+                kit.card([kit.door(
+                    "Manage sources",
+                    "Add files and notes, or remove them.",
+                    (app.settings_editable() || app.busy()).then_some(Message::Sources),
+                )]),
+                subtitle(
+                    "Choose a project in the sidebar. Saved preferences and text are limited to this conversation unless you share them with its project. Removing a shared source affects all its chats.",
+                    kit.skin,
+                )
+                .into(),
+            ];
+        }
+        "Benchmarks" => {
+            return vec![kit.card([kit.door(
+                "Performance lab",
+                "Compare direct requests, agent work and context retrieval using temporary chats.",
+                kit.live.then_some(Message::Lab("open")),
+            )])];
+        }
+        _ => {}
+    }
+    let Some(settings) = &app.settings else {
+        return vec![kit.card([padded(kit.working("Connecting to Core…"))])];
+    };
+    match section {
+        "Profile" => profile(app, kit, settings),
+        "Models" => models(app, kit, settings),
+        "Agents & tools" => agents(app, kit, settings),
+        "Advanced" => advanced(app, kit, settings, search),
+        _ => Vec::new(),
+    }
+}
+
+fn appearance<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    let skin = kit.skin;
+    let mut themes = row![].spacing(12);
+    for (i, name) in ["Dark", "Light", "System"].into_iter().enumerate() {
+        let chosen = app.appearance() == name;
+        let sample = Skin::new(if i == 2 {
+            std::env::var("CORE_LIGHT").as_deref() == Ok("1")
+        } else {
+            i == 1
+        });
+        let line = |w, h, color| {
+            container(Space::new().width(w).height(h)).style(move |_| flat(color, 4.))
+        };
+        let preview = container(row![
+            container(
+                column![
+                    line(20., 5., sample.accent),
+                    line(14., 4., sample.line),
+                    line(19., 4., sample.line)
+                ]
+                .spacing(6)
+            )
+            .padding(8)
+            .height(Fill)
+            .style(move |_| flat(sample.panel, 7.)),
+            container(
+                column![
+                    row![Space::new().width(Fill), line(36., 10., sample.accent_bg)],
+                    line(46., 4., sample.muted),
+                    line(26., 4., sample.muted),
+                    Space::new().height(Fill),
+                    container(Space::new().height(16))
+                        .width(Fill)
+                        .style(move |_| panel(sample, sample.surface, 8.))
+                ]
+                .spacing(5)
+            )
+            .padding(9)
+            .width(Fill)
+        ])
+        .width(Fill)
+        .height(82)
+        .style(move |_| panel(sample, sample.base, 8.));
+        themes = themes.push(
+            Press::new(
+                column![
+                    preview,
+                    row![
+                        text(name).size(14).width(Fill),
+                        chosen.then(|| icon(CHECK, 13.))
+                    ]
+                    .height(18)
+                    .align_y(Alignment::Center)
+                ]
+                .spacing(9),
+                Some(Message::SetTheme(i as u8)),
+                Tone::Tile,
+                skin,
+                kit.still,
+            )
+            .chosen(chosen)
+            .padding(9., 9.)
+            .radius(15.)
+            .width(Fill),
+        );
+    }
+    vec![
+        column![
+            themes,
+            subtitle("System follows the Windows theme when Core opens.", skin)
+        ]
+        .spacing(11)
+        .into(),
+        kit.card([
+            kit.switch(
+                "Reduce motion",
+                "Changes appear at once, without transitions.",
+                app.reduced(),
+                Some(Message::ToggleMotion),
+            ),
+            kit.switch(
+                "GPU rendering",
+                "Use the graphics card for the interface after restarting Core.",
+                app.gpu(),
+                Some(Message::ToggleGpu),
+            ),
+        ]),
+    ]
+}
+
+fn profile<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
+    const RANGES: [Option<u32>; 4] = [Some(1), Some(7), Some(30), None];
+    let skin = kit.skin;
+    let ranges = Choice::track(
+        ["24 hours", "7 days", "30 days", "All time"]
+            .into_iter()
+            .map(|label| text(label).size(14).into())
+            .collect(),
+        RANGES.iter().position(|days| *days == app.usage_days),
+        skin,
+        kit.still,
+    )
+    .on_pick(true, |i| Message::UsageDays(RANGES[i]));
+    let usage: El<'_> = match &app.usage {
+        Some(Ok(rows)) => match rows.iter().find(|r| r.days == app.usage_days) {
+            Some(r) => {
+                let (caption, total) = match (r.input_tokens, r.output_tokens) {
+                    (Some(a), Some(b)) => ("Tokens used", compact_tokens(a.saturating_add(b))),
+                    (Some(n), None) => ("Input tokens only", compact_tokens(n)),
+                    (None, Some(n)) => ("Output tokens only", compact_tokens(n)),
+                    (None, None) => ("Tokens used", "No counts available".into()),
+                };
+                let size = if r.input_tokens.is_none() && r.output_tokens.is_none() {
+                    20
+                } else {
+                    36
+                };
+                column![
+                    subtitle(caption, skin),
+                    text(total).size(size).font(semibold()),
+                    text(format!(
+                        "{} of {} saved replies have both counts. Includes available counts across chats, projects and archives. Excludes deleted or replaced replies, tasks and lab runs.",
+                        r.measured, r.replies
+                    ))
+                    .size(13)
+                    .color(skin.muted)
+                ]
+                .spacing(5)
+                .into()
+            }
+            None => subtitle("No usage for this period. Choose another time range.", skin).into(),
+        },
+        Some(Err(e)) => text(format!("Usage unavailable · {e}"))
+            .size(14)
+            .color(skin.bad)
+            .into(),
+        None => kit.working("Loading profile usage…"),
+    };
+    let name = row![
+        input(skin, "Display name", app.name())
+            .on_input(Message::ProfileName)
+            .on_submit(Message::SaveProfile)
+            .size(14)
+            .width(if kit.roomy { 210.into() } else { Fill }),
+        kit.button("Save name", Some(Message::SaveProfile), Tone::Soft)
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let count = app.instructions_editor.text().chars().count();
+    vec![
+        kit.group(
+            "Usage",
+            [
+                padded(
+                    column![
+                        row![
+                            container(ranges).width(Fill),
+                            hint(
+                                Press::new(
+                                    icon("\u{e72c}", 14.),
+                                    Some(Message::Section("Profile")),
+                                    Tone::Bare,
+                                    skin,
+                                    kit.still
+                                )
+                                .padding(10., 10.),
+                                "Refresh usage"
+                            )
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        Reveal::new(
+                            format!("{:?}{}", app.usage_days, app.usage.is_some()),
+                            container(usage).width(Fill),
+                            6.,
+                            skin.surface,
+                            kit.still
+                        )
+                    ]
+                    .spacing(18),
+                ),
+            ],
+        ),
+        kit.group(
+            "Personalization",
+            [
+                kit.wide("Name", "Shown in greetings and on this page.", name),
+                kit.switch(
+                    "Neutral greeting",
+                    "Leave your name and the time of day out of the greeting.",
+                    app.neutral(),
+                    Some(Message::Neutral),
+                ),
+                kit.switch(
+                    "Core personality",
+                    "Tells the model it is Core, how to answer, what it can do here and today’s date. Your instructions come after it.",
+                    settings.core_prompt,
+                    kit.live.then_some(Message::ToggleCorePrompt),
+                ),
+                kit.wide(
+                    "Answer length",
+                    "How much detail to aim for.",
+                    kit.track(&Verbosity::ALL, settings.verbosity, kit.live, Message::PickVerbosity),
+                ),
+            ],
+        ),
+        kit.group(
+            "Custom instructions",
+            [padded(
+                column![
+                    subtitle("Added to every chat.", skin),
+                    editor(
+                        &app.instructions_editor,
+                        "How should Core respond?",
+                        132.,
+                        skin,
+                        Message::PersonalInstructions
+                    ),
+                    row![
+                        text(format!("{count} / 16,000 characters"))
+                            .size(13)
+                            .color(if count > 16_000 { skin.bad } else { skin.muted })
+                            .width(Fill),
+                        kit.button(
+                            "Save instructions",
+                            (kit.live && app.personal_instructions.is_some())
+                                .then_some(Message::SaveInstructions),
+                            if app.personal_instructions.is_some() {
+                                Tone::Strong
+                            } else {
+                                Tone::Soft
+                            }
+                        )
+                    ]
+                    .align_y(Alignment::Center)
+                ]
+                .spacing(11),
+            )],
+        ),
+    ]
+}
+
+/// The size the engine loads with, and the question before it reloads.
+fn engine_window<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    let skin = kit.skin;
+    let mut context = Vec::new();
+    if let Some(provider) = &app.provider
+        && !provider.context_choices.is_empty()
+    {
+        let choice: El<'_> = if app.changing_context {
+            kit.working("Reloading…")
+        } else if kit.steady {
+            pick_list(
+                provider.context_choices.as_slice(),
+                provider.engine_context,
+                Message::PickEngineContext,
+            )
+            .text_size(14)
+            .style(field_style)
+            .menu_style(menu_surface)
+            .padding([9, 12])
+            .width(if kit.roomy { 210.into() } else { Fill })
+            .into()
+        } else {
+            text(
+                provider
+                    .engine_context
+                    .map_or_else(String::new, |c| c.to_string()),
+            )
+            .size(14)
+            .color(skin.muted)
+            .into()
+        };
+        context.push(kit.wide(
+            "Engine context window",
+            if app.changing_context {
+                "Reloading Qwen 4 with the new context…"
+            } else if let Some(detail) = &provider.detail {
+                detail
+            } else {
+                "How much of a chat Qwen can read. Large sizes wait in system RAM, not on the GPU."
+            },
+            choice,
+        ));
+    }
+    if let Some(target) = app.pending_context {
+        let note = app
+            .provider
+            .as_ref()
+            .and_then(|p| p.context_notes.get(&target.0.to_string()));
+        context.push(padded(
+            column![
+                note.map(|note| text(note.as_str()).size(13).color(skin.muted)),
+                text(if app.engine_state == "ready" {
+                    format!("Reload Core’s model at {target}? Loading may take a minute. Core will try the previous profile if loading fails.")
+                } else {
+                    format!("Reload the shared engine at {target}? Other clients may be interrupted.")
+                })
+                .size(14),
+                row![
+                    kit.button(
+                        "Reload",
+                        kit.live.then_some(Message::ConfirmContext(true)),
+                        Tone::Strong
+                    ),
+                    kit.button(
+                        "Cancel",
+                        kit.live.then_some(Message::ConfirmContext(false)),
+                        Tone::Bare
+                    )
+                ]
+                .spacing(8)
+            ]
+            .spacing(11),
+        ));
+    }
+    context
+}
+
+fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
+    let skin = kit.skin;
+    let current = app.model();
+    let mut rows = Vec::new();
+    if let Some(provider) = &app.provider
+        && !provider.models.is_empty()
+        && kit.steady
+    {
+        rows.push(
+            kit.wide(
+                "Model",
+                "You can also press Ctrl+K and type “Use model”.",
+                pick_list(provider.models.as_slice(), current, Message::PickModel)
+                    .placeholder("Choose model")
+                    .text_size(14)
+                    .style(field_style)
+                    .menu_style(menu_surface)
+                    .padding([9, 12])
+                    .width(if kit.roomy { 280.into() } else { Fill }),
+            ),
+        );
+    } else {
+        rows.push(
+            kit.wide(
+                "Model",
+                "",
+                text(current.map_or("No model connected", |m| m.id.as_str()))
+                    .size(14)
+                    .color(skin.muted),
+            ),
+        );
+    }
+    if let Some(model) = current
+        && model.capabilities.reasoning.len() > 1
+    {
+        let picking = app.effort_menu.is_some();
+        let effort = kit
+            .track(
+                &model.capabilities.reasoning,
+                settings.reasoning,
+                kit.live,
+                Message::PickEffort,
+            )
+            .marked(app.effort_menu);
+        rows.push(
+            column![
+                kit.wide(
+                    "Reasoning effort",
+                    "How long the model may think. Alt+E",
+                    effort
+                ),
+                kit.fold(
+                    picking,
+                    under(
+                        text("← → to move   ·   Enter to choose   ·   Esc to close")
+                            .size(13)
+                            .color(skin.muted)
+                    )
+                )
+            ]
+            .into(),
+        );
+    }
+    rows.push(
+        column![
+            kit.wide(
+                "Inference profile",
+                "How Core balances speed and thinking.",
+                kit.track(
+                    &Optimization::ALL,
+                    settings.optimization,
+                    kit.live,
+                    Message::PickOptimization
+                )
+            ),
+            under(kit.swap(
+                settings.optimization,
+                match settings.optimization {
+                    Optimization::Standard =>
+                        "Uses the selected model effort. Protects answer space when context limits output.",
+                    Optimization::Speed =>
+                        "Uses quick replies for simple tasks and more thinking for complex requests.",
+                    Optimization::Deep =>
+                        "Gives complex and unclassified requests more room for reasoning.",
+                }
+            ))
+        ]
+        .into(),
+    );
+    let active = app.inference.as_ref().map_or_else(
+        || "The server Core sends prompts to.".into(),
+        |e| format!("{} · {}", e.kind, e.base_url),
+    );
+    let mut window = engine_window(app, kit);
+    if window.is_empty() {
+        window.push(
+            kit.row(
+                "Loaded size",
+                "This server sets its own context window.",
+                text(current.and_then(|m| m.context).map_or_else(
+                    || "Unknown".into(),
+                    |n| crate::domain::EngineContext(n).to_string(),
+                ))
+                .size(14)
+                .color(skin.muted),
+            ),
+        );
+    }
+    let editing = app.endpoint_edit.is_some();
+    vec![
+        kit.card(rows),
+        kit.group("Context window", window),
+        kit.group(
+            "Local inference",
+            [column![
+                kit.row(
+                    "Server",
+                    active,
+                    (!editing).then(|| kit.button(
+                        "Change",
+                        kit.live.then_some(Message::EditEndpoint),
+                        Tone::Soft
+                    ))
+                    .map_or_else(|| Space::new().into(), El::from)
+                ),
+                kit.fold(
+                    editing,
+                    under(
+                        column![
+                            text("Choose the adapter and enter the local server URL ending in /v1. Cancel keeps the current endpoint.")
+                                .size(13)
+                                .color(skin.muted),
+                            endpoint_form(
+                                app,
+                                skin,
+                                app.endpoint_edit.as_deref().unwrap_or_default()
+                            )
+                        ]
+                        .spacing(11)
+                    )
+                )
+            ]
+            .into()],
+        ),
+    ]
+}
+
+fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
+    let skin = kit.skin;
+    let tools = settings.verification != Verification::Off;
+    let mode = column![
+        kit.wide(
+            "Chat mode",
+            "The same switch as Thread and Core in the message box. It decides which tools Qwen gets.",
+            kit.track(
+                &Verification::ALL,
+                settings.verification,
+                kit.live,
+                Message::PickVerification
+            )
+        ),
+        under(kit.swap(
+            settings.verification,
+            match settings.verification {
+                Verification::Auto => "Thread: Qwen gets only the tools that fit each message. Ordinary chat gets none.",
+                Verification::Local => "Core: Qwen plans the task, can ask for any tool allowed below, and reports what its checks found.",
+                Verification::Off => "Direct: Qwen gets no tools, whatever is allowed below.",
+            }
+        ))
+    ];
+    let checks = column![
+        kit.switch(
+            "Automatic code checks",
+            "Run the code Core writes and repair what fails.",
+            settings.auto_verify,
+            kit.live.then_some(Message::ToggleAutoVerify),
+        ),
+        kit.fold(
+            settings.auto_verify,
+            under(column![
+                kit.button(
+                    if app.test_options {
+                        "Hide independent tests"
+                    } else {
+                        "Attach independent tests"
+                    },
+                    (!app.busy()).then_some(Message::ToggleTestOptions),
+                    Tone::Soft
+                ),
+                kit.fold(
+                    app.test_options,
+                    column![
+                        Space::new().height(11),
+                        text("Python tests for the next prompt. Import from candidate.")
+                            .size(13)
+                            .color(skin.muted),
+                        Space::new().height(8),
+                        editor(
+                            &app.verification_tests,
+                            "from candidate import …",
+                            105.,
+                            skin,
+                            Message::EditVerificationTests
+                        )
+                    ]
+                )
+            ])
+        )
+    ];
+
+    let names = app
+        .tool_catalog
+        .iter()
+        .filter(|t| {
+            t.unavailable.is_none()
+                && !t.confirmation
+                && (t.permission == "local_compute"
+                    || settings.tool_permissions.contains(&t.permission))
+        })
+        .map(|t| t.display_name.as_str())
+        .collect::<Vec<_>>();
+    let mut rows = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tool in app.tool_catalog.iter().filter(|tool| {
+        matches!(
+            tool.permission.as_str(),
+            "sandbox_python" | "mcp" | "specialist" | "web_read" | "web_search"
+        )
+    }) {
+        if !seen.insert(&tool.permission) {
+            continue;
+        }
+        let granted = settings.tool_permissions.contains(&tool.permission);
+        let help = tool
+            .unavailable
+            .as_deref()
+            .unwrap_or(match tool.permission.as_str() {
+                "sandbox_python" => "Run code in an isolated sandbox.",
+                "mcp" => "Use the services you configured.",
+                "specialist" => "Hand part of a task to another model.",
+                "web_read" => "Open a page you or a search points to.",
+                _ => "Look things up on the web.",
+            });
+        let state: El<'_> = if tool.confirmation {
+            container(text("Asks each time").size(13).color(skin.muted))
+                .padding([5, 11])
+                .style(move |_| flat(skin.panel, 10.))
+                .into()
+        } else {
+            kit.toggle(
+                granted,
+                kit.live
+                    .then(|| Message::ToggleToolPermission(tool.permission.clone())),
+            )
+            .into()
+        };
+        let title = project_permission(&tool.permission);
+        let line = kit.row(title, help, state);
+        if tool.permission != "sandbox_python" {
+            rows.push(line);
+            continue;
+        }
+        let offered = granted
+            && !app
+                .project
+                .as_ref()
+                .is_some_and(|p| p.denied.iter().any(|k| k == "sandbox_python"));
+        rows.push(
+            column![
+                line,
+                kit.fold(
+                    offered,
+                    under(
+                        kit.button(
+                            if app.allow_execution {
+                                "Revoke next-turn access"
+                            } else {
+                                "Authorize Python for the entire next turn"
+                            },
+                            (kit.live && offered && tool.unavailable.is_none())
+                                .then_some(Message::AllowExecution),
+                            Tone::Soft
+                        )
+                    )
+                )
+            ]
+            .into(),
+        );
+    }
+    if !names.is_empty() {
+        rows.push(padded(kit.words("Ready without asking", names.join(" · "))));
+    }
+    vec![
+        kit.card([mode.into()]),
+        kit.fold(
+            tools,
+            column![
+                kit.group("Code", [checks.into()]),
+                (!rows.is_empty()).then(|| kit.group("Tools allowed in Thread and Core", rows))
+            ]
+            .spacing(26),
+        ),
+    ]
+}
+
+fn privacy<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    const MODES: [(&str, &str, &str); 3] = [
+        (
+            "offline",
+            "Offline",
+            "Requests stay on this device. Only loopback connections are allowed.",
+        ),
+        (
+            "local-first",
+            "Local-first",
+            "Web requests need your approval. Approved ones share queries or URLs with websites.",
+        ),
+        (
+            "connected",
+            "Connected",
+            "Web and configured MCP. Approved MCP calls send arguments to configured services.",
+        ),
+    ];
+    let skin = kit.skin;
+    let next = app.next_network();
+    let session = std::env::var("CORE_NETWORK").unwrap_or_else(|_| "offline".into());
+    let label = |mode: &str| {
+        MODES
+            .iter()
+            .find(|m| m.0 == mode)
+            .map_or_else(|| mode.to_owned(), |m| m.1.to_owned())
+    };
+    let index = MODES.iter().position(|m| m.0 == next);
+    let modes = Choice::track(
+        MODES.iter().map(|m| text(m.1).size(14).into()).collect(),
+        index,
+        skin,
+        kit.still,
+    )
+    .on_pick(kit.live, |i| Message::NetworkMode(MODES[i].0));
+    let network = column![
+        kit.wide("Network access", "Applies the next time Core opens.", modes),
+        under(kit.swap(&next, index.map_or("", |i| MODES[i].2)))
+    ];
+    let mut activity = vec![kit.row(
+        "Recent connections",
+        if app.network.is_empty() {
+            "Nothing loaded yet."
+        } else {
+            "The latest attempts, including blocked ones."
+        },
+        kit.button("Refresh", Some(Message::Network), Tone::Soft),
+    )];
+    if !app.network.is_empty() {
+        let mut list = column![].spacing(7);
+        for e in app.network.iter().take(6) {
+            let target = if e["allowed"].as_bool().unwrap_or(false) {
+                format!(
+                    "{} {}",
+                    if e["local"] == true {
+                        "loopback"
+                    } else {
+                        "external"
+                    },
+                    e["port"]
+                        .as_u64()
+                        .map(|p| p.to_string())
+                        .unwrap_or_default()
+                )
+            } else {
+                "blocked".to_string()
+            };
+            let at = e["at"]
+                .as_str()
+                .map_or_else(|| e["at"].to_string(), str::to_owned);
+            list = list.push(
+                text(format!(
+                    "{at}   {}   {target}",
+                    e["event"].as_str().unwrap_or("")
+                ))
+                .size(13)
+                .color(skin.muted),
+            );
+        }
+        activity.push(padded(list));
+    }
+    vec![
+        column![kit.group(
+            "Network",
+            [
+                padded(kit.words(
+                    "This session",
+                    if session == next {
+                        format!("{} · telemetry off", label(&session))
+                    } else {
+                        format!(
+                            "{} · telemetry off. Restart Core to switch to {}.",
+                            label(&session),
+                            label(&next)
+                        )
+                    },
+                )),
+                network.into(),
+            ],
+        ),
+        subtitle(
+            "Automatic updates are a separate choice in About.",
+            skin,
+        )]
+        .spacing(11)
+        .into(),
+        kit.group(
+            "Your data",
+            [kit.row(
+                "Back up database",
+                "Save a copy of all your chats. To import a single chat, drop its .corechat file here. It goes into Personal.",
+                kit.button(
+                    "Back up",
+                    kit.live.then_some(Message::ExportChat(None)),
+                    Tone::Soft,
+                ),
+            )],
+        ),
+        kit.group("Network activity", activity),
+    ]
+}
+
+fn voice<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    let checking = app.voice_probe.as_deref() == Some("Checking…");
+    let status: Option<El<'_>> = app.voice_probe.as_deref().map(|status| {
+        under(if checking {
+            kit.working("Checking…")
+        } else {
+            text(status).size(14).color(kit.skin.ink).into()
+        })
+    });
+    vec![
+        kit.card([column![
+            kit.row(
+                "Recognizer and microphone",
+                "Opens the default microphone without starting recognition. It does not test audio levels.",
+                kit.button(
+                    "Check",
+                    (app.listening.is_none() && !checking).then_some(Message::ProbeVoice),
+                    Tone::Soft,
+                ),
+            ),
+            status
+        ]
+        .into()]),
+        kit.group(
+            "Good to know",
+            [
+                padded(kit.words(
+                    "Privacy",
+                    "The first installed recognizer listens locally for one phrase. Core saves no audio.",
+                )),
+                padded(kit.words(
+                    "Dictating",
+                    "Use the microphone in the composer. Press Esc to cancel. Review the draft before sending.",
+                )),
+                padded(kit.words(
+                    "What it needs",
+                    "A default microphone and a Windows desktop speech language. Install Speech under Windows language options and allow desktop microphone access. Errors identify missing Speech support or a blocked microphone.",
+                )),
+            ],
+        ),
+    ]
+}
+
+fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    let skin = kit.skin;
+    let version = padded(kit.words(
+        "Core",
+        format!(
+            "{} · Windows x64. Unsigned development build. Local data is stored in your Windows profile. Third-party notices are in the application folder.",
+            crate::update::CURRENT
+        ),
+    ));
+    if !app.updatable {
+        return vec![
+            kit.card([version]),
+            kit.group(
+                "Updates",
+                [padded(subtitle(
+                    "This copy was not installed with Setup, so it cannot update itself.",
+                    skin,
+                ))],
+            ),
+        ];
+    }
+    let on = app.updates() == Some(true);
+    let status: El<'_> = match &app.update {
+        State::Checking => kit.working("Checking GitHub…"),
+        State::Downloading(_) => kit.working("Downloading the update…"),
+        other => {
+            let (line, color) = match other {
+                State::Current => ("You have the latest version.".into(), skin.muted),
+                State::Ready(offer) if app.can_restart() => (
+                    format!("Core {} is downloaded and verified.", offer.version),
+                    skin.ink,
+                ),
+                State::Ready(offer) => (
+                    format!(
+                        "Core {} is ready. Finish or stop the current work first.",
+                        offer.version
+                    ),
+                    skin.ink,
+                ),
+                State::Failed(error) => (error.clone(), skin.bad),
+                _ => ("Not checked yet.".into(), skin.muted),
+            };
+            text(line).size(14).color(color).into()
+        }
+    };
+    let next = if matches!(app.update, State::Ready(_)) {
+        kit.button(
+            "Restart and update",
+            app.can_restart().then_some(Message::InstallUpdate),
+            Tone::Strong,
+        )
+    } else {
+        kit.button(
+            "Check now",
+            (!matches!(app.update, State::Checking | State::Downloading(_)))
+                .then_some(Message::CheckUpdate),
+            Tone::Soft,
+        )
+    };
+    let mut updates = vec![
+        kit.switch(
+            "Automatic updates",
+            "Checks GitHub when Core opens and every six hours, then downloads new versions. You choose when to restart. This also runs in Offline mode. GitHub sees your IP address and Core version. No chats or settings are sent.",
+            on,
+            Some(Message::Updates(!on)),
+        ),
+        padded(
+            row![container(status).width(Fill), next]
+                .spacing(18)
+                .align_y(Alignment::Center),
+        ),
+    ];
+    if let State::Ready(offer) | State::Downloading(offer) = &app.update
+        && !offer.notes.trim().is_empty()
+    {
+        // Plain text: notes come from the network and need no links or images here.
+        let notes = offer.notes.replace("**", "").replace('`', "");
+        updates.push(padded(
+            column![
+                text(format!("What’s new in {}", offer.version))
+                    .size(15)
+                    .font(semibold()),
+                text(ellipsize(notes.trim(), 1500).to_string())
+                    .size(14)
+                    .color(skin.muted)
+            ]
+            .spacing(8),
+        ));
+    }
+    vec![kit.card([version]), kit.group("Updates", updates)]
+}
+
+fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &str) -> Vec<El<'a>> {
+    let skin = kit.skin;
+    let cap = || {
+        let mut presets = Vec::new();
+        if let Some(max) = app.model().and_then(|m| m.context) {
+            presets = [4, 8, 16, 32, 64, 128, 256, 400, 512, 768, 1024]
+                .into_iter()
+                .map(|k| k * 1024)
+                .filter(|n| *n <= max)
+                .map(EngineContext)
+                .collect();
+        }
+        let quick = (!presets.is_empty() && kit.steady).then(|| {
+            under(
+                pick_list(presets, None::<EngineContext>, Message::PickCap)
+                    .style(field_style)
+                    .menu_style(menu_surface)
+                    .placeholder("Apply a common size")
+                    .padding([8, 12])
+                    .text_size(14),
+            )
+        });
+        column![
+            limit(app, kit, TokenLimit::Context, settings.context_window),
+            quick
+        ]
+        .into()
+    };
+    let found = wants_context(search);
+    let mut groups = Vec::new();
+    if found {
+        groups.push(kit.group("Matching setting", [cap()]));
+    }
+    let mut context = engine_window(app, kit);
+    context.push(kit.wide(
+        "Conversation context",
+        "What to keep when a chat grows long.",
+        kit.track(
+            &ContextPolicy::ALL,
+            settings.context_policy,
+            kit.live,
+            Message::PickContextPolicy,
+        ),
+    ));
+    if !found {
+        context.push(cap());
+    }
+    groups.push(kit.group("Context", context));
+
+    let mut answers = vec![limit(
+        app,
+        kit,
+        TokenLimit::Output,
+        Some(settings.max_tokens),
+    )];
+    if app
+        .model()
+        .is_some_and(|model| model.capabilities.reasoning_budget)
+        && settings.reasoning != Effort::Instant
+    {
+        answers.push(limit(
+            app,
+            kit,
+            TokenLimit::Thinking,
+            settings.reasoning_budget_tokens,
+        ));
+        answers.push(limit(
+            app,
+            kit,
+            TokenLimit::AnswerReserve,
+            settings.answer_reserve,
+        ));
+    }
+    groups.push(kit.group("Answer limits", answers));
+
+    if settings.verification != Verification::Off {
+        let agent = &settings.agent;
+        groups.push(
+            column![
+                kit.group(
+                    "Agent budget",
+                    [
+                        (TokenLimit::ToolCalls, Some(agent.calls)),
+                        (TokenLimit::AgentRounds, Some(agent.rounds)),
+                        (
+                            TokenLimit::VerificationAttempts,
+                            Some(agent.verification_attempts)
+                        ),
+                        (TokenLimit::WallTime, agent.wall_seconds),
+                        (TokenLimit::AgentThinking, agent.reasoning_tokens),
+                    ]
+                    .map(|(field, value)| limit(app, kit, field, value))
+                ),
+                subtitle("Work stops at the first limit it reaches.", skin)
+            ]
+            .spacing(11)
+            .into(),
+        );
+    }
+    groups.push(
+        subtitle(
+            "The chat cap includes input and output within the active allocation. K means 1,024 tokens.",
+            skin,
+        )
+        .into(),
+    );
+    groups
+}
+
+fn limit<'a>(app: &'a CoreApp, kit: &Kit, field: TokenLimit, saved: Option<u32>) -> El<'a> {
+    let skin = kit.skin;
+    let (title, blank, help) = match field {
+        TokenLimit::Output => (
+            "Total output limit",
+            "Tokens",
+            "1–32,768 tokens · default 2,048. Includes reasoning and answer. Must exceed the thinking threshold.",
+        ),
+        TokenLimit::Thinking => (
+            "Thinking threshold",
+            "Automatic",
+            "1–32,767 tokens. Must be below the output limit.",
+        ),
+        TokenLimit::AnswerReserve => (
+            "Answer reserve",
+            "Automatic",
+            "1–32,767 tokens. Keeps space for the final answer.",
+        ),
+        TokenLimit::Context => (
+            "Chat cap",
+            "Automatic",
+            "256–1,048,576 tokens, up to model capacity. Blank uses the server allocation.",
+        ),
+        TokenLimit::ToolCalls => ("Tool call limit", "Calls", "1–16 per run · default 6."),
+        TokenLimit::AgentRounds => (
+            "Inference round limit",
+            "Rounds",
+            "2–12 model requests per run · default 5.",
+        ),
+        TokenLimit::WallTime => (
+            "Run deadline in seconds",
+            "None",
+            "1–7,200 seconds. Blank for no deadline.",
+        ),
+        TokenLimit::AgentThinking => (
+            "Total reasoning limit",
+            "Automatic",
+            "0–32,768 tokens across all rounds.",
+        ),
+        TokenLimit::VerificationAttempts => (
+            "Verification attempts",
+            "Attempts",
+            "1–6 tries at passing a check · default 3.",
+        ),
+    };
+    let draft = app.token_limit_edits.get(&field);
+    let shown = draft.cloned().or(saved.map(|v| v.to_string()));
+    let steps = match field {
+        TokenLimit::ToolCalls => Some((1, 16)),
+        TokenLimit::AgentRounds => Some((2, 12)),
+        TokenLimit::VerificationAttempts => Some((1, 6)),
+        _ => None,
+    };
+    let mut value = text_input(blank, shown.as_deref().unwrap_or_default())
+        .size(14)
+        .padding([8, 10])
+        .align_x(if steps.is_some() {
+            Alignment::Center
+        } else {
+            Alignment::Start
+        })
+        .width(if steps.is_some() { 46 } else { 118 })
+        .style(move |theme, status| text_input::Style {
+            value: skin.ink,
+            placeholder: skin.muted,
+            background: skin.panel.into(),
+            selection: skin.ink.scale_alpha(0.22),
+            border: border::rounded(9).width(1).color(
+                if matches!(status, text_input::Status::Focused { .. }) {
+                    skin.accent
+                } else {
+                    iced::Color::TRANSPARENT
+                },
+            ),
+            ..text_input::default(theme, status)
+        });
+    if kit.steady {
+        value = value
+            .on_input(move |value| Message::EditLimit(field, value))
+            .on_submit(Message::SaveLimit(field));
+    }
+    let changed = draft.is_some_and(|d| d.trim() != saved.map_or(String::new(), |v| v.to_string()));
+    let apply = changed.then(|| {
+        kit.button(
+            "Apply",
+            kit.live.then_some(Message::SaveLimit(field)),
+            Tone::Strong,
+        )
+    });
+    let control: El<'_> = if let (Some((min, max)), Some(now)) = (steps, saved) {
+        let step = |code, next: Option<u32>| {
+            Press::new(
+                icon(code, 11.),
+                next.filter(|_| kit.live && !changed)
+                    .map(|next| Message::StepLimit(field, next)),
+                Tone::Bare,
+                skin,
+                kit.still,
+            )
+            .padding(10., 10.)
+            .radius(10.)
+        };
+        let stepper = container(
+            row![
+                step("\u{e738}", now.checked_sub(1).filter(|n| *n >= min)),
+                value,
+                step("\u{e710}", Some(now + 1).filter(|n| *n <= max))
+            ]
+            .align_y(Alignment::Center),
+        )
+        .padding(2)
+        .style(move |_| flat(skin.panel, 12.));
+        row![apply, stepper]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        row![apply, value]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+    };
+    kit.row(title, help, control)
+}
+
+#[test]
+fn every_section_is_found_by_its_own_words() {
+    for (name, _, intro, words) in SECTIONS {
+        assert!(!intro.is_empty());
+        for word in words.split(' ').chain([name]) {
+            assert!(matching_sections(word).contains(&name), "{name}: {word}");
+        }
+    }
+    assert!(matching_sections("zzz").is_empty());
+}
+
+#[cfg(test)]
+mod tests;

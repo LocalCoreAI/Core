@@ -434,6 +434,8 @@ pub struct Settings {
     pub max_tokens: u32,
     pub context_window: Option<u32>,
     pub system_prompt: String,
+    #[serde(default = "enabled")]
+    pub core_prompt: bool,
     pub reasoning: Effort,
     pub prompt_policy: PromptPolicy,
     #[serde(default)]
@@ -457,6 +459,10 @@ pub struct Settings {
     pub answer_reserve: Option<u32>,
     #[serde(default)]
     pub context_policy: ContextPolicy,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Settings {
@@ -530,9 +536,19 @@ pub struct ProviderStatus {
 #[serde(transparent)]
 pub struct EngineContext(pub u32);
 
+impl EngineContext {
+    pub fn short(self) -> String {
+        if self.0 >= 1024 * 1024 && self.0.is_multiple_of(1024 * 1024) {
+            format!("{}M", self.0 / (1024 * 1024))
+        } else {
+            format!("{}K", self.0 / 1024)
+        }
+    }
+}
+
 impl fmt::Display for EngineContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}K tokens", self.0 / 1024)
+        write!(f, "{} tokens", self.short())
     }
 }
 

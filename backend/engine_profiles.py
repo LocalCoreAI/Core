@@ -9,13 +9,70 @@ from .store import Store
 MODEL = "qwen4-35b-a3b-ud-iq4_xs"
 CONFIG = "strata-qwen4-ud-iq4_xs"
 PROFILES = {8192: MODEL, 16384: MODEL + "-16k", 32768: MODEL + "-32k"}
-PRESETS = tuple(k * 1024 for k in (4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256))
+PRESETS = tuple(k * 1024 for k in (4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 400, 512, 768, 1024))
+DEFAULT_CONTEXT = 400 * 1024
+FALLBACK_CONTEXT = 32 * 1024
+LARGE = tuple(k * 1024 for k in (64, 128, 256, 400, 512, 768, 1024))
+EXACT_LIMIT = 512 * 1024
 SUPPORTED_PROFILES = {n: PROFILES.get(n, f"{MODEL}-{n//1024}k") for n in PRESETS}
 RESERVE_MIB = 768
+# Free VRAM the engine leaves for Windows. 512 spills into system RAM without being faster; 1536 leaves speed unused.
+LARGE_MARGIN_MIB = 1024
 
 
 def config_filename(tokens: int) -> str:
     return CONFIG + SUPPORTED_PROFILES[tokens].removeprefix(MODEL) + ".json"
+
+
+def storage_flags(tokens: int) -> list[str]:
+    """Where the attention cache lives. Large sizes keep it in system RAM, so an empty chat takes no VRAM.
+
+    The block cache is exact. Past 512K its RAM cost is too high for a 32 GB PC, so BasinKV stores
+    the cache in 4 bits and reads the most relevant blocks.
+    """
+    if tokens <= FALLBACK_CONTEXT:
+        return []
+    if tokens <= EXACT_LIMIT:
+        return ["--kv", "q8_0", "--kv-block-cache"]
+    return ["--basinkv", "--basinkv-index", "sphere", "--basinkv-kv-quant", "wht_int4"]
+
+
+def ram_mib(args: list[str], tokens: int) -> int | None:
+    """System RAM reserved for the cache, from measured 400K loads on Windows HIP."""
+    if "--kv-block-cache" in args and "q8_0" in args:
+        return round(tokens * 11.7 / 1024)
+    if "--basinkv" in args and "wht_int4" in args:
+        return round(tokens * 5.8 / 1024)
+    return None
+
+
+def add_large(terminal: Path) -> list[int]:
+    """Create the missing large profiles from the installed 32K (or 8K) one. Existing files are never changed."""
+    source = next((path for n in (FALLBACK_CONTEXT, 8192) if (path := terminal / config_filename(n)).is_file()), None)
+    if source is None:
+        return []
+    try:
+        base = json.loads(source.read_text(encoding="utf-8-sig"))
+        if base.get("backend") != "hip" or base.get("arch") != "qwen4exp" or not base.get("model_name", "").startswith(MODEL):
+            return []
+        added = []
+        for tokens in LARGE:
+            dest = terminal / config_filename(tokens)
+            if dest.exists():
+                continue
+            args = [flag for flag in base["args"] if flag != "--kv-whole"]
+            args[args.index("--max-context") + 1] = str(tokens)
+            args += storage_flags(tokens)
+            config = {**base, "args": args, "args_written": args, "model_name": SUPPORTED_PROFILES[tokens],
+                      "env": {**base.get("env", {}), "STRATA_WDDM_MARGIN_MIB": str(LARGE_MARGIN_MIB)},
+                      "display_name": f"Qwen4 35B · {tokens // 1024}K", "log": str(dest.with_suffix(".log"))}
+            staged = dest.with_suffix(".tmp")
+            staged.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+            staged.replace(dest)
+            added.append(tokens)
+        return added
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
 
 
 def install(terminal: Path):
@@ -49,5 +106,5 @@ if __name__ == "__main__":
     if args.install:
         install(args.install.resolve())
     else:
-        tokens = Store(args.startup).engine_context() if args.startup.is_file() else 8192
-        print(config_filename(tokens if tokens in PROFILES else 8192))
+        tokens = Store(args.startup).engine_context() if args.startup.is_file() else DEFAULT_CONTEXT
+        print(config_filename(tokens if tokens in SUPPORTED_PROFILES else 8192))

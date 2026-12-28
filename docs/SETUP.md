@@ -1,6 +1,6 @@
 # Set up Core
 
-Download **Core-Setup-0.1.0-alpha.4-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.4). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
+Download **Core-Setup-0.1.0-alpha.5-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.5). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
 
 Close any running copy of Core. Back up the entire `%LOCALAPPDATA%\Core` profile before upgrading. Run Setup under your regular Windows account. The application installs separately in `%LOCALAPPDATA%\Programs\Core`.
 

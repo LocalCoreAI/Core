@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from time import monotonic
 
 from .agent import run_agent
+from .persona import compose, core_prompt, included
 from .planning import task_steps
 from .budget import allocate_reasoning, fit_prompt
 from .contracts import (
@@ -136,6 +137,8 @@ async def prepare(
     steps = task_steps(current, planned_tools, resuming=resuming, answer_check=bool(answer_tool),
                        tests=bool(trusted_tests), sources=sources) if settings.verification=="local" else []
     system = settings.system_prompt.strip()
+    if included(settings, model.context):
+        system = compose(model.id, system)
     if settings.prompt_policy == "efficient":
         system = "\n\n".join(part for part in (system, EFFICIENCY_PROMPT) if part)
     if instruction := VERBOSITY_PROMPTS.get(settings.verbosity):
@@ -372,7 +375,7 @@ class Harness:
                 raise AppError("The client disconnected during preparation.", 409)
             if plan.messages:
                 estimate = lambda text: (len(text.encode("utf-8")) + 3) // 4
-                parts = {"Profile": original.system_prompt, "Project": instructions, "Sources": reference,
+                parts = {"Core": core_prompt(plan.settings.model) if included(settings, (model or models[0]).context) else "", "Profile": original.system_prompt, "Project": instructions, "Sources": reference,
                          "History and request": "".join(m.content for m in history if m.id in plan.context.included_message_ids),
                          "Tool schemas": "".join(json.dumps(t.spec().parameters) for t in plan.tools)}
                 plan.context.budget_notes.append("Approx. tokens (4 UTF-8 bytes each) · " +

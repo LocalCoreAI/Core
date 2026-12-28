@@ -49,6 +49,7 @@ class Settings(Contract):
     max_tokens: Annotated[int, Field(ge=1, le=32768)] = 2048
     context_window: Annotated[int, Field(ge=256, le=1048576)] | None = None
     system_prompt: Annotated[str, StringConstraints(max_length=16000)] = ""
+    core_prompt: bool = True
     reasoning: ReasoningMode = "default"
     prompt_policy: Literal["default", "efficient"] = "default"
     verbosity: Literal["auto", "concise", "balanced", "detailed"] = "auto"

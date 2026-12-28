@@ -83,7 +83,7 @@ def test_continuation_can_use_the_tail_of_a_partial_answer_without_changing_the_
     history = [message("original", "p" * 3600),
                message("partial", "x" * 4800 + "Last verified item 14.", "assistant", finish_reason="length"),
                message("continue", "Continue the previous answer.")]
-    prepared = asyncio.run(prepare(provider, model, history, Settings(), continuation=True))
+    prepared = asyncio.run(prepare(provider, model, history, Settings(core_prompt=False), continuation=True))
     assert prepared.context.excerpted_message_id == "partial"
     assert prepared.context.estimated_tokens_saved > 0
     assert prepared.messages[0].content == history[0].content

@@ -31,6 +31,7 @@ pub const TRANSCRIPT: &str = "transcript";
 pub const COMPOSER: &str = "composer";
 pub const SELECT_TEXT: &str = "select-text";
 pub const SEARCH_HISTORY: &str = "search-history";
+pub const SETTINGS_BODY: &str = "settings-body";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenLimit {
@@ -91,7 +92,7 @@ struct Draft {
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-struct Preferences {
+pub(crate) struct Preferences {
     pins: HashSet<Uuid>,
     #[serde(default)]
     sidebar_size: Option<f32>,
@@ -101,20 +102,20 @@ struct Preferences {
     prompts: HashMap<String, String>,
     #[serde(default)]
     draft_tests: HashMap<String, String>,
-    reduce_motion: bool,
+    pub(crate) reduce_motion: bool,
     #[serde(default)]
-    gpu: bool,
+    pub(crate) gpu: bool,
     #[serde(default)]
     network_mode: Option<String>,
     #[serde(default)]
-    appearance: u8,
+    pub(crate) appearance: u8,
     /// None until the person has answered. Nothing is contacted before that.
     #[serde(default)]
     updates: Option<bool>,
     #[serde(default)]
     neutral: bool,
     #[serde(default)]
-    name: String,
+    pub(crate) name: String,
 }
 
 impl Preferences {
@@ -256,7 +257,7 @@ pub struct CoreApp {
     drafts: HashMap<Option<Uuid>, Draft>,
     before_edit: HashMap<Uuid, Draft>,
     pub panel_motion: Animation<bool>,
-    preferences: Preferences,
+    pub(crate) preferences: Preferences,
     pub more: bool,
     pub confirming_delete: bool,
     pub suggestions: usize,
@@ -303,8 +304,12 @@ pub enum Message {
     ProfilePage,
     ProjectsMenu,
     AttachMenu,
+    FocusComposer,
+    /// Focus moved from code. Iced repaints after a message, not after a focus change.
+    Focused,
     MenuEnter,
     Traverse(bool),
+    Nudge(i8),
     Anchored(iced::Rectangle),
     ClosePopup,
     BrowseImage,
@@ -441,6 +446,7 @@ pub enum Message {
 
     EditLimit(TokenLimit, String),
     SaveLimit(TokenLimit),
+    StepLimit(TokenLimit, u32),
     SettingsSaved(Result<Settings, String>),
     ToggleReasoning(Uuid),
     ToggleSidebar,
@@ -461,6 +467,7 @@ pub enum Message {
     ProfileName(String),
     PersonalInstructions(text_editor::Action),
     SaveInstructions,
+    ToggleCorePrompt,
     SaveProfile,
     ToggleMore,
     TogglePin,
@@ -803,6 +810,8 @@ impl CoreApp {
                         Key::Character("f") if modifiers.command() => Some(Message::SearchHistory),
                         Key::Named(Named::ArrowDown) => Some(Message::Step(1)),
                         Key::Named(Named::ArrowUp) => Some(Message::Step(-1)),
+                        Key::Named(Named::ArrowRight) => Some(Message::Nudge(1)),
+                        Key::Named(Named::ArrowLeft) => Some(Message::Nudge(-1)),
                         _ => None,
                     }
                 } else {
@@ -1020,6 +1029,13 @@ impl CoreApp {
         } else {
             models.iter().find(|model| &model.id == key)
         }
+    }
+
+    /// The next message can be written during a reply, once the sent one has left the box.
+    pub fn can_draft(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_none_or(|job| job.id.is_some() || !job.consumes_draft)
     }
 
     pub fn may_generate(&self) -> bool {
@@ -1241,6 +1257,9 @@ impl CoreApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::Focused) {
+            return Task::none();
+        }
         if self.project_form
             && matches!(
                 message,
@@ -1259,6 +1278,14 @@ impl CoreApp {
         if self.review_key.is_some() && matches!(message, Message::Escape) {
             self.review_key = None;
             return Task::none();
+        }
+        if let Message::Nudge(delta) = message {
+            // Left and right only move the effort shortcut. Text fields handle their own.
+            return if self.effort_menu.is_some() {
+                self.update(Message::Step(delta.into()))
+            } else {
+                Task::none()
+            };
         }
         if let Some(idx) = self.effort_menu {
             let choices = self
@@ -1324,10 +1351,17 @@ impl CoreApp {
             if self.search_open {
                 return operation::focus(SEARCH_HISTORY);
             }
-            return if reverse {
+            let moved = if reverse {
                 operation::focus_previous()
             } else {
                 operation::focus_next()
+            };
+            return if self.inspector_open && self.inspector_settings {
+                moved.chain(iced::advanced::widget::operate(crate::view::show_focused(
+                    SETTINGS_BODY,
+                )))
+            } else {
+                moved
             };
         }
         if self.more || self.plus.is_some() {
@@ -1456,7 +1490,7 @@ impl CoreApp {
             Message::Escape if self.project_form && !self.saving => {
                 self.project_form = false;
                 self.editing_project = None;
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::ProjectsMenu => {
                 self.projects_open = !self.projects_open;
@@ -1482,7 +1516,7 @@ impl CoreApp {
                     self.archived = false;
                     self.clear_search();
                 }
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::BrowseImage if self.settings_editable() => {
                 self.plus = None;
@@ -1524,7 +1558,7 @@ impl CoreApp {
                         "Clipboard has no text. Use Image to read text from an image file.".into(),
                     );
                 }
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::UsageLoaded(result) => self.usage = Some(result),
             Message::UsageDays(days) => self.usage_days = days,
@@ -1567,10 +1601,11 @@ impl CoreApp {
             Message::NetworkMode(mode) if self.settings_editable() => {
                 self.preferences.network_mode = Some(mode.into());
                 self.save_preferences();
+                self.settings_note();
             }
             Message::Escape | Message::Dictate if self.listening.is_some() => {
                 self.stop_voice();
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::Dictate if self.settings_editable() => {
                 let token = crate::voice::Cancel::default();
@@ -1600,7 +1635,7 @@ impl CoreApp {
                     }
                     Err(e) => self.error = Some(e),
                 }
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::ProfilePage => {
                 let load = self.handle(Message::Preferences("Profile"));
@@ -1613,7 +1648,7 @@ impl CoreApp {
             }
             Message::Palette | Message::Escape if self.palette.is_some() => {
                 self.palette = None;
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::Palette if !self.task_open && !self.lab_open => {
                 self.search_open = false;
@@ -1898,7 +1933,7 @@ impl CoreApp {
                     .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
                 self.quick_setup = false;
                 self.persist_prompt();
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::SetupTab(tab) if self.settings_editable() => {
                 self.quick_setup = true;
@@ -1924,7 +1959,7 @@ impl CoreApp {
                 }
                 self.source_panel = false;
                 self.inspector_open = false;
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::ProjectSources(id, data) => {
                 self.saving = false;
@@ -2054,7 +2089,7 @@ impl CoreApp {
             }
             Message::Escape if self.workspace.is_some() => {
                 self.workspace = None;
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::ReviewItem(index, value) if self.settings_editable() => {
                 if let (Some(b), Some(chat), Some((id, data))) =
@@ -2094,9 +2129,9 @@ impl CoreApp {
                     && s.verification != Verification::Local
                 {
                     s.verification = Verification::Local;
-                    return Task::batch([self.save_settings(s), operation::focus(COMPOSER)]);
+                    return Task::batch([self.save_settings(s), focus_box()]);
                 }
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::ExportArtifact(run) if self.settings_editable() => {
                 if let (Some(b), Some(chat)) = (self.bridge.clone(), self.selected) {
@@ -2154,7 +2189,7 @@ impl CoreApp {
             }
             Message::Escape if self.preview_source.is_some() => {
                 self.preview_source = None;
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::PreviewSource(id) if self.sources.iter().any(|s| s.id == id) => {
                 self.source_query.clear();
@@ -2469,7 +2504,7 @@ impl CoreApp {
                             self.selected = None;
                             self.transcript.clear();
                         }
-                        return operation::focus(COMPOSER);
+                        return focus_box();
                     }
                     Err(error) => {
                         self.provider = None;
@@ -2498,7 +2533,7 @@ impl CoreApp {
                         let focus = if self.hits.contains_key(&id) {
                             self.handle(Message::MatchAt(0))
                         } else {
-                            Task::batch([bottom(), operation::focus(COMPOSER)])
+                            Task::batch([bottom(), focus_box()])
                         };
                         return Task::batch([load, focus]);
                     }
@@ -2519,7 +2554,7 @@ impl CoreApp {
                 self.transcript.clear();
                 self.switch_chat(None);
                 self.error = None;
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::Open(id) if !self.saving && !self.busy() && !self.switching() => {
                 if self.width < 880.0 {
@@ -2604,7 +2639,7 @@ impl CoreApp {
                 self.draft_due = Some(self.now + Duration::from_millis(480));
                 self.composer
                     .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::Compose(_) | Message::Send
                 if self.plus.is_some()
@@ -2612,7 +2647,7 @@ impl CoreApp {
                     || self.search_open
                     || self.palette.is_some() => {}
             Message::Compose(action) => {
-                if !self.busy() || !action.is_edit() {
+                if self.can_draft() || !action.is_edit() {
                     if action.is_edit() {
                         self.draft_due = Some(self.now + Duration::from_millis(480));
                     }
@@ -2623,6 +2658,10 @@ impl CoreApp {
                 if let Some(selection) = &mut self.selection {
                     selection.content.perform(action);
                 }
+            }
+            Message::FocusComposer => return focus_box(),
+            Message::Send if self.busy() && !self.composer.text().trim().is_empty() => {
+                self.flash("Core is still replying. Your message is kept here.")
             }
             Message::Send if self.may_generate() => {
                 let draft = self.composer.text();
@@ -2668,12 +2707,12 @@ impl CoreApp {
                         turn.verification_tests.as_deref().unwrap_or(""),
                     );
                     self.edit = Some(id);
-                    return operation::focus(COMPOSER);
+                    return focus_box();
                 }
             }
             Message::CancelEdit if self.edit.is_some() && !self.busy() => {
                 self.finish_composing();
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::Stop => return self.stop(),
             Message::Approve(id, key, allow) => {
@@ -2767,6 +2806,13 @@ impl CoreApp {
             }
             Message::Section(section) => {
                 self.settings_section = section;
+                let top = operation::snap_to(
+                    SETTINGS_BODY,
+                    scrollable::RelativeOffset {
+                        x: None,
+                        y: Some(0.),
+                    },
+                );
                 self.match_open = true;
                 if section != "Profile" {
                     self.profile_page = false;
@@ -2782,20 +2828,21 @@ impl CoreApp {
                     }
                     self.usage = None;
                     if let Some(b) = self.bridge.clone() {
-                        return Task::perform(
+                        return top.chain(Task::perform(
                             async move { b.usage().await.map_err(|e| e.to_string()) },
                             Message::UsageLoaded,
-                        );
+                        ));
                     }
                 }
                 if section == "Agents & tools"
                     && let Some(bridge) = self.bridge.clone()
                 {
-                    return Task::perform(
+                    return top.chain(Task::perform(
                         async move { bridge.tools().await.map_err(|error| error.to_string()) },
                         Message::ToolCatalog,
-                    );
+                    ));
                 }
+                return top;
             }
             Message::EditVerificationTests(edit) if !self.busy() => {
                 if edit.is_edit() {
@@ -2812,6 +2859,12 @@ impl CoreApp {
                     } else {
                         settings.tool_permissions.push(permission);
                     }
+                    return self.save_settings(settings);
+                }
+            }
+            Message::ToggleCorePrompt if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    settings.core_prompt = !settings.core_prompt;
                     return self.save_settings(settings);
                 }
             }
@@ -2882,10 +2935,15 @@ impl CoreApp {
             Message::SaveLimit(field) if self.settings_editable() => {
                 return self.save_limit(field);
             }
+            Message::StepLimit(field, value) if self.settings_editable() => {
+                self.token_limit_edits.insert(field, value.to_string());
+                return self.save_limit(field);
+            }
             Message::SettingsSaved(result) => {
                 self.saving = false;
                 match result {
                     Ok(settings) => {
+                        self.settings_note();
                         if self.personal_instructions.as_ref() == Some(&settings.system_prompt) {
                             self.personal_instructions = None;
                             self.flash("Instructions saved");
@@ -2955,17 +3013,17 @@ impl CoreApp {
             Message::Escape if self.rename.is_some() => self.rename = None,
             Message::Escape if self.width < 740.0 && self.sidebar_open() => {
                 self.sidebar_override = Some(false);
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::Escape if self.inspector_open => self.inspector_open = false,
             Message::Escape if self.quick_setup => {
                 self.source_panel = false;
                 self.quick_setup = false;
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::Escape if !self.history_query.is_empty() => {
                 self.clear_search();
-                return operation::focus(COMPOSER);
+                return focus_box();
             }
             Message::Escape if self.edit.is_some() && !self.busy() => {
                 return self.handle(Message::CancelEdit);
@@ -3033,10 +3091,12 @@ impl CoreApp {
             Message::SetTheme(value) if value <= 2 => {
                 self.preferences.appearance = value;
                 self.save_preferences();
+                self.settings_note();
             }
             Message::Neutral => {
                 self.preferences.neutral = !self.preferences.neutral;
                 self.save_preferences();
+                self.settings_note();
             }
             Message::ProfileName(value) => self.preferences.name = value.chars().take(40).collect(),
             Message::PersonalInstructions(s) => {
@@ -3068,6 +3128,7 @@ impl CoreApp {
             Message::ToggleGpu => {
                 self.preferences.gpu = !self.preferences.gpu;
                 self.save_preferences();
+                self.settings_note();
             }
             Message::Network => {
                 if let Some(b) = self.bridge.clone() {
@@ -3084,6 +3145,7 @@ impl CoreApp {
             Message::ToggleMotion => {
                 self.preferences.reduce_motion = !self.reduced();
                 self.save_preferences();
+                self.settings_note();
             }
             Message::ToggleMore => {
                 self.menu_index = None;
@@ -3136,7 +3198,7 @@ impl CoreApp {
                     if self.preferences.pins.remove(&id) {
                         self.save_preferences();
                     }
-                    return operation::focus(COMPOSER);
+                    return focus_box();
                 }
             }
             Message::FrameReady(id) => {
@@ -3247,6 +3309,13 @@ impl CoreApp {
             _ => {}
         }
         Task::none()
+    }
+
+    /// A quiet confirmation, only where the settings page can show it.
+    fn settings_note(&mut self) {
+        if self.inspector_open && self.inspector_settings && self.error.is_none() {
+            self.flash("Saved");
+        }
     }
 
     fn flash(&mut self, label: &'static str) {
@@ -3506,6 +3575,10 @@ impl CoreApp {
                 }
                 self.selection = None;
                 tracing::info!(generation_id = %id, "generation started");
+                if self.active.as_ref().is_some_and(|job| job.consumes_draft) {
+                    // The first message swaps the welcome page for the chat.
+                    return Task::batch([self.follow(), focus_box()]);
+                }
             }
             Ok(Change::Delta { id, text }) => {
                 if let Some(entry) = self
@@ -3585,7 +3658,7 @@ impl CoreApp {
                         async move { bridge.conversations().await.map_err(|e| e.to_string()) },
                         Message::HistoryUpdated,
                     );
-                    return Task::batch([task, later, self.follow(), operation::focus(COMPOSER)]);
+                    return Task::batch([task, later, self.follow(), focus_box()]);
                 }
             }
             Err(error) => self.abort_stream(Some(error)),
@@ -3609,7 +3682,7 @@ impl CoreApp {
             )
         } else {
             self.abort_stream(None);
-            operation::focus(COMPOSER)
+            focus_box()
         }
     }
 
@@ -3661,6 +3734,10 @@ fn source_matches(body: &str, query: &str) -> Vec<(usize, usize)> {
             )
         })
         .collect()
+}
+
+fn focus_box() -> Task<Message> {
+    operation::focus(COMPOSER).chain(Task::done(Message::Focused))
 }
 
 fn bottom() -> Task<Message> {
@@ -3737,6 +3814,9 @@ mod tests {
             ("archived-chat", 1050, 720, 1.),
             ("light-project", 600, 640, 1.5),
             ("stream", 790, 690, 1.),
+            ("drafting", 1100, 720, 1.),
+            ("long", 1000, 720, 1.),
+            ("light-long", 520, 640, 1.),
         ] {
             let (mut app, _) = CoreApp::boot();
             app.chrome = true;
@@ -3745,7 +3825,7 @@ mod tests {
             app.settings=Some(serde_json::from_value(serde_json::json!({"model":"Qwen4-35B-A3B","temperature":0.7,"top_p":0.95,"max_tokens":2048,"system_prompt":"","reasoning":"default","prompt_policy":"default","context_policy":"keep","tool_permissions":["sandbox_python"],"auto_verify":true})).unwrap());
             app.preferences.appearance = if matches!(
                 scene,
-                "light" | "privacy" | "models" | "light-chat" | "light-project"
+                "light" | "privacy" | "models" | "light-chat" | "light-project" | "light-long"
             ) {
                 1
             } else {
@@ -3759,8 +3839,16 @@ mod tests {
                     app.update = update::State::Ready(update::Offer::sample());
                 }
                 if scene == "about-off" {
-                    app.update = update::State::Failed("The release page is not available to the public.".into());
+                    app.update = update::State::Failed(
+                        "The release page is not available to the public.".into(),
+                    );
                 }
+            }
+            if matches!(scene, "long" | "light-long") {
+                app.composer = text_editor::Content::with_text(
+                    "Please review this plan before the meeting:\n\n1. Open the new interface and try the editor.\n2. Write a short draft with a list, a table and some code.\n3. Change projects, then check that every draft is still there.\n4. Note which shortcuts were easy to find and which were not.\n\nPoint out anything that is missing or in the wrong order.",
+                );
+                app.send_motion = Animation::new(true);
             }
             if scene == "typing" {
                 app.composer = text_editor::Content::with_text(
@@ -3850,6 +3938,7 @@ mod tests {
                     | "verified"
                     | "approval"
                     | "stream"
+                    | "drafting"
                     | "payload"
                     | "light-chat"
                     | "archived-chat"
@@ -3869,7 +3958,7 @@ mod tests {
                     t.tool_runs=vec![serde_json::from_value(serde_json::json!({"name":"python","ok":true,"status":"succeeded","output":"3 tests passed.","duration_ms":1640})).unwrap()];
                     app.tool_details.insert(t.id);
                 }
-                if matches!(scene, "stream" | "approval" | "payload") {
+                if matches!(scene, "stream" | "drafting" | "approval" | "payload") {
                     let (_, handle) = Task::<Message>::none().abortable();
                     app.active = Some(Active {
                         epoch: 1,
@@ -3893,6 +3982,11 @@ mod tests {
                     }
                 }
                 app.apply_history(chat);
+                if scene == "drafting" {
+                    app.composer =
+                        text_editor::Content::with_text("And how would I keep the original order?");
+                    app.send_motion = Animation::new(true);
+                }
                 if scene == "archived-chat" {
                     app.conversations.push(Conversation {
                         id: app.selected.unwrap(),
@@ -4137,11 +4231,44 @@ mod tests {
         }
     }
     #[test]
+    fn the_next_message_can_be_written_during_a_reply() {
+        let typed = |c| Message::Compose(text_editor::Action::Edit(text_editor::Edit::Insert(c)));
+        let (mut app, _) = CoreApp::boot();
+        app.apply_history(history());
+        let (_, handle) = Task::<Message>::none().abortable();
+        app.composer = text_editor::Content::with_text("sent");
+        app.active = Some(Active {
+            epoch: 1,
+            id: None,
+            handle,
+            stopping: false,
+            consumes_draft: true,
+        });
+        let _ = app.update(typed('x'));
+        assert_eq!(app.composer.text(), "sent", "still being sent");
+        let _ = app.stream(Ok(Change::Started {
+            id: Uuid::nil(),
+            messages: history().messages,
+        }));
+        assert_eq!(app.composer.text(), "");
+        let _ = app.update(typed('h'));
+        let _ = app.update(typed('i'));
+        let _ = app.update(Message::Send);
+        assert_eq!(app.composer.text(), "hi", "Enter waits and keeps the draft");
+        assert!(app.busy() && app.notice.is_some());
+        app.active = None;
+        assert_eq!(app.composer.text(), "hi");
+    }
+
+    #[test]
     fn updates_need_consent_and_never_interrupt_work() {
         let (mut app, _) = CoreApp::boot();
         assert_eq!(app.updates(), None, "asked, never assumed");
         let _ = app.update(Message::CheckUpdate);
-        assert!(matches!(app.update, update::State::Idle), "unpacked copies never check");
+        assert!(
+            matches!(app.update, update::State::Idle),
+            "unpacked copies never check"
+        );
         app.updatable = true;
         let _ = app.update(Message::CheckUpdate);
         assert!(matches!(app.update, update::State::Checking));
@@ -4150,7 +4277,10 @@ mod tests {
         assert!(matches!(app.update, update::State::Downloading(_)));
         let _ = app.update(Message::UpdateReady(Ok(offer)));
         let _ = app.update(Message::CheckUpdate);
-        assert!(matches!(app.update, update::State::Ready(_)), "a timer keeps the finished download");
+        assert!(
+            matches!(app.update, update::State::Ready(_)),
+            "a timer keeps the finished download"
+        );
         assert!(app.can_restart());
         app.lab.state = "running".into();
         assert!(!app.can_restart());

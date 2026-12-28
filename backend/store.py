@@ -116,8 +116,9 @@ class Store:
 
     def engine_context(self) -> int:
         with self.connection() as db:
+            from .engine_profiles import DEFAULT_CONTEXT
             row = db.execute("SELECT document FROM preferences WHERE name = 'engine_context'").fetchone()
-            return int(row[0]) if row else 8192
+            return int(row[0]) if row else DEFAULT_CONTEXT
 
     def save_engine_context(self, tokens: int, models: set[str]) -> Settings:
         with self.connection() as db:

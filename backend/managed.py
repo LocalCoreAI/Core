@@ -98,9 +98,12 @@ class Manager:
         self.folder = Path(folder)
         self.terminal = terminal or Path.home()/"AI Harness/PolyStrata/terminal"
         self.engine = None
+        self.allocation = None
         self.task = None
         self.state = "external"
         self.detail = ""
+        self.notice = ""
+        self.fallback = None
         self.lock = asyncio.Lock()
 
     def pending(self):
@@ -108,7 +111,7 @@ class Manager:
 
     async def start(self, store):
         from .contracts import ProviderConfig
-        from .engine_profiles import config_filename, SUPPORTED_PROFILES as PROFILES
+        from .engine_profiles import FALLBACK_CONTEXT, add_large, config_filename, SUPPORTED_PROFILES as PROFILES
         if (os.getenv("CORE_MANAGED")=="0" or store.provider()!=ProviderConfig() or
                 os.getenv("WORKBENCH_PROVIDER_API_KEY") or not self.terminal.is_dir()):
             return
@@ -116,15 +119,29 @@ class Manager:
             probe.settimeout(.3)
             if probe.connect_ex(("127.0.0.1",8080)) == 0:
                 return
+        self.allocation, self.notice = None, ""
+        await asyncio.to_thread(add_large, self.terminal)
         allocation = store.engine_context()
         if allocation not in PROFILES:
             self.state, self.detail = "failed","No installed profile matches this allocation. Choose a supported engine."
             return
+        smaller = config_filename(FALLBACK_CONTEXT)
+        self.fallback = smaller if allocation > FALLBACK_CONTEXT and (self.terminal/smaller).is_file() else None
         self.engine = Engine(self.terminal,config_filename(allocation),self.folder)
         self.state = "loading"
         self.task = asyncio.create_task(self.monitor())
 
     async def monitor(self):
+        """A size that cannot load must not leave Core without a model, or without a way to choose another size."""
+        await self.watch()
+        if self.state=="failed" and self.allocation is None and self.fallback:
+            smaller, self.fallback = self.fallback, None
+            await self.engine.stop()
+            self.engine = Engine(self.terminal,smaller,self.folder)
+            self.notice = "The larger context did not load, so Core is using 32K. Free some memory, then choose it again."
+            await self.watch()
+
+    async def watch(self):
         try:
             for attempt in range(2):
                 self.state = "restarting" if attempt else "loading"
@@ -164,6 +181,7 @@ class Manager:
         if self.allocation==tokens:
             return
         previous=self.allocation
+        self.notice=""
 
         async def replace(target):
             await self.close()

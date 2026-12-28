@@ -54,7 +54,8 @@ def create_app(
         store.initialize(default_provider)
         async with httpx.AsyncClient(
             trust_env=False, follow_redirects=False, transport=transport,
-            timeout=httpx.Timeout(connect=4, read=180, write=12, pool=5),
+            # A 400K prompt can take minutes to read before the first word. Stop still works.
+            timeout=httpx.Timeout(connect=4, read=1800, write=30, pool=5),
         ) as client:
             app.state.inference = client
             if manager:
@@ -125,6 +126,7 @@ def create_app(
                 if manager and manager.state=="ready" and provider.base_url==manager.engine.url:
                     from .capacity import profile_notes
                     status.engine_context,status.context_choices=manager.allocation, manager.choices()
+                    status.detail=manager.notice or status.detail
                     status.context_notes=profile_notes(manager.terminal,status.context_choices)
                 else:
                     status.engine_context, status.context_choices = await provider.context_options()

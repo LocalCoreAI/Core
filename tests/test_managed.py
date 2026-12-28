@@ -111,3 +111,70 @@ def test_missing_shard_fails_before_launch(tmp_path):
     asyncio.run(manager.monitor())
     assert manager.engine.process is None and manager.state=="failed"
     assert "shard" in manager.detail
+
+
+def test_large_contexts_are_added_once_and_keep_existing_files(tmp_path):
+    from backend import capacity
+    from backend.engine_profiles import DEFAULT_CONTEXT, LARGE, add_large
+    base={"backend":"hip","arch":"qwen4exp","model_name":"qwen4-35b-a3b-ud-iq4_xs-32k","env":{"STRATA_WDDM_MARGIN_MIB":"1536"},
+          "args":["--model","m.gguf","--max-context","32768","--vram-reserve-mib","1024","--kv-whole"]}
+    assert add_large(tmp_path)==[]
+    source=tmp_path/config_filename(32768)
+    source.write_text(json.dumps(base))
+    mine=tmp_path/config_filename(65536)
+    mine.write_text("my own profile")
+    before=source.read_bytes()
+    assert add_large(tmp_path)==[n for n in LARGE if n!=65536]
+    assert add_large(tmp_path)==[]
+    assert source.read_bytes()==before and mine.read_text()=="my own profile"
+    default=json.loads((tmp_path/config_filename(DEFAULT_CONTEXT)).read_text(encoding="utf-8"))
+    assert default["args"][default["args"].index("--max-context")+1]=="409600"
+    assert "--kv-block-cache" in default["args"] and "--kv-whole" not in default["args"]
+    assert default["env"]=={"STRATA_WDDM_MARGIN_MIB":"1024"} and base["env"]["STRATA_WDDM_MARGIN_MIB"]=="1536"
+    largest=json.loads((tmp_path/config_filename(1048576)).read_text(encoding="utf-8"))
+    assert "--basinkv" in largest["args"] and "--kv-block-cache" not in largest["args"]
+    notes=capacity.profile_notes(tmp_path,[409600,1048576])
+    assert "4.6 GB" in notes[409600] and "5.8 GB" in notes[1048576]
+
+
+def test_new_profiles_start_at_400k_and_fall_back(tmp_path, monkeypatch):
+    tried=[]
+    async def launch(engine):
+        config=json.loads(engine.profile.read_bytes())
+        size=int(config["args"][config["args"].index("--max-context")+1])
+        tried.append(size)
+        if size>32768:
+            raise RuntimeError("no room")
+        class Process:
+            async def wait(self): await asyncio.sleep(30)
+        engine.process=Process()
+        return {"max_context":size}
+
+    async def stop(engine): engine.process=None
+
+    store=Store(tmp_path/"test.db")
+    store.initialize(ProviderConfig())
+    assert store.engine_context()==409600
+    (tmp_path/config_filename(32768)).write_text(json.dumps({"backend":"hip","arch":"qwen4exp","exe":__file__,
+        "model_name":"qwen4-35b-a3b-ud-iq4_xs-32k","args":["--model",__file__,"--max-context","32768"]}))
+    monkeypatch.setattr(managed.Engine,"launch",launch)
+    monkeypatch.setattr(managed.Engine,"stop",stop)
+    monkeypatch.delenv("CORE_MANAGED",raising=False)
+    monkeypatch.delenv("WORKBENCH_PROVIDER_API_KEY",raising=False)
+    class Vacant(managed.socket.socket):
+        def connect_ex(self,_): return 1
+
+    async def run():
+        manager=managed.Manager(tmp_path,tmp_path)
+        with monkeypatch.context() as patch:
+            patch.setattr(managed.socket,"socket",Vacant)
+            await manager.start(store)
+        await asyncio.wait_for(ready(manager),5)
+        assert tried==[409600,32768]
+        assert manager.allocation==32768 and "did not load" in manager.notice
+        assert 409600 in manager.choices()
+        await manager.close()
+
+    async def ready(manager):
+        while manager.state!="ready": await asyncio.sleep(.01)
+    asyncio.run(run())

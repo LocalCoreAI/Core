@@ -1,0 +1,49 @@
+"""Core's built-in prompt reaches chats, yields to the user and stays out of benchmarks."""
+import asyncio
+from datetime import date
+from pathlib import Path
+
+from backend.contracts import Capabilities, Message, Model, Settings
+from backend.harness import prepare
+from backend.persona import core_prompt
+from backend.store import now
+
+
+class Provider:
+    async def count_prompt(self, messages, settings, tools=()):
+        return sum(len(m.content) // 4 for m in messages)
+
+    def generation_parameters(self, settings):
+        return {}
+
+
+def system(**settings):
+    model = Model(id="local-model", context=16384, capabilities=Capabilities())
+    history = [Message(id="1", role="user", content="Who are you?", created_at=now())]
+    plan = asyncio.run(prepare(Provider(), model, history, Settings(**settings)))
+    return next((m.content for m in plan.messages if m.role == "system"), "")
+
+
+def test_identity_date_and_model():
+    text = core_prompt("local-model", date(2026, 12, 7))
+    assert text.startswith("You are Core") and "local-model" in text
+    assert text.endswith("Today is Monday, December 7, 2026.")
+    assert len(text) < 1600
+
+
+def test_user_instructions_follow_and_win():
+    text = system(system_prompt="Talk like a pirate.")
+    assert text.index("You are Core") < text.index("follow them.") < text.index("Talk like a pirate.")
+    assert "own instructions" not in system()
+
+
+def test_can_be_turned_off():
+    assert "You are Core" not in system(core_prompt=False)
+    assert "You are Core" not in system(context_window=2048)
+    assert "Use SI." in system(core_prompt=False, system_prompt="Use SI.")
+
+
+def test_old_profiles_get_it_and_benchmarks_do_not():
+    assert Settings.model_validate_json('{"model":"x"}').core_prompt
+    source = (Path(__file__).parents[1] / "backend/lab.py").read_text(encoding="utf-8")
+    assert source.count("Settings(model") == 0 and source.count("Settings(core_prompt=False") >= 2

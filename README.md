@@ -8,7 +8,7 @@
 
 Chat with a local model, bring documents into the conversation, and review code alongside the checks that ran.
 
-[Download Core Alpha 4](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.4/Core-Setup-0.1.0-alpha.4-x64.exe) · [Setup guide](docs/SETUP.md) · [Benchmarks](docs/BENCHMARKS.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
+[Download Core Alpha 5](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.5/Core-Setup-0.1.0-alpha.5-x64.exe) · [Setup guide](docs/SETUP.md) · [Benchmarks](docs/BENCHMARKS.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
 
 </div>
 
@@ -19,7 +19,7 @@ Chat with a local model, bring documents into the conversation, and review code 
 
 ## Try it
 
-1. Download the [setup executable and checksums](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.4). Run the installer under your normal Windows account.
+1. Download the [setup executable and checksums](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.5). Run the installer under your normal Windows account.
 2. Start your trusted local server. Open **Core → Settings → Models** and confirm the endpoint. The default is `http://127.0.0.1:8080/v1`.
 3. Open a new chat with **Ctrl+N**. Attach a short document with **Ctrl+O**, then ask Core to identify open questions and quote the relevant lines.
 

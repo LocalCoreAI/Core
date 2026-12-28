@@ -65,7 +65,11 @@ fn main() -> iced::Result {
         unsafe extern "system" {
             fn MessageBoxW(hwnd: usize, body: *const u16, title: *const u16, style: u32) -> i32;
         }
-        let message:Vec<_>="Core could not start. Run the Core Alpha installer again to repair missing app files.".encode_utf16().chain([0]).collect();
+        let message: Vec<_> =
+            "Core could not start. Run the Core Alpha installer again to repair missing app files."
+                .encode_utf16()
+                .chain([0])
+                .collect();
         let title: Vec<_> = "Core".encode_utf16().chain([0]).collect();
         unsafe {
             MessageBoxW(0, message.as_ptr(), title.as_ptr(), 16);
