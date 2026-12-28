@@ -1,0 +1,38 @@
+[
+  {
+    "id": "direct-product",
+    "category": "calculator",
+    "split": "development",
+    "difficulty": "moderate",
+    "max_tokens": 240,
+    "turns": ["Use the calculator to evaluate 824395721 × 931684573. Return only the integer."],
+    "expected": "768076775302912133"
+  },
+  {
+    "id": "direct-conversion",
+    "category": "conversion",
+    "split": "development",
+    "difficulty": "simple",
+    "max_tokens": 240,
+    "turns": ["Convert 70 inches to cm"],
+    "expected": "177.8 cm"
+  },
+  {
+    "id": "direct-json",
+    "category": "validation",
+    "split": "development",
+    "difficulty": "simple",
+    "max_tokens": 240,
+    "turns": ["Validate this JSON: {\"items\":[{\"name\":\"a\",\"enabled\":true}],\"count\":1}"],
+    "expected": "Valid JSON."
+  },
+  {
+    "id": "early-evidence",
+    "category": "calculator",
+    "split": "holdout",
+    "difficulty": "moderate",
+    "max_tokens": 320,
+    "turns": ["Use the calculator to evaluate (0.48 + 0.17) / 0.91. Explain how to express the result as a fraction in one sentence."],
+    "rubric": "Returns exactly 5/7 with a correct compact explanation. With Auto, inspect the latency and confirm the calculator runs before the first generated token."
+  }
+]

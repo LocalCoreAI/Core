@@ -1,0 +1,111 @@
+# This bootstrap runs only inside CPython WebAssembly. Virtual files provide
+# compatibility. Actual isolation is enforced by the Wasmtime host.
+import builtins, io, os, sys, json, importlib.abc, importlib.util, traceback, re
+
+def run(payload):
+    files = {name: text.encode() for name,text in payload["files"].items()}
+    requested = payload["artifacts"]
+    entry = payload["entry"]
+    sys.argv = [entry]
+    os.environ.clear()
+    original = builtins.open
+    directories=set()
+    def normalized(name):
+        name = os.fspath(name)
+        if name.startswith("./"):
+            name = name[2:]
+        folder,sep,leaf=name.rpartition("/")
+        if sep and folder in directories and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}",leaf):
+            return name
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}",name):
+            raise PermissionError("Only flat in-memory workspace names are supported")
+        return name
+    class Buffer(io.BytesIO):
+        def __init__(self, key, data, persist):
+            super().__init__(data)
+            self.name, self.persist = key,persist
+        def flush(self):
+            if not self.closed and self.persist:
+                files[self.name]=self.getvalue()
+            super().flush()
+        def close(self):
+            if not self.closed:
+                self.flush()
+            super().close()
+    def virtual_open(name,mode="r",buffering=-1,encoding=None,errors=None,newline=None,closefd=True,opener=None):
+        if isinstance(name,(str,os.PathLike)) and os.fspath(name).startswith("/python/lib/") and mode in ("r","rb"):
+            return original(name, mode, buffering, encoding, errors, newline)
+        key=normalized(name)
+        if "r" in mode and key not in files:
+            raise FileNotFoundError(key)
+        if "x" in mode and key in files:
+            raise FileExistsError(key)
+        persist=any(c in mode for c in "wax+")
+        raw=Buffer(key,b"" if "w" in mode else files.get(key,b""),persist)
+        if "a" in mode:
+            raw.seek(0,2)
+        if "b" in mode:
+            return raw
+        return io.TextIOWrapper(raw,encoding=encoding or "utf-8",errors=errors,newline=newline)
+    class Modules(importlib.abc.MetaPathFinder,importlib.abc.Loader):
+        def find_spec(self,name,path=None,target=None):
+            if name+".py" in files:
+                return importlib.util.spec_from_loader(name,self)
+        def create_module(self,spec):
+            return None
+        def exec_module(self,module):
+            name=module.__name__+".py"
+            module.__file__=name
+            exec(compile(files[name],name,"exec"),vars(module))
+    builtins.open=io.open=virtual_open
+    # Only virtual paths are created. No additional WASI preopens.
+    import tempfile
+    tempfile.tempdir="/tmp"
+    directories.add("/tmp")
+    class TemporaryDirectory:
+        def __init__(self,suffix=None,prefix=None,dir=None,ignore_cleanup_errors=False,*,delete=True):
+            if dir is not None and os.fspath(dir)!="/tmp":
+                raise PermissionError("Use the guest temporary directory")
+            leaf=(prefix or "tmp")+os.urandom(6).hex()+(suffix or "")
+            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}",leaf):
+                raise ValueError("Use a simple temporary name")
+            self.name="/tmp/"+leaf
+            self.delete=delete
+            directories.add(self.name)
+        def __enter__(self):
+            return self.name
+        def __exit__(self,*args):
+            if self.delete:
+                self.cleanup()
+        def cleanup(self):
+            directories.discard(self.name)
+            for key in list(files):
+                if key.startswith(self.name+"/"):
+                    files.pop(key)
+    tempfile.TemporaryDirectory=TemporaryDirectory
+    sys.meta_path.append(Modules())
+    import types
+    scope=types.ModuleType("__main__")
+    scope.__file__=entry
+    sys.modules["__main__"]=scope
+    code=0
+    try:
+        exec(compile(files[entry],entry,"exec"),vars(scope))
+    except SystemExit as e:
+        if e.code is not None and e.code!=0:
+            code=1
+            print(str(e),file=sys.stderr)
+    except BaseException:
+        traceback.print_exc()
+        code=1
+    artifacts={}
+    for name in requested:
+        if name in files and len(files[name]) <= (32000 if name.endswith(".py") else 1200):
+            try:
+                artifacts[name]=files[name].decode()
+            except UnicodeError:
+                pass
+    print("\n"+payload["marker"]+json.dumps(artifacts,ensure_ascii=False),flush=True)
+    raise SystemExit(code)
+
+run(json.loads(sys.argv[1]))

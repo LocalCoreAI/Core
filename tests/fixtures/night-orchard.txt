@@ -1,0 +1,338 @@
+"""Night Orchard - a terminal snake game built with the standard library only."""
+
+# Developer-corrected positive control. Test data for the isolated guest only.
+import random
+import sys
+
+HIGH_SCORE_FILE = "night_orchard_high_score.txt"
+DEFAULT_WIDTH = 16
+DEFAULT_HEIGHT = 12
+START_LENGTH = 3
+FOOD_POINTS = 10
+BONUS_POINTS = 50
+MAX_LIVES = 9
+POWERUP_TYPES = ("life", "bonus")
+POWERUP_GLYPHS = {"life": "+", "bonus": "*"}
+
+MENU_TEXT = (
+    "NIGHT ORCHARD\n"
+    "Press ENTER to tick, W A S D to move,\n"
+    "P to pause, Q to quit.\n"
+)
+MENU_CHOICES = (("PLAY", "play"), ("QUIT", "quit"))
+
+
+def _clamp(value, low, high):
+    """Clamp value into [low, high], tolerating non-numeric input."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = low
+    if number < low:
+        return low
+    if number > high:
+        return high
+    return number
+
+
+def _as_text(value):
+    """Return a plain str for text files."""
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except Exception:
+            return ""
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _read_text(path):
+    """Read a whole file as text; return '' when it cannot be read."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return _as_text(handle.read())
+    except Exception:
+        return ""
+
+
+def load_high_score(path=HIGH_SCORE_FILE):
+    """Return the stored high score for path, or 0 when missing/invalid."""
+    text = _read_text(path).strip()
+    if not text:
+        return 0
+    try:
+        return max(0, int(text.splitlines()[0].strip()))
+    except Exception:
+        return 0
+
+
+def save_high_score(path, score):
+    """Write score to path when it beats the stored value; return the best."""
+    try:
+        target = max(0, int(score))
+    except (TypeError, ValueError):
+        target = 0
+    best = max(target, load_high_score(path))
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("%d\n" % best)
+    except Exception:
+        pass
+    return best
+
+
+class Game(object):
+    """Snake in a wrapped orchard grid. y increases downwards."""
+
+    def __init__(self, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT):
+        self.width = _clamp(width, 5, 10000)
+        self.height = _clamp(height, 5, 10000)
+        self.state = "menu"
+        self.paused = False
+        self.lives = 3
+        self.score = 0
+        self.high_score = load_high_score(HIGH_SCORE_FILE)
+        self.direction = (1, 0)
+        self.snake = []
+        self.obstacles = set()
+        self.food = None
+        self.powerups = {}
+        self.message = "Choose PLAY or QUIT."
+        self._rng = random.Random(619)
+        self._reset_board()
+
+    # ------------------------------------------------------------------ setup
+    def _center(self):
+        return (self.width // 2, self.height // 2)
+
+    def _free_tiles(self):
+        taken = set(self.snake) | self.obstacles
+        if self.food is not None:
+            taken.add(self.food)
+        taken.update(self.powerups.keys())
+        tiles = [(x, y) for x in range(self.width) for y in range(self.height)]
+        return [tile for tile in tiles if tile not in taken]
+
+    def _place_obstacles(self):
+        """Nonempty obstacle set kept away from the first three moves."""
+        head_x, head_y = self._center()
+        safe = set()
+        for step in range(START_LENGTH + 4):
+            safe.add(((head_x + step) % self.width, head_y))
+        candidates = [
+            tile for tile in self._free_tiles() if tile not in safe
+        ]
+        count = max(1, min(6, (self.width * self.height) // 24))
+        count = min(count, len(candidates))
+        chosen = set()
+        if count > 0:
+            picked = self._rng.sample(candidates, count)
+            for tile in picked:
+                chosen.add(tile)
+        # Guarantee non-emptiness even on tiny boards.
+        while not chosen:
+            for tile in candidates:
+                if tile not in safe:
+                    chosen.add(tile)
+                    break
+            else:
+                break
+        self.obstacles = set(chosen)
+
+    def _reset_board(self):
+        head_x, head_y = self._center()
+        self.direction = (1, 0)
+        self.snake = [
+            ((head_x - step) % self.width, head_y) for step in range(START_LENGTH)
+        ]
+        self.obstacles = set()
+        self.food = None
+        self.powerups = {}
+        self._place_obstacles()
+        self._spawn_food()
+
+    def _spawn_food(self):
+        free = self._free_tiles()
+        self.food = self._rng.choice(free) if free else None
+
+    def _spawn_powerup(self):
+        free = [tile for tile in self._free_tiles() if tile not in self.obstacles]
+        if not free:
+            return None
+        tile = self._rng.choice(free)
+        kind = self._rng.choice(POWERUP_TYPES)
+        self.powerups[tile] = kind
+        return tile
+
+    # ------------------------------------------------------------------ state
+    def start(self):
+        """Begin a fresh round of play."""
+        self.lives = 3
+        self.score = 0
+        self.paused = False
+        self.state = "playing"
+        self.message = "Eat fruit, dodge the fence posts."
+        self._reset_board()
+        return self
+
+    def _game_over(self):
+        self.state = "gameover"
+        self.paused = False
+        self.high_score = save_high_score(HIGH_SCORE_FILE, self.score)
+        self.message = "Game over. Score %d." % self.score
+
+    def _respawn(self):
+        self._reset_board()
+        self.message = "Crashed! Lives left: %d" % self.lives
+
+    # ------------------------------------------------------------------ input
+    def key(self, char):
+        """Handle one keystroke. Returns True when the game should exit."""
+        if char is None:
+            return False
+        text = _as_text(char)
+        text = text.strip().lower()
+        if self.state in ("menu", "gameover"):
+            if text in ("q", "quit"):
+                return True
+            if text in ("", "play", "1"):
+                self.start()
+            return False
+        if not text:
+            return False
+        letter = text[0]
+
+        # playing
+        if letter == "q":
+            return True
+        if letter == "p":
+            self.paused = not self.paused
+            self.message = "Paused." if self.paused else "Resumed."
+            return False
+        deltas = {"w": (0, -1), "s": (0, 1), "a": (-1, 0), "d": (1, 0)}
+        if letter in deltas:
+            dx, dy = deltas[letter]
+            cur_dx, cur_dy = self.direction
+            if (dx, dy) == (-cur_dx, -cur_dy):
+                return False  # ignore reversals
+            self.direction = (dx, dy)
+        return False
+
+    # ------------------------------------------------------------------ rules
+    def tick(self):
+        """Advance one tile. Returns True when the game just ended."""
+        if self.state != "playing" or self.paused:
+            return False
+        head_x, head_y = self.snake[0]
+        dx, dy = self.direction
+        new_head = ((head_x + dx) % self.width, (head_y + dy) % self.height)
+
+        body = set(self.snake[:-1])  # tail moves away this tick
+        if new_head in self.obstacles or new_head in body:
+            self.lives -= 1
+            if self.lives <= 0:
+                self.lives = 0
+                self._game_over()
+                return True
+            self._respawn()
+            return False
+
+        grew = False
+        if new_head == self.food:
+            self.score += FOOD_POINTS
+            grew = True
+            self.message = "Fruit! +%d" % FOOD_POINTS
+            self._spawn_food()
+        elif new_head in self.powerups:
+            kind = self.powerups.pop(new_head)
+            if kind == "life":
+                self.lives = min(MAX_LIVES, self.lives + 1)
+                self.message = "Lantern lit. +1 life"
+            else:
+                self.score += BONUS_POINTS
+                self.message = "Cider crate! +%d" % BONUS_POINTS
+            grew = True
+
+        self.snake.insert(0, new_head)
+        if not grew and len(self.snake) > 1:
+            self.snake.pop()
+
+        if len(self.powerups) < 2 and self._rng.random() < 0.18:
+            self._spawn_powerup()
+        return False
+
+    # ------------------------------------------------------------------ render
+    def _grid(self):
+        grid = [["." for _ in range(self.width)] for _ in range(self.height)]
+        for x, y in self.obstacles:
+            if 0 <= x < self.width and 0 <= y < self.height:
+                grid[y][x] = "#"
+        for tile, kind in self.powerups.items():
+            x, y = tile
+            if 0 <= x < self.width and 0 <= y < self.height:
+                grid[y][x] = POWERUP_GLYPHS.get(kind, "?")
+        if self.food is not None:
+            fx, fy = self.food
+            if 0 <= fx < self.width and 0 <= fy < self.height:
+                grid[fy][fx] = "o"
+        for index, (x, y) in enumerate(self.snake):
+            if 0 <= x < self.width and 0 <= y < self.height:
+                grid[y][x] = "@" if index == 0 else "O"
+        return grid
+
+    def render(self):
+        """Return the full terminal frame as a string."""
+        lines = []
+        lines.append("NIGHT ORCHARD")
+        lines.append(
+            "score %d   lives %d   best %d   size %dx%d"
+            % (self.score, self.lives, self.high_score, self.width, self.height)
+        )
+        if self.state == "menu":
+            lines.append("")
+            lines.append(MENU_TEXT.rstrip("\n"))
+            lines.append("  [PLAY]")
+            lines.append("  [QUIT]")
+            lines.append("")
+            lines.append("Enter: play   Q: quit")
+            return "\n".join(lines)
+
+        lines.append("+" + "-" * self.width + "+")
+        for row in self._grid():
+            lines.append("|" + "".join(row) + "|")
+        lines.append("+" + "-" * self.width + "+")
+        status = "playing"
+        if self.state == "gameover":
+            status = "GAME OVER"
+        elif self.paused:
+            status = "paused"
+        lines.append("%s   %s" % (status, self.message))
+        lines.append("Enter: tick  WASD: move  P: pause  Q: quit")
+        return "\n".join(lines)
+
+    def show(self):
+        """Print the current frame."""
+        sys.stdout.write(self.render() + "\n")
+
+
+def main():
+    game = Game()
+    game.show()
+    while True:
+        try:
+            key = input().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            break
+        playing = game.state == "playing"
+        if game.key(key):
+            break
+        if not key and playing:
+            game.tick()
+        game.show()
+    save_high_score(HIGH_SCORE_FILE, game.score)
+    return 0
+
+
+if __name__ == "__main__":
+    main()

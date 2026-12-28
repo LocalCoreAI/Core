@@ -1,0 +1,23 @@
+{
+  "barnum-stock": {
+    "max_tokens": 4096
+  },
+  "barnum-speed": {
+    "max_tokens": 4096,
+    "optimization": "speed"
+  },
+  "speed-writing-target-2048": {
+    "max_tokens": 2048,
+    "optimization": "speed",
+    "system_prompt": "For a long essay whose length is left open, write about 900 words across at most five short sections. Include the conclusion in the final section and end there."
+  },
+  "instant-stock-sampler": {
+    "max_tokens": 4096,
+    "reasoning": "instant"
+  },
+  "instant-greedy": {
+    "max_tokens": 4096,
+    "reasoning": "instant",
+    "temperature": 0.0
+  }
+}

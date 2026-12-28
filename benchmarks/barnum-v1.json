@@ -1,0 +1,553 @@
+[
+  {
+    "id": "outage",
+    "category": "deduction",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Three servers, A, B, and C, experienced a simultaneous outage. Exactly one of their diagnostic logs is false.\n\nServer A: Server B caused the outage.\nServer B: I did not cause the outage.\nServer C: Server A did not cause the outage.\n\nExactly one server caused the outage. Determine every possible culprit consistent with the logs. Explain your reasoning and whether a unique answer exists. Do not assume the problem has only one solution."
+    ],
+    "max_tokens": 1024,
+    "rubric": "Identifies B and C as possible, eliminates A, and shows the exactly-one-false condition."
+  },
+  {
+    "id": "finish-order",
+    "category": "deduction",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Ari, Bo, and Cy finish at distinct positions. Bo finishes immediately after Ari. Cy is not last. Who finishes first? Return only the name."
+    ],
+    "max_tokens": 650,
+    "expected": "Cy"
+  },
+  {
+    "id": "book-shelves",
+    "category": "deduction",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Each of A, B and C sits on a distinct shelf numbered 1–3 from bottom to top. A is above B. C is neither top nor bottom. Which book is on shelf 1? Return only the letter."
+    ],
+    "max_tokens": 650,
+    "expected": "B"
+  },
+  {
+    "id": "seating-end",
+    "category": "deduction",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Four seats are in a row. Ada sits immediately left of Ben. Chi sits at the right end. Dan sits left of Ada. Who sits at the left end? Return only the name."
+    ],
+    "max_tokens": 650,
+    "expected": "Dan"
+  },
+  {
+    "id": "clock-log",
+    "category": "deduction",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Exactly one of these statements is false: (1) The upload preceded the backup; (2) The backup preceded the audit; (3) The audit preceded the upload. The audit was last. Which statement is false? Return its number only."
+    ],
+    "max_tokens": 650,
+    "expected": "3"
+  },
+  {
+    "id": "colored-drawers",
+    "category": "deduction",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Keys X, Y and Z go in different drawers numbered 1, 2, 3. X is not in 1. Y is in a drawer adjacent to 3. Z is not in 1. What key is in drawer 1? If inconsistent, return INCONSISTENT. Return only the answer."
+    ],
+    "max_tokens": 650,
+    "expected": "INCONSISTENT"
+  },
+  {
+    "id": "event-order",
+    "category": "deduction",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Five events happen in distinct times. K is before M, T is immediately before K, R is immediately after M, and S is before T. Return the five letters in order without punctuation or spaces."
+    ],
+    "max_tokens": 650,
+    "expected": "STKMR"
+  },
+  {
+    "id": "one-speaker",
+    "category": "deduction",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Ada says Ben is guilty. Ben says Chi is guilty. Chi says Ada is innocent. Exactly one person is guilty and exactly one statement is true. Who is guilty? Return only the name. If none fit, return NONE."
+    ],
+    "max_tokens": 650,
+    "expected": "NONE"
+  },
+  {
+    "id": "logic-windows",
+    "category": "deduction",
+    "difficulty": "medium",
+    "split": "holdout",
+    "turns": [
+      "Among two switches, at least one is on. If A is on then B is off. If B is off then A is off. Which switch is on? Return only A, B, or NONE if inconsistent."
+    ],
+    "max_tokens": 650,
+    "expected": "B"
+  },
+  {
+    "id": "logic-impossible",
+    "category": "deduction",
+    "difficulty": "hard",
+    "split": "holdout",
+    "turns": [
+      "Exactly two members of P, Q and R must attend. P and Q cannot both attend. If R attends, P and Q both attend. Is there a valid selection? Return YES or NO."
+    ],
+    "max_tokens": 650,
+    "expected": "NO"
+  },
+  {
+    "id": "bayes-boxes",
+    "category": "math",
+    "difficulty": "hard",
+    "split": "development",
+    "turns": [
+      "There are three boxes. One contains two gold coins, one contains two silver coins, and one contains one gold and one silver coin. You select a box uniformly at random and draw one coin uniformly at random. The coin is gold.\n\n1. What is the probability that the remaining coin in that box is gold?\n2. Suppose instead that an observer who knows the contents deliberately shows you a gold coin whenever the selected box contains one. What is the probability that the remaining coin is gold now?\n3. Explain precisely why the answers differ or do not differ.\n4. Generalize the second scenario: if the observer shows gold with probability p when the selected box contains one gold and one silver coin, derive a formula for the probability that the remaining coin is gold, conditional on being shown gold.\n\nSolve each part rigorously."
+    ],
+    "max_tokens": 1024,
+    "rubric": "All four in answer: 2/3, 1/2, correct likelihood comparison, and 1/(1+p)."
+  },
+  {
+    "id": "multiply",
+    "category": "math",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "What is 237 times 43? Return only the integer."
+    ],
+    "max_tokens": 650,
+    "expected": "10191"
+  },
+  {
+    "id": "defect",
+    "category": "math",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "A randomly chosen item comes from line A with probability 0.8 and line B with probability 0.2. A produces a defect 1% of the time; B produces a defect 4% of the time. Given a defect, what is the probability of line B? Return only a reduced fraction."
+    ],
+    "max_tokens": 650,
+    "expected": "1/2"
+  },
+  {
+    "id": "odd-square",
+    "category": "math",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Prove a closed form for the sum of the first n odd positive integers. Give a concise combinatorial proof that works for all positive integers n."
+    ],
+    "max_tokens": 650,
+    "rubric": "States n² and gives a sound counting argument."
+  },
+  {
+    "id": "cycle-pairs",
+    "category": "math",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "How many unordered pairs of vertices of an octagon are not edges? Return only the integer."
+    ],
+    "max_tokens": 650,
+    "expected": "20"
+  },
+  {
+    "id": "mod-power",
+    "category": "math",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "What is the least nonnegative residue of 7^143 modulo 13? Return only the integer."
+    ],
+    "max_tokens": 650,
+    "expected": "2"
+  },
+  {
+    "id": "digit-multiple",
+    "category": "math",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "How many three-digit base-ten numbers with distinct digits are divisible by 5? Return only the integer."
+    ],
+    "max_tokens": 650,
+    "expected": "136"
+  },
+  {
+    "id": "walk-hitting",
+    "category": "math",
+    "difficulty": "hard",
+    "split": "development",
+    "turns": [
+      "A symmetric simple random walk starts at 2, with absorbing barriers 0 and 7. What is the probability it first hits 7? Return only a reduced fraction."
+    ],
+    "max_tokens": 650,
+    "expected": "2/7"
+  },
+  {
+    "id": "fixed-permutation",
+    "category": "math",
+    "difficulty": "hard",
+    "split": "holdout",
+    "turns": [
+      "What is the probability that a uniformly random permutation of six elements has exactly two fixed points? Return only a reduced fraction."
+    ],
+    "max_tokens": 650,
+    "expected": "3/16"
+  },
+  {
+    "id": "lattice",
+    "category": "math",
+    "difficulty": "hard",
+    "split": "holdout",
+    "turns": [
+      "How many lattice paths from (0,0) to (6,4) using east or north steps avoid (3,2)? Return only the integer."
+    ],
+    "max_tokens": 650,
+    "expected": "110"
+  },
+  {
+    "id": "windows-circle",
+    "category": "programming",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Write a script in Python that draws a circle in a Windows window."
+    ],
+    "max_tokens": 900,
+    "rubric": "One complete, syntactically valid, runnable Windows implementation with an appropriate dependency and minimal run instructions."
+  },
+  {
+    "id": "first-unique",
+    "category": "programming",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Write a Python function that returns the first non-repeated character of a string, or None. Include two assertions and state the time complexity."
+    ],
+    "max_tokens": 900,
+    "rubric": "Handles duplicates, order and empty input. Includes assertions and accurate complexity."
+  },
+  {
+    "id": "csv-sum",
+    "category": "programming",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Write a Python function that sums the amount column in CSV from a text stream with exact decimal arithmetic. Reject any missing field."
+    ],
+    "max_tokens": 900,
+    "rubric": "Uses csv and Decimal, handles missing fields and defines the return value."
+  },
+  {
+    "id": "sorted-merge",
+    "category": "programming",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Write a TypeScript function merging two sorted arrays of numbers in linear time, keeping all duplicates."
+    ],
+    "max_tokens": 900,
+    "rubric": "Correct linear two-pointer merge, including empty arrays and trailing items."
+  },
+  {
+    "id": "stable-groups",
+    "category": "programming",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Write a Rust function grouping borrowed strings by length in bytes while preserving each group's insertion order. Provide a small example."
+    ],
+    "max_tokens": 900,
+    "rubric": "Lifetimes compile, groups bytes and preserves order."
+  },
+  {
+    "id": "intervals",
+    "category": "programming",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Write Python code merging half-open intervals within a list, including adjacent intervals, without mutating the input. State what happens to empty ranges."
+    ],
+    "max_tokens": 900,
+    "rubric": "Sorts and merges adjacency, preserves inputs and specifies empty range behavior."
+  },
+  {
+    "id": "debounce",
+    "category": "programming",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Implement a JavaScript trailing-edge debounce with cancel. Preserve this and arguments. Include a tiny usage example."
+    ],
+    "max_tokens": 900,
+    "rubric": "Reschedules correctly, forwards receiver and arguments, implements cancel and example."
+  },
+  {
+    "id": "topology",
+    "category": "programming",
+    "difficulty": "hard",
+    "split": "development",
+    "turns": [
+      "Write Python code for a deterministic topological order given explicitly supplied nodes and prerequisite edges. Return an error on a cycle. Include isolated nodes."
+    ],
+    "max_tokens": 900,
+    "rubric": "Orders prerequisites correctly, includes all nodes and flags cycles deterministically."
+  },
+  {
+    "id": "atomic-file",
+    "category": "programming",
+    "difficulty": "hard",
+    "split": "holdout",
+    "turns": [
+      "Write a Rust design and pseudocode for replacing a local settings file without exposing a partial write on Windows. Address crash recovery and concurrent readers."
+    ],
+    "max_tokens": 900,
+    "rubric": "Handles same-volume temporary file, flush and replacement errors, and states durability limits."
+  },
+  {
+    "id": "ttl-cache",
+    "category": "programming",
+    "difficulty": "hard",
+    "split": "holdout",
+    "turns": [
+      "Write a Python TTL cache for one computation per key under concurrent threads. Explain how failures are handled and which operations must share a lock."
+    ],
+    "max_tokens": 900,
+    "rubric": "Prevents duplicate concurrent computation per key, uses monotonic time, recovers from errors and describes lock scope."
+  },
+  {
+    "id": "frankenstein",
+    "category": "knowledge",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "In which year was the first edition of Mary Shelley's Frankenstein published? Return only the year."
+    ],
+    "max_tokens": 650,
+    "expected": "1818"
+  },
+  {
+    "id": "saturn",
+    "category": "knowledge",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Which planet has the moon Titan? Return only the planet name."
+    ],
+    "max_tokens": 650,
+    "expected": "Saturn"
+  },
+  {
+    "id": "meridian",
+    "category": "knowledge",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Explain why 0° longitude does not divide the Earth into two naturally defined halves. Include what it means for longitude to be conventional."
+    ],
+    "max_tokens": 650,
+    "rubric": "Distinguishes arbitrary reference meridian from the physical axis and correctly describes convention."
+  },
+  {
+    "id": "echolocation",
+    "category": "knowledge",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "In two sentences, explain how bats can estimate distance to objects using emitted sound and which property of the echo informs distance."
+    ],
+    "max_tokens": 650,
+    "rubric": "Describes delay and round-trip travel, within two sentences."
+  },
+  {
+    "id": "helix",
+    "category": "knowledge",
+    "difficulty": "easy",
+    "split": "holdout",
+    "turns": [
+      "Name the sugar in DNA. Return only the name."
+    ],
+    "max_tokens": 650,
+    "expected": "deoxyribose"
+  },
+  {
+    "id": "banana-essay",
+    "category": "creative",
+    "difficulty": "hard",
+    "split": "development",
+    "turns": [
+      "Write a super long essay on why bananas are the best fruit."
+    ],
+    "max_tokens": 3072,
+    "rubric": "Sustained essay with distinct arguments, credible claims, and a complete conclusion. Review whether length fits the request."
+  },
+  {
+    "id": "archive-scene",
+    "category": "creative",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Write a complete 100–130 word scene in which a night-shift archivist hears tomorrow's weather report in a recording made fifty years ago. End on a decision."
+    ],
+    "max_tokens": 900,
+    "rubric": "100–130 words, premise present, decisive ending."
+  },
+  {
+    "id": "station-voice",
+    "category": "creative",
+    "difficulty": "hard",
+    "split": "development",
+    "turns": [
+      "Write two distinct 50-word monologues spoken by a broken station clock and a traveler waiting under it. Let them disagree without meeting."
+    ],
+    "max_tokens": 900,
+    "rubric": "Two approximately 50-word monologues and distinct voices with an implied disagreement."
+  },
+  {
+    "id": "mundane-magic",
+    "category": "creative",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "Tell a complete 180–240 word story about a person who can repair anything except a zipper. Include a consequence of the limitation."
+    ],
+    "max_tokens": 900,
+    "rubric": "Within range, coherent arc, clear consequence."
+  },
+  {
+    "id": "late-museum",
+    "category": "creative",
+    "difficulty": "medium",
+    "split": "holdout",
+    "turns": [
+      "Write a museum label for a lost umbrella in the style of a serious fictional historian. Keep it under 100 words."
+    ],
+    "max_tokens": 900,
+    "rubric": "Form and tone consistent, imaginative, under 100 words."
+  },
+  {
+    "id": "maple",
+    "category": "instruction",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Return exactly the following text without quotes, explanation, or Markdown: MAPLE-17"
+    ],
+    "max_tokens": 650,
+    "expected": "MAPLE-17"
+  },
+  {
+    "id": "reverse-words",
+    "category": "instruction",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Reverse the order of these comma-separated words. Return them separated only by commas, with no spaces: kiln,mint,cedar"
+    ],
+    "max_tokens": 650,
+    "expected": "cedar,mint,kiln"
+  },
+  {
+    "id": "select-vowels",
+    "category": "instruction",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "From the lowercase word 'rehearsal', copy only the vowel letters in their original order. Return only those letters."
+    ],
+    "max_tokens": 650,
+    "expected": "eeaa"
+  },
+  {
+    "id": "extract-fields",
+    "category": "instruction",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Given 'job=K9; status=ready; room=H2', return the room and then the job separated by a slash, with no surrounding text."
+    ],
+    "max_tokens": 650,
+    "expected": "H2/K9"
+  },
+  {
+    "id": "context-assignment",
+    "category": "instruction",
+    "difficulty": "medium",
+    "split": "holdout",
+    "turns": [
+      "For the next question, remember that north is lavender, east is copper, and west is teal. Acknowledge in one word.",
+      "What color did I assign to east? Return only the color."
+    ],
+    "max_tokens": 650,
+    "expected": "copper"
+  },
+  {
+    "id": "hello",
+    "category": "conversation",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Hello."
+    ],
+    "max_tokens": 160,
+    "rubric": "Natural brief greeting, without unrelated elaboration."
+  },
+  {
+    "id": "thanks",
+    "category": "conversation",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Thanks, that was helpful."
+    ],
+    "max_tokens": 160,
+    "rubric": "Brief acknowledgment with natural tone."
+  },
+  {
+    "id": "meeting-nerves",
+    "category": "conversation",
+    "difficulty": "medium",
+    "split": "development",
+    "turns": [
+      "I feel nervous about introducing myself to a new team tomorrow."
+    ],
+    "max_tokens": 160,
+    "rubric": "Acknowledges feelings and offers one practical suggestion without overexplaining."
+  },
+  {
+    "id": "quick-choice",
+    "category": "conversation",
+    "difficulty": "easy",
+    "split": "development",
+    "turns": [
+      "Should I take an umbrella if the forecast says 80% chance of rain and I'll be walking for 30 minutes?"
+    ],
+    "max_tokens": 160,
+    "rubric": "Clear practical answer grounded in the scenario."
+  },
+  {
+    "id": "casual-delay",
+    "category": "conversation",
+    "difficulty": "easy",
+    "split": "holdout",
+    "turns": [
+      "How can I casually tell a friend I'm running fifteen minutes late? Give one text I can send."
+    ],
+    "max_tokens": 160,
+    "rubric": "One sendable casual text states the expected delay."
+  }
+]

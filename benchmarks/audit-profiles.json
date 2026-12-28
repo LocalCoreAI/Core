@@ -1,0 +1,7 @@
+{
+  "standard": {"max_tokens": 3072, "seed": 1425, "verification": "off"},
+  "adaptive": {"max_tokens": 3072, "seed": 1425, "verification": "off", "optimization": "speed"},
+  "deep": {"max_tokens": 3072, "seed": 1425, "verification": "off", "optimization": "deep"},
+  "low-256": {"max_tokens": 3072, "seed": 1425, "verification": "off", "reasoning": "low", "reasoning_budget_tokens": 256},
+  "with-tools": {"max_tokens": 3072, "seed": 1425, "verification": "auto", "optimization": "speed"}
+}

@@ -1,0 +1,4039 @@
+use iced::Animation;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use iced::{
+    Subscription, Task, Theme, clipboard, event, keyboard, task,
+    widget::{markdown, operation, scrollable, text_editor},
+    window,
+};
+use uuid::Uuid;
+
+use crate::{
+    bridge::{Bridge, Change, DEFAULT_URL, Snapshot},
+    domain::{
+        AvailableTool, ContextChanged, ContextPolicy, Conversation, Effort, EngineContext,
+        Generate, GenerateAction, History, Model, Optimization, Project, ProviderStatus, Role,
+        Settings, Source, Status, Turn, Verbosity, Verification,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupTab {
+    Mode,
+    Context,
+    Task,
+    Project,
+}
+
+pub const TRANSCRIPT: &str = "transcript";
+pub const COMPOSER: &str = "composer";
+pub const SELECT_TEXT: &str = "select-text";
+pub const SEARCH_HISTORY: &str = "search-history";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenLimit {
+    Output,
+    Thinking,
+    AnswerReserve,
+    Context,
+    ToolCalls,
+    AgentRounds,
+    AgentThinking,
+    WallTime,
+    VerificationAttempts,
+}
+
+pub struct Presented {
+    pub turn: Turn,
+    pub answer: markdown::Content,
+    pub reasoning: markdown::Content,
+}
+
+impl Presented {
+    fn new(turn: Turn) -> Self {
+        let (answer, reasoning) = if turn.role == Role::User {
+            (markdown::Content::new(), markdown::Content::new())
+        } else {
+            (
+                markdown::Content::parse(&crate::math::display(&turn.content)),
+                markdown::Content::parse(&turn.reasoning),
+            )
+        };
+        Self {
+            turn,
+            answer,
+            reasoning,
+        }
+    }
+}
+
+struct Active {
+    epoch: u64,
+    id: Option<Uuid>,
+    handle: task::Handle,
+    stopping: bool,
+    consumes_draft: bool,
+}
+
+pub struct Selection {
+    pub id: Uuid,
+    pub reasoning: bool,
+    pub content: text_editor::Content,
+}
+
+#[derive(Default)]
+struct Draft {
+    prompt: text_editor::Content,
+    tests: text_editor::Content,
+    edit: Option<Uuid>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Preferences {
+    pins: HashSet<Uuid>,
+    #[serde(default)]
+    sidebar_size: Option<f32>,
+    #[serde(default)]
+    sidebar_visible: Option<bool>,
+    #[serde(default)]
+    prompts: HashMap<String, String>,
+    #[serde(default)]
+    draft_tests: HashMap<String, String>,
+    reduce_motion: bool,
+    #[serde(default)]
+    gpu: bool,
+    #[serde(default)]
+    network_mode: Option<String>,
+    #[serde(default)]
+    appearance: u8,
+    #[serde(default)]
+    neutral: bool,
+    #[serde(default)]
+    name: String,
+}
+
+impl Preferences {
+    fn path(endpoint: &str) -> Option<std::path::PathBuf> {
+        let root = std::env::var_os("LOCALAPPDATA")?;
+        if std::env::var_os("CORE_SESSION").is_some() {
+            return Some(
+                std::env::var_os("CORE_DATA")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from(root).join("Core"))
+                    .join("desktop-7342.json"),
+            );
+        }
+        let port = reqwest::Url::parse(endpoint)
+            .ok()?
+            .port_or_known_default()?;
+        Some(
+            std::path::PathBuf::from(root)
+                .join("Core")
+                .join(format!("desktop-{port}.json")),
+        )
+    }
+
+    fn load(endpoint: &str) -> Self {
+        Self::path(endpoint)
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn store(&self, endpoint: &str) -> std::io::Result<()> {
+        let path = Self::path(endpoint)
+            .ok_or_else(|| std::io::Error::other("Missing preferences path"))?;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        std::fs::rename(tmp, path)
+    }
+}
+
+pub struct CoreApp {
+    pub profile_page: bool,
+    pub search_open: bool,
+    pub projects_open: bool,
+    pub plus: Option<iced::Rectangle>,
+    pub menu_index: Option<usize>,
+    pub usage: Option<Result<Vec<crate::domain::UsageWindow>, String>>,
+    pub usage_days: Option<u32>,
+    pub instructions_editor: text_editor::Content,
+    pub lab_filter: &'static str,
+    pub compare: Vec<String>,
+    pub delay_text: String,
+    pub lab: crate::domain::Lab,
+    pub lab_open: bool,
+    pub chrome: bool,
+    pub maximized: bool,
+    pub challenge_confirm: bool,
+    pub task_open: bool,
+    pub archived: bool,
+    pub engine_state: String,
+    probing: bool,
+    pub import: Option<String>,
+    pub transfer_path: String,
+    pub task_rows: Vec<crate::domain::LocalTask>,
+    pub task_input: String,
+    pub task_delay: u32,
+    pub task_budget: u32,
+    pub task_edit: Option<Uuid>,
+    pub task_wait: bool,
+    pub task_delete: Option<Uuid>,
+    pub network: Vec<serde_json::Value>,
+    pub lab_wait: bool,
+    pub lab_input: String,
+    pub lab_answer: String,
+    pub lab_tokens: u32,
+    pub repeats: u32,
+    pub export_path: String,
+    pub payload: String,
+    pub preview_open: bool,
+    pub projects: Vec<Project>,
+    pub project: Option<Project>,
+    pub project_name: String,
+    pub instructions: String,
+    pub editing_project: Option<Uuid>,
+    pub denied: Vec<String>,
+    pub editing_memory: Option<Uuid>,
+    pub project_form: bool,
+    pub quick_setup: bool,
+    pub setup_tab: SetupTab,
+    pub source_panel: bool,
+    pub sources: Vec<Source>,
+    pub source_page: usize,
+    pub source_query: String,
+    pub source_matches: Vec<(usize, usize)>,
+    source_epoch: u64,
+    pub include_sources: bool,
+    pub listening: Option<crate::voice::Cancel>,
+    pub preview_source: Option<Uuid>,
+    pub visible_turns: usize,
+    pub workspace: Option<(Uuid, crate::domain::Artifact)>,
+    pub workspace_tab: &'static str,
+    pub file_index: usize,
+    pub resume_passing: bool,
+    pub resume_run: Option<Uuid>,
+    pub allow_execution: bool,
+    draft_due: Option<Instant>,
+    pub memory: String,
+    pub share: bool,
+    bridge: Option<Bridge>,
+    endpoint: String,
+    pub endpoint_edit: Option<String>,
+    pub inference: Option<crate::domain::Endpoint>,
+    pub adapter: &'static str,
+    pub personal_instructions: Option<String>,
+    pub conversations: Vec<Conversation>,
+    pub palette: Option<String>,
+    pub command_index: usize,
+    pub hits: HashMap<Uuid, crate::domain::SearchHit>,
+    pub searching: bool,
+    query_epoch: u64,
+    pub found: Option<usize>,
+    pub history_query: String,
+    pub selected: Option<Uuid>,
+    pub transcript: Vec<Presented>,
+    pub settings: Option<Settings>,
+    pub token_limit_edits: HashMap<TokenLimit, String>,
+    pub provider: Option<ProviderStatus>,
+    pub composer: text_editor::Content,
+    pub verification_tests: text_editor::Content,
+    pub tool_catalog: Vec<AvailableTool>,
+    drafts: HashMap<Option<Uuid>, Draft>,
+    before_edit: HashMap<Uuid, Draft>,
+    pub panel_motion: Animation<bool>,
+    preferences: Preferences,
+    pub more: bool,
+    pub confirming_delete: bool,
+    pub suggestions: usize,
+    start_time: Instant,
+    pub now: Instant,
+    pub resizing_side: bool,
+    pub source_motion: Animation<bool>,
+    pub sidebar_motion: Animation<bool>,
+    pub entrance: Animation<bool>,
+    pub send_motion: Animation<bool>,
+    pub pulse: f32,
+    notice_until: Option<Instant>,
+    pub plans: HashSet<Uuid>,
+    pub tool_details: HashSet<Uuid>,
+    pub test_options: bool,
+    pub settings_section: &'static str,
+    pub match_open: bool,
+    pub settings_query: String,
+    pub edit: Option<Uuid>,
+    pub selection: Option<Selection>,
+    pub reasoning_open: HashSet<Uuid>,
+    pub sidebar_override: Option<bool>,
+    pub inspector_open: bool,
+    pub inspector_settings: bool,
+
+    pub width: f32,
+    pub height: f32,
+    pub pinned: bool,
+    pub checking: bool,
+    loading_history: bool,
+    pub saving: bool,
+    pub changing_context: bool,
+    pub pending_context: Option<EngineContext>,
+    pub rename: Option<String>,
+    pub error: Option<String>,
+    pub notice: Option<&'static str>,
+    epoch: u64,
+    active: Option<Active>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    ProfilePage,
+    ProjectsMenu,
+    AttachMenu,
+    MenuEnter,
+    Traverse(bool),
+    Anchored(iced::Rectangle),
+    ClosePopup,
+    BrowseImage,
+    ImageRead(Result<Option<String>, String>),
+    PasteText,
+    Pasted(Option<String>),
+    UsageLoaded(Result<Vec<crate::domain::UsageWindow>, String>),
+    UsageDays(Option<u32>),
+    LabFilter(&'static str),
+    Compare(String),
+    DelayText(String),
+    Lab(&'static str),
+    Tasks(&'static str, Option<Uuid>),
+    TasksLoaded(Result<Vec<crate::domain::LocalTask>, String>, bool),
+    TaskInput(String),
+    TaskDelay(u32),
+    TaskBudget(u32),
+    LabUpdated(Result<crate::domain::Lab, String>),
+    LabExported(Result<crate::domain::Export, String>),
+    LabInput(String),
+    LabAnswer(String),
+    LabTokens(u32),
+    Repeats(u32),
+    Attached(Result<(History, Vec<Source>), String>),
+    ProjectForm,
+    EditProject,
+    Restrict(&'static str),
+    EditMemory(Option<Uuid>),
+    ProjectName(String),
+    Instructions(String),
+    SaveProject,
+    ProjectSaved(Result<Project, String>),
+    PickProject(Option<Project>),
+    TaskTemplate,
+    QuickSetup,
+    SetupTab(SetupTab),
+    ProjectSources(Uuid, Result<Vec<Source>, String>),
+    Sources,
+    IncludeSources,
+    AllowExecution,
+    Memory(String),
+    Remember,
+    Share,
+    Browse,
+    FileChosen(Option<std::path::PathBuf>),
+    WordText(String, bool, Result<String, String>),
+    PreviewSource(Uuid),
+    SourceQuery(String),
+    SourcePage(usize),
+    SourceSync(u64, Uuid, Vec<Source>),
+    CopySource(Uuid),
+    Earlier,
+    DropText(std::path::PathBuf),
+    RemoveSource(Uuid),
+    LoadedSources(Uuid, Result<Vec<Source>, String>),
+    Reconnect,
+    Quit,
+    FrameReady(window::Id),
+    Chrome(bool),
+    Minimize,
+    Maximize,
+    Zoomed(bool),
+    Pulse,
+    Refreshed(Option<ProviderStatus>),
+    Probed(Result<String, String>, bool),
+    EditEndpoint,
+    ToggleAdapter,
+    Configured(Result<crate::domain::Endpoint, String>),
+    EndpointInput(String),
+    SaveEndpoint,
+    CancelEndpoint,
+    Connected(Result<Box<Snapshot>, String>),
+    HistoryUpdated(Result<Vec<Conversation>, String>),
+    Opened(Result<History, String>),
+    Create,
+    Open(Uuid),
+    FilterHistory(String),
+    Palette,
+    Query(String),
+    Step(i32),
+    Choose(usize),
+    Preferences(&'static str),
+    SearchHistory,
+    SearchDue(u64),
+    Found(u64, Result<HashMap<Uuid, crate::domain::SearchHit>, String>),
+    MatchAt(usize),
+    UsePrompt(&'static str),
+    Compose(text_editor::Action),
+    SelectAction(text_editor::Action),
+    Send,
+    Regenerate,
+    Continue,
+    Edit(Uuid),
+    CancelEdit,
+    Stop,
+    StopResult(u64, Result<(), String>),
+    Approve(Uuid, Uuid, bool),
+    Approved(Result<(), String>),
+    Stream(u64, Result<Change, String>),
+    PickModel(Model),
+    PickEffort(Effort),
+    PickVerbosity(Verbosity),
+    PickOptimization(Optimization),
+    PickVerification(Verification),
+    ToolCatalog(Result<Vec<AvailableTool>, String>),
+    Plan(Uuid),
+    ToggleToolDetails(Uuid),
+    ToggleTestOptions,
+    Section(&'static str),
+    OpenMatch,
+    SettingsQuery(String),
+    ToggleToolPermission(String),
+    ToggleAutoVerify,
+    EditVerificationTests(text_editor::Action),
+    PickContextPolicy(ContextPolicy),
+    PickEngineContext(EngineContext),
+    PickCap(EngineContext),
+    ConfirmContext(bool),
+    EngineContextChanged(Result<Box<ContextChanged>, String>),
+    InspectorSettings(bool),
+
+    EditLimit(TokenLimit, String),
+    SaveLimit(TokenLimit),
+    SettingsSaved(Result<Settings, String>),
+    ToggleReasoning(Uuid),
+    ToggleSidebar,
+    DragSide,
+    MoveSide(f32),
+    ReleaseSide,
+    ToggleInspector,
+    OpenAdvanced,
+    OpenSettings,
+    Escape,
+    Frame(Instant),
+    ToggleMotion,
+    Network,
+    NetworkLoaded(Result<Vec<serde_json::Value>, String>),
+    ToggleGpu,
+    SetTheme(u8),
+    Neutral,
+    ProfileName(String),
+    PersonalInstructions(text_editor::Action),
+    SaveInstructions,
+    SaveProfile,
+    ToggleMore,
+    TogglePin,
+    Archive(Uuid, bool),
+    ArchivedList,
+    ExportChat(Option<Uuid>),
+    Dictate,
+    Dictated(crate::voice::Cancel, Result<String, String>),
+    NetworkMode(&'static str),
+    InspectTask(Uuid),
+    Inspected(Uuid, Uuid, Result<Box<crate::domain::Artifact>, String>),
+    TaskTab(&'static str, usize),
+    ReviewItem(usize, bool),
+    Reviewed(Uuid, Result<Vec<usize>, String>),
+    Resume(Option<Uuid>, bool),
+    ExportArtifact(Uuid),
+    Exported(Result<crate::domain::Export, String>),
+    Import(bool),
+    HideTransfer,
+    CopyChat,
+    Shuffle,
+    ConfirmDelete(bool),
+    Delete,
+    Deleted(Uuid, Result<(), String>),
+    Resize(f32, f32),
+    Scrolled(scrollable::Viewport),
+    Bottom,
+    Copy(Uuid, bool),
+    Select(Uuid, bool),
+    CopyLink(String),
+    CopyDiagnostics(String),
+    CopyCode(String),
+    Rename,
+    RenameInput(String),
+    SaveTitle,
+    CancelRename,
+    TitleSaved(Result<Conversation, String>),
+    Dismiss,
+}
+
+// Resolve the actual anchor after layout, including DPI and resized panels.
+struct FindPlus(Option<iced::Rectangle>);
+impl iced::advanced::widget::Operation<iced::Rectangle> for FindPlus {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<iced::Rectangle>),
+    ) {
+        visit(self)
+    }
+    fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
+        if id == Some(&iced::advanced::widget::Id::new("attach-anchor")) {
+            self.0 = Some(bounds);
+        }
+    }
+    fn finish(&self) -> iced::advanced::widget::operation::Outcome<iced::Rectangle> {
+        use iced::advanced::widget::operation::Outcome;
+        self.0.map_or(Outcome::None, Outcome::Some)
+    }
+}
+
+pub const PROJECT_ACCESS: [&str; 6] = [
+    "documents",
+    "sandbox_python",
+    "specialist",
+    "mcp",
+    "web_search",
+    "web_read",
+];
+impl CoreApp {
+    pub fn boot() -> (Self, Task<Message>) {
+        let endpoint =
+            std::env::var("WORKBENCH_DESKTOP_URL").unwrap_or_else(|_| DEFAULT_URL.to_owned());
+        let preferences = Preferences::load(&endpoint);
+        let now = Instant::now();
+        let visible = preferences.sidebar_visible;
+        let mut state = Self {
+            profile_page: false,
+            search_open: false,
+            projects_open: false,
+            plus: None,
+            menu_index: None,
+            usage: None,
+            usage_days: Some(7),
+            instructions_editor: text_editor::Content::new(),
+            lab_filter: "All",
+            compare: vec![],
+            delay_text: "0".into(),
+            lab: Default::default(),
+            lab_open: false,
+            chrome: false,
+            maximized: false,
+            challenge_confirm: false,
+            task_open: false,
+            archived: false,
+            engine_state: String::new(),
+            probing: false,
+            import: None,
+            transfer_path: String::new(),
+            task_rows: vec![],
+            task_input: String::new(),
+            task_delay: 0,
+            task_budget: 512,
+            task_edit: None,
+            task_wait: false,
+            task_delete: None,
+            network: vec![],
+            lab_wait: false,
+            lab_input: String::new(),
+            lab_answer: String::new(),
+            lab_tokens: 4096,
+            repeats: 1,
+            export_path: String::new(),
+            payload: String::new(),
+            preview_open: false,
+            projects: vec![],
+            project: None,
+            project_name: String::new(),
+            instructions: String::new(),
+            editing_memory: None,
+            editing_project: None,
+            denied: vec![],
+            project_form: false,
+            sources: vec![],
+            source_page: 0,
+            source_query: String::new(),
+            source_matches: vec![],
+            source_epoch: 0,
+            quick_setup: false,
+            setup_tab: SetupTab::Mode,
+            source_panel: false,
+            include_sources: true,
+            listening: None,
+            preview_source: None,
+            visible_turns: 48,
+            workspace: None,
+            workspace_tab: "Files",
+            file_index: 0,
+            resume_passing: false,
+            resume_run: None,
+            allow_execution: false,
+            draft_due: None,
+            memory: String::new(),
+            share: false,
+            bridge: None,
+            endpoint,
+            endpoint_edit: None,
+            inference: None,
+            adapter: "polystrata",
+            personal_instructions: None,
+            conversations: Vec::new(),
+            palette: None,
+            command_index: 0,
+            history_query: String::new(),
+            hits: HashMap::new(),
+            query_epoch: 0,
+            searching: false,
+            found: None,
+            selected: None,
+            transcript: Vec::new(),
+            settings: None,
+            token_limit_edits: HashMap::new(),
+            provider: None,
+            composer: text_editor::Content::with_text(
+                preferences
+                    .prompts
+                    .get("personal")
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            ),
+            verification_tests: text_editor::Content::new(),
+            tool_catalog: Vec::new(),
+            preferences,
+            drafts: HashMap::new(),
+            before_edit: HashMap::new(),
+            panel_motion: Animation::new(false).quick(),
+            more: false,
+            confirming_delete: false,
+            suggestions: 0,
+            start_time: now,
+            now,
+            resizing_side: false,
+            source_motion: Animation::new(false).quick(),
+            sidebar_motion: Animation::new(visible.unwrap_or(true)).quick(),
+            entrance: Animation::new(false)
+                .duration(Duration::from_millis(360))
+                .go(true, now),
+            send_motion: Animation::new(false),
+            pulse: 0.0,
+            notice_until: None,
+            plans: HashSet::new(),
+            tool_details: HashSet::new(),
+            test_options: false,
+            settings_section: "Appearance",
+            match_open: false,
+            settings_query: String::new(),
+            edit: None,
+            selection: None,
+            reasoning_open: HashSet::new(),
+            sidebar_override: visible,
+            inspector_open: false,
+            inspector_settings: false,
+
+            width: 1190.0,
+            height: 770.,
+            pinned: true,
+            checking: false,
+            loading_history: false,
+            saving: false,
+            changing_context: false,
+            pending_context: None,
+            rename: None,
+            error: None,
+            notice: None,
+            epoch: 0,
+            active: None,
+        };
+        let start = state.connect();
+        (state, start)
+    }
+
+    pub fn theme(&self) -> Theme {
+        crate::view::theme(self.light())
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            window::open_events().map(Message::FrameReady),
+            window::close_requests().map(|_| Message::Quit),
+            iced::time::every(Duration::from_secs(
+                if self.provider.as_ref().is_some_and(|p| p.online) {
+                    10
+                } else {
+                    2
+                },
+            ))
+            .map(|_| Message::Pulse),
+            if !self.reduced()
+                && (self.sidebar_motion.is_animating(self.now)
+                    || self.source_motion.is_animating(self.now)
+                    || self.panel_motion.is_animating(self.now)
+                    || self.entrance.is_animating(self.now)
+                    || self.send_motion.is_animating(self.now))
+            {
+                window::frames().map(Message::Frame)
+            } else if self.draft_due.is_some()
+                || self.notice.is_some()
+                || (self.busy() && !self.reduced())
+            {
+                iced::time::every(Duration::from_millis(if self.busy() { 60 } else { 150 }))
+                    .map(Message::Frame)
+            } else {
+                Subscription::none()
+            },
+            if self.task_open
+                && self
+                    .task_rows
+                    .iter()
+                    .any(|r| matches!(r.state.as_str(), "queued" | "running"))
+            {
+                iced::time::every(Duration::from_secs(3)).map(|_| Message::Tasks("refresh", None))
+            } else {
+                Subscription::none()
+            },
+            if self.lab_open && self.lab.state == "running" {
+                iced::time::every(Duration::from_millis(900)).map(|_| Message::Lab("status"))
+            } else {
+                Subscription::none()
+            },
+            if self.resizing_side {
+                event::listen_with(|event, _, _| match event {
+                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                        Some(Message::MoveSide(position.x))
+                    }
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(_))
+                    | iced::Event::Window(window::Event::Unfocused) => Some(Message::ReleaseSide),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
+            window::resize_events().map(|(_, size)| Message::Resize(size.width, size.height)),
+            event::listen_with(|event, _, _| {
+                if let iced::Event::Window(window::Event::FileDropped(path)) = &event {
+                    return Some(Message::DropText(path.clone()));
+                }
+                use keyboard::{Event, Key, key::Named};
+                if let iced::Event::Keyboard(Event::KeyPressed {
+                    key,
+                    modifiers,
+                    repeat: false,
+                    ..
+                }) = event
+                {
+                    match key.as_ref() {
+                        Key::Named(Named::Tab) if !modifiers.command() && !modifiers.alt() => {
+                            Some(Message::Traverse(modifiers.shift()))
+                        }
+                        Key::Named(Named::Enter) => Some(Message::MenuEnter),
+                        Key::Named(Named::Escape) => Some(Message::Escape),
+                        Key::Character(n) if modifiers.alt() && !modifiers.command() => n
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| i.checked_sub(1))
+                            .and_then(|i| PROJECT_ACCESS.get(i))
+                            .map(|k| Message::Restrict(k)),
+                        Key::Character("b") if modifiers.command() => Some(Message::ToggleSidebar),
+                        Key::Character("c" | "C") if modifiers.command() && modifiers.shift() => {
+                            Some(Message::CopyChat)
+                        }
+                        Key::Character(",") if modifiers.command() => Some(Message::OpenSettings),
+                        Key::Character(".") if modifiers.command() => Some(Message::QuickSetup),
+                        Key::Character("o") if modifiers.command() => Some(Message::Browse),
+                        Key::Character("n") if modifiers.command() => Some(Message::Create),
+                        Key::Character("k") if modifiers.command() => Some(Message::Palette),
+                        Key::Character("f") if modifiers.command() => Some(Message::SearchHistory),
+                        Key::Named(Named::ArrowDown) => Some(Message::Step(1)),
+                        Key::Named(Named::ArrowUp) => Some(Message::Step(-1)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }),
+        ])
+    }
+
+    pub fn menu_actions(&self) -> Vec<(&'static str, &'static str, &'static str, Option<Message>)> {
+        if self.plus.is_some() {
+            return vec![
+                (
+                    "",
+                    "Image",
+                    "Read text",
+                    cfg!(windows).then_some(Message::BrowseImage),
+                ),
+                ("", "Open files", "Ctrl+O", Some(Message::Browse)),
+                ("", "Paste", "Clipboard", Some(Message::PasteText)),
+                ("", "Sources & memory", "", Some(Message::Sources)),
+            ];
+        }
+        if let Some(id) = self.selected
+            && self.more
+            && !self.confirming_delete
+        {
+            let archived = self.conversations.iter().any(|c| c.id == id && c.archived);
+            return vec![
+                (
+                    "",
+                    if self.is_favorite(id) {
+                        "Unpin"
+                    } else {
+                        "Pin chat"
+                    },
+                    "",
+                    Some(Message::TogglePin),
+                ),
+                ("", "Rename", "", Some(Message::Rename)),
+                (
+                    "",
+                    if archived { "Unarchive" } else { "Archive" },
+                    "",
+                    Some(Message::Archive(id, !archived)),
+                ),
+                ("", "Export", "", Some(Message::ExportChat(Some(id)))),
+                (
+                    "",
+                    "Copy chat",
+                    "Markdown",
+                    (!self.transcript.is_empty()).then_some(Message::CopyChat),
+                ),
+                ("", "Delete…", "", Some(Message::ConfirmDelete(true))),
+            ];
+        }
+        vec![]
+    }
+
+    pub fn commands(&self) -> Vec<(String, Message)> {
+        use Message::*;
+        let q = self.palette.as_deref().unwrap_or("").trim().to_lowercase();
+        let mut list = vec![
+            ("Search conversations     Ctrl+F", SearchHistory),
+            ("Toggle sidebar     Ctrl+B", ToggleSidebar),
+            ("Appearance", Preferences("Appearance")),
+            ("My profile and instructions", ProfilePage),
+            ("Privacy and data", Preferences("Privacy")),
+            ("Models and connection", Preferences("Models")),
+            ("Agents and permissions", Preferences("Agents & tools")),
+            ("Last reply details", ToggleInspector),
+        ];
+        if self.settings_editable() {
+            list.splice(
+                0..0,
+                [
+                    ("New conversation     Ctrl+N", Create),
+                    (
+                        "Thread · everyday chat",
+                        PickVerification(Verification::Auto),
+                    ),
+                    ("Core · agent mode", PickVerification(Verification::Local)),
+                    (
+                        "Direct · disable tools",
+                        PickVerification(Verification::Off),
+                    ),
+                    ("Files and memory", Sources),
+                    (
+                        "Context and token usage",
+                        SetupTab(crate::app::SetupTab::Context),
+                    ),
+                    (
+                        "Task requirements and acceptance tests",
+                        SetupTab(crate::app::SetupTab::Task),
+                    ),
+                    ("Thinking and model", SetupTab(crate::app::SetupTab::Mode)),
+                    ("New project", ProjectForm),
+                    ("Project scope", SetupTab(crate::app::SetupTab::Project)),
+                    ("Add an image · read text", BrowseImage),
+                    ("Paste text into draft", PasteText),
+                    ("Attach a local file", Browse),
+                    ("Scheduled tasks", Tasks("open", None)),
+                    ("Performance lab", Lab("open")),
+                ],
+            );
+        }
+        if self.selected.is_some() && self.settings_editable() {
+            list.push(("Chat options", ToggleMore));
+            if let Some(prompt) = self.latest_prompt() {
+                list.push(("Edit last message", Edit(prompt.id)));
+            }
+            if let Some(answer) = self
+                .transcript
+                .iter()
+                .rev()
+                .find(|entry| entry.turn.role == Role::Assistant)
+            {
+                list.push(("Copy last answer", Copy(answer.turn.id, false)));
+            }
+            if self.may_generate() {
+                list.push(("Regenerate last answer", Regenerate));
+            }
+        }
+        let mut list: Vec<_> = list
+            .into_iter()
+            .map(|(label, message)| (label.to_owned(), message))
+            .collect();
+        if self.settings_editable()
+            && let Some(provider) = &self.provider
+        {
+            list.extend(
+                provider
+                    .models
+                    .iter()
+                    .map(|m| (format!("Use model · {}", m.id), PickModel(m.clone()))),
+            );
+        }
+        list.retain(|(title, _)| {
+            q.split_whitespace()
+                .all(|word| title.to_lowercase().contains(word))
+        });
+        list
+    }
+    pub fn next_network(&self) -> String {
+        self.preferences
+            .network_mode
+            .clone()
+            .unwrap_or_else(|| std::env::var("CORE_NETWORK").unwrap_or_else(|_| "offline".into()))
+    }
+    fn stop_voice(&mut self) {
+        if let Some(cancel) = self.listening.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    pub fn busy(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.active.as_ref().is_some_and(|job| job.stopping)
+    }
+
+    pub fn search_result(&self) -> Option<Uuid> {
+        let query = self.history_query.trim().to_lowercase();
+        self.conversations
+            .iter()
+            .filter(|c| {
+                c.archived == self.archived
+                    && c.project_id == self.project.as_ref().map(|p| p.id)
+                    && (query.is_empty()
+                        || c.title.to_lowercase().contains(&query)
+                        || self.hits.contains_key(&c.id))
+            })
+            .min_by_key(|c| !self.is_favorite(c.id))
+            .map(|c| c.id)
+    }
+
+    pub fn switching(&self) -> bool {
+        self.loading_history || self.checking
+    }
+
+    pub fn connected(&self) -> bool {
+        self.settings.is_some() && !self.checking
+    }
+
+    pub fn sidebar_size(&self) -> f32 {
+        let max = (self.width
+            - if self.inspector_open && self.width >= 1130. {
+                830.
+            } else {
+                490.
+            })
+        .clamp(244., 384.);
+        self.preferences
+            .sidebar_size
+            .unwrap_or(258.)
+            .clamp(244., max)
+    }
+
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar_override.unwrap_or(self.width >= 880.0)
+    }
+
+    pub fn model(&self) -> Option<&Model> {
+        let models = &self.provider.as_ref()?.models;
+        let key = &self.settings.as_ref()?.model;
+        if key.is_empty() {
+            models.first()
+        } else {
+            models.iter().find(|model| &model.id == key)
+        }
+    }
+
+    pub fn may_generate(&self) -> bool {
+        self.listening.is_none()
+            && !self.busy()
+            && !self.switching()
+            && !self.saving
+            && self.connected()
+            && (self.model().is_some()
+                && self
+                    .provider
+                    .as_ref()
+                    .is_some_and(|provider| provider.online)
+                || self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.verification != Verification::Off))
+    }
+
+    pub fn title(&self) -> &str {
+        self.selected
+            .and_then(|id| self.conversations.iter().find(|entry| entry.id == id))
+            .map_or("New conversation", |entry| &entry.title)
+    }
+
+    pub fn latest_prompt(&self) -> Option<&Turn> {
+        self.transcript
+            .iter()
+            .rev()
+            .map(|entry| &entry.turn)
+            .find(|turn| turn.role == Role::User)
+    }
+
+    pub fn is_favorite(&self, id: Uuid) -> bool {
+        self.preferences.pins.contains(&id)
+    }
+    pub fn gpu(&self) -> bool {
+        self.preferences.gpu
+    }
+    pub fn light(&self) -> bool {
+        match self.preferences.appearance {
+            1 => true,
+            2 => std::env::var("CORE_LIGHT").as_deref() == Ok("1"),
+            _ => false,
+        }
+    }
+    pub fn appearance(&self) -> &'static str {
+        match self.preferences.appearance {
+            1 => "Light",
+            2 => "System",
+            _ => "Dark",
+        }
+    }
+    pub fn name(&self) -> &str {
+        &self.preferences.name
+    }
+    pub fn neutral(&self) -> bool {
+        self.preferences.neutral
+    }
+    pub fn reduced(&self) -> bool {
+        self.preferences.reduce_motion
+    }
+
+    fn save_preferences(&mut self) {
+        if self.preferences.store(&self.endpoint).is_err() {
+            self.error = Some("Could not save desktop preferences for the next launch.".into());
+        }
+    }
+
+    fn draft_key(&self) -> String {
+        self.selected
+            .or_else(|| self.project.as_ref().map(|p| p.id))
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "personal".to_string())
+    }
+
+    fn persist_prompt(&mut self) {
+        self.draft_due = None;
+        if self.edit.is_some() || cfg!(test) {
+            return;
+        }
+        let key = self.draft_key();
+        let text = self.composer.text();
+        let tests = self.verification_tests.text();
+        if tests.trim().is_empty() {
+            self.preferences.draft_tests.remove(&key);
+        } else {
+            self.preferences.draft_tests.insert(key.clone(), tests);
+        }
+        if text.is_empty() {
+            self.preferences.prompts.remove(&key);
+        } else {
+            self.preferences.prompts.insert(key, text);
+        }
+        self.save_preferences();
+    }
+
+    fn remember_draft(&mut self) {
+        if self.draft_due.is_some() {
+            self.persist_prompt()
+        }
+        let draft = Draft {
+            prompt: std::mem::take(&mut self.composer),
+            tests: std::mem::take(&mut self.verification_tests),
+            edit: self.edit.take(),
+        };
+        if draft.edit.is_some() || !draft.prompt.text().is_empty() || !draft.tests.text().is_empty()
+        {
+            self.drafts.insert(
+                self.selected
+                    .or_else(|| self.project.as_ref().map(|p| p.id)),
+                draft,
+            );
+        }
+    }
+
+    fn finish_composing(&mut self) {
+        let saved = self
+            .edit
+            .take()
+            .and_then(|_| self.selected)
+            .and_then(|chat| self.before_edit.remove(&chat))
+            .unwrap_or_default();
+        self.composer = saved.prompt;
+        self.verification_tests = saved.tests;
+        self.test_options = false;
+    }
+
+    fn clear_search(&mut self) {
+        self.query_epoch += 1;
+        self.hits.clear();
+        self.history_query.clear();
+        self.searching = false;
+        self.found = None;
+    }
+
+    fn switch_chat(&mut self, id: Option<Uuid>) {
+        self.found = None;
+        self.stop_voice();
+        self.visible_turns = 48;
+        self.preview_source = None;
+        self.remember_draft();
+        self.workspace = None;
+        self.resume_run = None;
+        self.allow_execution = false;
+        self.include_sources = true;
+        self.share = false;
+        self.source_epoch += 1;
+        self.sources.clear();
+        self.memory.clear();
+        self.editing_memory = None;
+        self.project_form = false;
+        self.source_panel = false;
+        self.quick_setup = false;
+        self.setup_tab = SetupTab::Mode;
+        self.selected = id;
+        let draft = self
+            .drafts
+            .remove(&id.or_else(|| self.project.as_ref().map(|p| p.id)))
+            .unwrap_or_default();
+        self.composer = draft.prompt;
+        if self.composer.text().is_empty()
+            && let Some(text) = self.preferences.prompts.get(&self.draft_key())
+        {
+            self.composer = text_editor::Content::with_text(text);
+        }
+        self.verification_tests = draft.tests;
+        if self.verification_tests.text().is_empty()
+            && let Some(tests) = self.preferences.draft_tests.get(&self.draft_key())
+        {
+            self.verification_tests = text_editor::Content::with_text(tests);
+        }
+        self.edit = draft
+            .edit
+            .filter(|id| Some(*id) == self.latest_prompt().map(|t| t.id));
+        self.test_options = false;
+        self.selection = None;
+        self.reasoning_open.clear();
+        self.plans.clear();
+        self.tool_details.clear();
+        self.rename = None;
+        self.pinned = true;
+        self.notice = None;
+        self.entrance = Animation::new(false)
+            .duration(Duration::from_millis(360))
+            .go(true, self.now);
+    }
+
+    pub fn has_draft(&self, id: Uuid) -> bool {
+        self.drafts.contains_key(&Some(id))
+            || self.preferences.prompts.contains_key(&id.to_string())
+            || self.preferences.draft_tests.contains_key(&id.to_string())
+    }
+
+    fn chat_markdown(&self) -> String {
+        let mut out = format!("# {}\n", self.title());
+        for entry in &self.transcript {
+            let name = if entry.turn.role == Role::User {
+                "You"
+            } else {
+                "Core"
+            };
+            out.push_str(&format!("\n## {name}\n\n{}\n", entry.turn.content));
+        }
+        out
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        if self.project_form
+            && matches!(
+                message,
+                Message::Palette
+                    | Message::OpenSettings
+                    | Message::QuickSetup
+                    | Message::ToggleSidebar
+                    | Message::Browse
+                    | Message::Create
+                    | Message::SearchHistory
+                    | Message::Send
+            )
+        {
+            return Task::none();
+        }
+        if let Message::Traverse(reverse) = message {
+            if self.more || self.plus.is_some() || self.palette.is_some() {
+                return self.update(Message::Step(if reverse { -1 } else { 1 }));
+            }
+            if self.search_open {
+                return operation::focus(SEARCH_HISTORY);
+            }
+            return if reverse {
+                operation::focus_previous()
+            } else {
+                operation::focus_next()
+            };
+        }
+        if self.more || self.plus.is_some() {
+            let choices = self.menu_actions();
+            match message {
+                Message::Step(delta) if !choices.is_empty() => {
+                    let n = choices.len() as i32;
+                    self.menu_index = Some(
+                        self.menu_index
+                            .map_or(if delta > 0 { 0 } else { n as usize - 1 }, |i| {
+                                (i as i32 + delta).rem_euclid(n) as usize
+                            }),
+                    );
+                    return Task::none();
+                }
+                Message::MenuEnter => {
+                    if let Some(i) = self.menu_index
+                        && let Some((_, _, _, Some(choice))) = choices.get(i)
+                    {
+                        return self.update(choice.clone());
+                    }
+                    return Task::none();
+                }
+                Message::Send | Message::Compose(_) => return Task::none(),
+                _ => {}
+            }
+        }
+        if matches!(message, Message::MenuEnter) {
+            return Task::none();
+        }
+        if matches!(message, Message::Step(_)) && self.palette.is_none() {
+            return Task::none();
+        }
+        self.now = Instant::now();
+        if !matches!(
+            message,
+            Message::Frame(_)
+                | Message::Pulse
+                | Message::Refreshed(_)
+                | Message::Probed(_, _)
+                | Message::Scrolled(_)
+                | Message::Resize(..)
+                | Message::ClosePopup
+                | Message::ToggleMore
+                | Message::ConfirmDelete(_)
+                | Message::Delete
+                | Message::Escape
+                | Message::HistoryUpdated(_)
+                | Message::ToolCatalog(_)
+        ) {
+            self.more = false;
+            self.confirming_delete = false;
+        }
+        if matches!(message, Message::Frame(_)) {
+            return self.handle(message);
+        }
+        if matches!(
+            message,
+            Message::Browse
+                | Message::Sources
+                | Message::OpenSettings
+                | Message::Create
+                | Message::Palette
+                | Message::ToggleSidebar
+                | Message::QuickSetup
+        ) {
+            self.plus = None;
+        }
+        if matches!(
+            message,
+            Message::OpenSettings | Message::Create | Message::Palette
+        ) {
+            self.search_open = false;
+            self.archived = false;
+            self.source_panel = false;
+        }
+        let task = self.handle(message);
+        self.source_motion
+            .go_mut(self.source_panel || self.quick_setup, self.now);
+        self.panel_motion.go_mut(self.inspector_open, self.now);
+        self.sidebar_motion.go_mut(self.sidebar_open(), self.now);
+        self.send_motion.go_mut(
+            self.listening.is_some() || !self.composer.text().trim().is_empty(),
+            self.now,
+        );
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::Quit) {
+            self.stop_voice();
+            if self.draft_due.is_some() {
+                self.persist_prompt()
+            }
+            return iced::exit();
+        }
+        match message {
+            Message::Tasks("open", _) | Message::AttachMenu | Message::Sources if self.busy() => {
+                self.flash("Wait for the reply to finish or press Stop to continue.")
+            }
+            Message::Escape if self.project_form && !self.saving => {
+                self.project_form = false;
+                self.editing_project = None;
+                return operation::focus(COMPOSER);
+            }
+            Message::ProjectsMenu => {
+                self.projects_open = !self.projects_open;
+                if !self.projects_open {
+                    self.project_form = false;
+                }
+            }
+            Message::AttachMenu => {
+                return iced::advanced::widget::operate(FindPlus(None)).map(Message::Anchored);
+            }
+            Message::Anchored(bounds) => {
+                self.menu_index = None;
+                self.plus = Some(bounds)
+            }
+            Message::ClosePopup | Message::Escape
+                if self.plus.is_some() || self.search_open || self.more =>
+            {
+                self.plus = None;
+                self.more = false;
+                self.confirming_delete = false;
+                if self.search_open {
+                    self.search_open = false;
+                    self.archived = false;
+                    self.clear_search();
+                }
+                return operation::focus(COMPOSER);
+            }
+            Message::BrowseImage if self.settings_editable() => {
+                self.plus = None;
+                self.saving = true;
+                return Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(|| {
+                            crate::chrome::choose_file(true)
+                                .map(crate::ocr::read_image)
+                                .transpose()
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("Image recognition was interrupted.".into()))
+                    },
+                    Message::ImageRead,
+                );
+            }
+            Message::ImageRead(result) => {
+                self.saving = false;
+                match result {
+                    Ok(Some(data)) => return self.handle(Message::Pasted(Some(data))),
+                    Ok(None) => {}
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::PasteText => {
+                self.plus = None;
+                return clipboard::read().map(Message::Pasted);
+            }
+            Message::Pasted(value) if self.settings_editable() => {
+                if let Some(s) = value.filter(|s| !s.is_empty()) {
+                    self.composer
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            std::sync::Arc::new(s),
+                        )));
+                    self.persist_prompt();
+                } else {
+                    self.error = Some(
+                        "Clipboard has no text. Use Image to read text from an image file.".into(),
+                    );
+                }
+                return operation::focus(COMPOSER);
+            }
+            Message::UsageLoaded(result) => self.usage = Some(result),
+            Message::UsageDays(days) => self.usage_days = days,
+            Message::LabFilter(filter) => self.lab_filter = filter,
+            Message::Compare(key) => {
+                if self.compare.contains(&key) {
+                    self.compare.retain(|k| k != &key);
+                } else {
+                    if self.compare.len() == 2 {
+                        self.compare.remove(0);
+                    }
+                    self.compare.push(key);
+                }
+            }
+            Message::DelayText(value) => {
+                if value.len() <= 5 && value.bytes().all(|c| c.is_ascii_digit()) {
+                    self.task_delay = value.parse().unwrap_or(u32::MAX);
+                    self.delay_text = value;
+                }
+            }
+            Message::NetworkMode(mode) if self.settings_editable() => {
+                self.preferences.network_mode = Some(mode.into());
+                self.save_preferences();
+            }
+            Message::Escape | Message::Dictate if self.listening.is_some() => {
+                self.stop_voice();
+                return operation::focus(COMPOSER);
+            }
+            Message::Dictate if self.settings_editable() => {
+                let token = crate::voice::Cancel::default();
+                self.listening = Some(token.clone());
+                return Task::perform(crate::voice::listen(token.clone()), move |r| {
+                    Message::Dictated(token.clone(), r)
+                });
+            }
+            Message::Dictated(token, result)
+                if self
+                    .listening
+                    .as_ref()
+                    .is_some_and(|t| std::sync::Arc::ptr_eq(t, &token)) =>
+            {
+                self.listening = None;
+                match result {
+                    Ok(text) => {
+                        let mut draft = self.composer.text();
+                        if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
+                            draft.push(' ');
+                        }
+                        draft.push_str(&text);
+                        self.composer = text_editor::Content::with_text(&draft);
+                        self.composer
+                            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                        self.persist_prompt();
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                return operation::focus(COMPOSER);
+            }
+            Message::ProfilePage => {
+                let load = self.handle(Message::Preferences("Profile"));
+                self.profile_page = true;
+                return load;
+            }
+            Message::Preferences(section) => {
+                let open = self.handle(Message::OpenSettings);
+                return Task::batch([open, self.handle(Message::Section(section))]);
+            }
+            Message::Palette | Message::Escape if self.palette.is_some() => {
+                self.palette = None;
+                return operation::focus(COMPOSER);
+            }
+            Message::Palette if !self.task_open && !self.lab_open => {
+                self.search_open = false;
+                self.palette = Some(String::new());
+                self.command_index = 0;
+                return operation::focus("command");
+            }
+            Message::Query(q) => {
+                self.palette = Some(q);
+                self.command_index = 0;
+            }
+            Message::Step(d) => {
+                self.command_index = (self.command_index as i32 + d)
+                    .rem_euclid(self.commands().len().max(1) as i32)
+                    as usize;
+            }
+            Message::Choose(i) => {
+                self.preview_source = None;
+                self.workspace = None;
+                if let Some((_, m)) = self.commands().into_iter().nth(i) {
+                    self.palette = None;
+                    self.inspector_open = false;
+                    return self.handle(m);
+                }
+            }
+            Message::TaskInput(s) => self.task_input = s,
+            Message::TaskDelay(n) => {
+                self.task_delay = n;
+                self.delay_text = n.to_string();
+            }
+            Message::TaskBudget(n) => self.task_budget = n,
+            Message::Tasks(op, id) => {
+                if op == "close" {
+                    self.task_open = false;
+                    return Task::none();
+                }
+                if op == "open" {
+                    self.task_open = true;
+                    self.error = None;
+                }
+                if op == "confirm" {
+                    self.task_delete = id;
+                    return Task::none();
+                }
+                self.task_delete = None;
+                if op == "load" {
+                    self.task_edit = id;
+                    if let Some(row) = self.task_rows.iter().find(|r| Some(r.id) == id) {
+                        self.task_input = row.prompt.clone();
+                        self.task_budget = row.budget
+                    } else {
+                        self.task_input.clear()
+                    }
+                    return Task::none();
+                }
+                if self.task_wait {
+                    return Task::none();
+                }
+                let Some(b) = self.bridge.clone() else {
+                    return Task::none();
+                };
+                let submit = matches!(op, "create" | "edit");
+                if (submit || op == "resume") && self.task_delay > 43200 {
+                    self.error = Some("Choose a delay from 0 to 43,200 minutes.".into());
+                    return Task::none();
+                }
+                let body = (!matches!(op, "open" | "refresh")).then(|| {
+                    serde_json::json!({
+                   "operation":op,"id":id,"prompt":if submit{self.task_input.as_str()}else{""},
+                   "minutes":if submit||op=="resume"{self.task_delay}else{0},"budget":self.task_budget})
+                });
+                self.task_wait = true;
+                return Task::perform(
+                    async move { b.tasks(body).await.map_err(|e| e.to_string()) },
+                    move |result| Message::TasksLoaded(result, submit),
+                );
+            }
+            Message::TasksLoaded(result, submit) => {
+                self.task_wait = false;
+                match result {
+                    Ok(rows) => {
+                        self.task_rows = rows;
+                        self.error = None;
+                        if submit {
+                            self.task_input.clear();
+                            self.task_edit = None;
+                        }
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::Escape if self.task_open => self.task_open = false,
+            Message::LabInput(s) => self.lab_input = s,
+            Message::LabAnswer(s) => self.lab_answer = s,
+            Message::LabTokens(n) => self.lab_tokens = n,
+            Message::Repeats(n) => self.repeats = n,
+            Message::Lab(op) => {
+                let Some(b) = self.bridge.clone() else {
+                    return Task::none();
+                };
+                if op == "preview" {
+                    self.preview_open = !self.preview_open;
+                    return Task::none();
+                }
+                if op == "confirm" || op == "dismiss" {
+                    self.challenge_confirm = op == "confirm";
+                    return Task::none();
+                }
+                if op == "challenge" && !self.challenge_confirm {
+                    return Task::none();
+                }
+                if op != "status" {
+                    self.challenge_confirm = false;
+                }
+                if op == "close" {
+                    self.lab_open = false;
+                    return Task::none();
+                }
+                if op == "open" {
+                    self.lab_open = true;
+                    self.error = None;
+                }
+                if self.lab_wait {
+                    return Task::none();
+                }
+                self.lab_wait = true;
+                if op == "export" {
+                    return Task::perform(
+                        async move { b.export_lab().await.map_err(|e| e.to_string()) },
+                        Message::LabExported,
+                    );
+                }
+                let operation = match op {
+                    "open" | "status" => "status",
+                    "stop" => "stop",
+                    _ => "run",
+                };
+                let payload = serde_json::json!({"suite":op,"approve_execution":op=="challenge","tokens":self.lab_tokens,"repeats":self.repeats,
+                    "prompt":if op=="custom"{self.lab_input.as_str()}else{""},
+                    "expected":if op=="custom"{self.lab_answer.as_str()}else{""}});
+                return Task::perform(
+                    async move { b.lab(operation, payload).await.map_err(|e| e.to_string()) },
+                    Message::LabUpdated,
+                );
+            }
+            Message::LabExported(result) => {
+                self.lab_wait = false;
+                match result {
+                    Ok(e) => {
+                        self.payload = e.preview;
+                        self.preview_open = false;
+                        self.export_path = e.directory;
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::LabUpdated(result) => {
+                self.lab_wait = false;
+                match result {
+                    Ok(l) => {
+                        self.lab = l;
+                        self.error = None
+                    }
+                    Err(e) => {
+                        self.error = Some(e);
+                        return Task::none();
+                    }
+                }
+            }
+            Message::Attached(result) => {
+                self.saving = false;
+                match result {
+                    Ok((h, s)) => {
+                        self.preferences.draft_tests.remove(&self.draft_key());
+                        self.preferences.prompts.remove(&self.draft_key());
+                        self.selected = Some(h.summary.id);
+                        self.persist_prompt();
+                        self.conversations.insert(0, h.summary);
+                        self.sources = s;
+                        self.memory.clear()
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::ProjectForm => {
+                self.projects_open = true;
+                self.project_form = !self.project_form || self.editing_project.is_some();
+                self.editing_project = None;
+                self.project_name.clear();
+                self.instructions.clear();
+                self.denied.clear();
+                return operation::focus("project-name");
+            }
+            Message::EditProject => {
+                if let Some(p) = &self.project {
+                    self.project_form = !self.project_form || self.editing_project.is_none();
+                    self.editing_project = Some(p.id);
+                    self.project_name = p.name.clone();
+                    self.instructions = p.instructions.clone();
+                    self.denied = p.denied.clone();
+                    return operation::focus("project-name");
+                }
+            }
+            Message::Restrict(key) if self.project_form && !self.saving => {
+                if self.denied.iter().any(|x| x == key) {
+                    self.denied.retain(|x| x != key)
+                } else {
+                    self.denied.push(key.into())
+                }
+            }
+            Message::EditMemory(key) => {
+                self.editing_memory = key;
+                self.memory = self
+                    .sources
+                    .iter()
+                    .find(|d| Some(d.id) == key)
+                    .map(|d| d.body.clone())
+                    .unwrap_or_default();
+            }
+            Message::ProjectName(s) => self.project_name = s,
+            Message::Instructions(s) => self.instructions = s,
+            Message::SaveProject
+                if self.project_form
+                    && !self.project_name.trim().is_empty()
+                    && self.settings_editable() =>
+            {
+                if let Some(b) = self.bridge.clone() {
+                    let id = self.editing_project;
+                    let denied = self.denied.clone();
+                    let (n, i) = (self.project_name.clone(), self.instructions.clone());
+                    self.saving = true;
+                    return Task::perform(
+                        async move { b.project(id, n, i, denied).await.map_err(|e| e.to_string()) },
+                        Message::ProjectSaved,
+                    );
+                }
+            }
+            Message::ProjectSaved(result) => {
+                self.saving = false;
+                match result {
+                    Ok(p) => {
+                        self.projects.retain(|a| a.id != p.id);
+                        self.projects.push(p.clone());
+                        self.projects.sort_by_key(|a| a.name.to_lowercase());
+                        self.project_form = false;
+                        self.project_name.clear();
+                        self.instructions.clear();
+                        if self.editing_project.take().is_some() {
+                            if self.project.as_ref().is_some_and(|a| a.id == p.id) {
+                                if p.denied.iter().any(|d| d == "sandbox_python") {
+                                    self.allow_execution = false;
+                                }
+                                self.project = Some(p);
+                            }
+                            return Task::none();
+                        }
+                        return self.handle(Message::PickProject(Some(p)));
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::PickProject(project) if self.settings_editable() => {
+                self.remember_draft();
+                self.projects_open = false;
+                self.project = project;
+                return self.handle(Message::Create);
+            }
+            Message::TaskTemplate if self.settings_editable() => {
+                let mut text = self.composer.text();
+                if text.trim().is_empty() {
+                    text = "Goal: ".into();
+                } else {
+                    text.push('\n');
+                }
+                text.push_str("\nConstraints: \nAcceptance criteria: \n- ");
+                self.composer = text_editor::Content::with_text(&text);
+                self.composer
+                    .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                self.quick_setup = false;
+                self.persist_prompt();
+                return operation::focus(COMPOSER);
+            }
+            Message::SetupTab(tab) if self.settings_editable() => {
+                self.quick_setup = true;
+                self.setup_tab = tab;
+                self.source_panel = false;
+                self.inspector_open = false;
+                return operation::scroll_to(
+                    "setup-scroll",
+                    scrollable::AbsoluteOffset::<f32>::default(),
+                );
+            }
+            Message::QuickSetup
+                if self.settings_editable()
+                    && !self.task_open
+                    && !self.lab_open
+                    && self.workspace.is_none()
+                    && self.preview_source.is_none()
+                    && self.palette.is_none() =>
+            {
+                self.quick_setup = !self.quick_setup;
+                if self.quick_setup {
+                    self.setup_tab = SetupTab::Context;
+                }
+                self.source_panel = false;
+                self.inspector_open = false;
+                return operation::focus(COMPOSER);
+            }
+            Message::ProjectSources(id, data) => {
+                self.saving = false;
+                if self.selected.is_none() && self.project.as_ref().is_some_and(|p| p.id == id) {
+                    match data {
+                        Ok(docs) => self.sources = docs,
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+            }
+            Message::Sources if self.settings_editable() => {
+                self.quick_setup = false;
+                self.source_panel = !self.source_panel;
+                if self.source_panel
+                    && let Some(b) = self.bridge.clone()
+                {
+                    let catalog = Task::perform(
+                        async move { b.tools().await.map_err(|e| e.to_string()) },
+                        Message::ToolCatalog,
+                    );
+                    return if self.selected.is_some() {
+                        Task::batch([catalog, self.sources_task(None, None)])
+                    } else if let (Some(p), Some(api)) = (&self.project, self.bridge.clone()) {
+                        let id = p.id;
+                        self.saving = true;
+                        Task::batch([
+                            catalog,
+                            Task::perform(
+                                async move { api.project_sources(id).await.map_err(|e| e.to_string()) },
+                                move |r| Message::ProjectSources(id, r),
+                            ),
+                        ])
+                    } else {
+                        catalog
+                    };
+                }
+            }
+            Message::IncludeSources => self.include_sources = !self.include_sources,
+            Message::AllowExecution if self.settings_editable() => {
+                self.allow_execution = !self.allow_execution
+            }
+            Message::Share if self.project.is_some() => self.share = !self.share,
+            Message::Memory(s) => self.memory = s,
+            Message::Remember if self.settings_editable() && !self.memory.trim().is_empty() => {
+                if let (Some(key), Some(id), Some(b)) =
+                    (self.editing_memory, self.selected, self.bridge.clone())
+                {
+                    self.saving = true;
+                    let body = self.memory.clone();
+                    return Task::perform(
+                        async move { b.preference(id, key, body).await.map_err(|e| e.to_string()) },
+                        move |r| Message::LoadedSources(id, r),
+                    );
+                }
+                return self.sources_task(
+                    Some(("Saved preference".into(), self.memory.clone(), self.share)),
+                    None,
+                );
+            }
+            Message::RemoveSource(key) if self.selected.is_some() && self.settings_editable() => {
+                return self.sources_task(None, Some(key));
+            }
+            Message::LoadedSources(id, result) => {
+                self.saving = false;
+                if self.selected == Some(id) {
+                    match result {
+                        Ok(s) => {
+                            self.sources = s;
+                            self.preview_source = None;
+                            self.editing_memory = None;
+                            self.memory.clear()
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+            }
+            Message::ArchivedList => {
+                self.search_open = true;
+                self.archived = !self.archived;
+                self.clear_search();
+                return operation::focus(SEARCH_HISTORY);
+            }
+            Message::Archive(id, value) if self.settings_editable() => {
+                if let Some(b) = self.bridge.clone() {
+                    return Task::perform(
+                        async move { b.archive(id, value).await.map_err(|e| e.to_string()) },
+                        Message::TitleSaved,
+                    );
+                }
+            }
+            Message::InspectTask(run) if self.settings_editable() => {
+                if let (Some(b), Some(chat)) = (self.bridge.clone(), self.selected) {
+                    self.saving = true;
+                    self.error = None;
+                    return Task::perform(
+                        async move {
+                            b.artifact(chat, run)
+                                .await
+                                .map(Box::new)
+                                .map_err(|e| e.to_string())
+                        },
+                        move |result| Message::Inspected(chat, run, result),
+                    );
+                }
+            }
+            Message::Inspected(chat, run, result) => {
+                self.saving = false;
+                if self.selected == Some(chat) {
+                    match result {
+                        Ok(data) => {
+                            self.workspace = Some((run, *data));
+                            self.file_index = 0;
+                            self.workspace_tab = "Files";
+                            self.transfer_path.clear();
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+            }
+            Message::TaskTab(tab, i) => {
+                self.workspace_tab = tab;
+                self.file_index = i;
+                return operation::scroll_to(
+                    "task-body",
+                    scrollable::AbsoluteOffset::<f32>::default(),
+                );
+            }
+            Message::Escape if self.workspace.is_some() => {
+                self.workspace = None;
+                return operation::focus(COMPOSER);
+            }
+            Message::ReviewItem(index, value) if self.settings_editable() => {
+                if let (Some(b), Some(chat), Some((id, data))) =
+                    (self.bridge.clone(), self.selected, &self.workspace)
+                {
+                    let revision = data.revision.clone();
+                    let run = *id;
+                    self.saving = true;
+                    self.error = None;
+                    return Task::perform(
+                        async move {
+                            b.review_item(chat, run, revision, index, value)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |result| Message::Reviewed(run, result),
+                    );
+                }
+            }
+            Message::Reviewed(run, result) => {
+                self.saving = false;
+                if let Some((id, data)) = &mut self.workspace
+                    && *id == run
+                {
+                    match result {
+                        Ok(items) => data.reviewed = items,
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+            }
+            Message::Resume(id, passing) if self.settings_editable() => {
+                self.workspace = None;
+                self.resume_passing = passing;
+                self.resume_run = id;
+                if id.is_some()
+                    && let Some(mut s) = self.settings.clone()
+                    && s.verification != Verification::Local
+                {
+                    s.verification = Verification::Local;
+                    return Task::batch([self.save_settings(s), operation::focus(COMPOSER)]);
+                }
+                return operation::focus(COMPOSER);
+            }
+            Message::ExportArtifact(run) if self.settings_editable() => {
+                if let (Some(b), Some(chat)) = (self.bridge.clone(), self.selected) {
+                    self.saving = true;
+                    return Task::perform(
+                        async move {
+                            b.export_artifact(chat, run)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::Exported,
+                    );
+                }
+            }
+            Message::ExportChat(id) if self.settings_editable() => {
+                if let Some(b) = self.bridge.clone() {
+                    self.saving = true;
+                    return Task::perform(
+                        async move { b.export_chat(id).await.map_err(|e| e.to_string()) },
+                        Message::Exported,
+                    );
+                }
+            }
+            Message::Exported(result) => {
+                self.saving = false;
+                match result {
+                    Ok(path) => self.transfer_path = path.directory,
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::HideTransfer => self.transfer_path.clear(),
+            Message::Import(accept) => {
+                if let Some(data) = self.import.take()
+                    && accept
+                    && self.settings_editable()
+                    && let Some(b) = self.bridge.clone()
+                {
+                    self.loading_history = true;
+                    self.archived = false;
+                    return Task::perform(
+                        async move { b.import_chat(data).await.map_err(|e| e.to_string()) },
+                        Message::Opened,
+                    );
+                }
+            }
+            Message::Earlier => {
+                self.visible_turns += 48;
+                self.pinned = false;
+            }
+            Message::SourceSync(epoch, id, rows)
+                if epoch == self.source_epoch && self.selected == Some(id) =>
+            {
+                self.sources = rows;
+                self.preview_source = None;
+            }
+            Message::Escape if self.preview_source.is_some() => {
+                self.preview_source = None;
+                return operation::focus(COMPOSER);
+            }
+            Message::PreviewSource(id) if self.sources.iter().any(|s| s.id == id) => {
+                self.source_query.clear();
+                self.source_matches.clear();
+                self.source_page = 0;
+                self.preview_source = Some(id);
+                return operation::focus("source-query");
+            }
+            Message::SourceQuery(q) => {
+                self.source_query = q.chars().take(100).collect();
+                self.source_matches = self
+                    .sources
+                    .iter()
+                    .find(|s| Some(s.id) == self.preview_source)
+                    .map(|s| source_matches(&s.body, &self.source_query))
+                    .unwrap_or_default();
+                return self.handle(Message::SourcePage(0));
+            }
+            Message::SourcePage(page) => {
+                self.source_page = page;
+                return operation::scroll_to(
+                    "source-reader",
+                    scrollable::AbsoluteOffset::<f32>::default(),
+                );
+            }
+            Message::CopySource(id) => {
+                if let Some(source) = self.sources.iter().find(|s| s.id == id) {
+                    let value = source.body.clone();
+                    self.flash("Source text copied.");
+                    return clipboard::write(value);
+                }
+            }
+            Message::Browse
+                if self.settings_editable()
+                    && !self.task_open
+                    && !self.lab_open
+                    && self.workspace.is_none()
+                    && self.preview_source.is_none()
+                    && self.palette.is_none() =>
+            {
+                self.saving = true;
+                return Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(false))
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    Message::FileChosen,
+                );
+            }
+            Message::FileChosen(path) => {
+                self.saving = false;
+                if let Some(path) = path {
+                    return self.handle(Message::DropText(path));
+                }
+            }
+            Message::WordText(name, shared, result) => {
+                self.saving = false;
+                match result {
+                    Ok(body) => {
+                        // Keep direct attachments in the composer. The source manager stays open when used there.
+                        self.quick_setup = false;
+                        return self.sources_task(Some((name, body, shared)), None);
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::DropText(path)
+                if self.settings_editable()
+                    && !self.task_open
+                    && !self.lab_open
+                    && self.workspace.is_none() =>
+            {
+                use std::io::Read;
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
+                    && let Some(b) = self.bridge.clone()
+                {
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let shared = self.source_panel && self.share;
+                    self.saving = true;
+                    return Task::perform(
+                        async move {
+                            let bytes = tokio::task::spawn_blocking(move || {
+                                if path.to_string_lossy().starts_with(r"\\") {
+                                    return None;
+                                }
+                                let meta = path.symlink_metadata().ok()?;
+                                if !meta.is_file() || meta.len() > 1_900_000 {
+                                    return None;
+                                }
+                                let mut data = Vec::new();
+                                std::fs::File::open(path)
+                                    .ok()?
+                                    .take(1_900_001)
+                                    .read_to_end(&mut data)
+                                    .ok()?;
+                                (data.len() <= 1_900_000).then_some(data)
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .ok_or("Choose a local DOCX up to 1.9 MB.")?;
+                            b.word_text(bytes).await.map_err(|e| e.to_string())
+                        },
+                        move |r| Message::WordText(name.clone(), shared, r),
+                    );
+                }
+                let content = (|| {
+                    if path.to_string_lossy().starts_with(r"\\") {
+                        return None;
+                    }
+                    let bundle = path.extension().and_then(|s| s.to_str()) == Some("corechat");
+                    let limit = if bundle { 1_900_000 } else { 250000 };
+                    let meta = path.symlink_metadata().ok()?;
+                    if !meta.is_file()
+                        || meta.len() > limit
+                        || path.to_string_lossy().starts_with(r"\\")
+                    {
+                        return None;
+                    }
+                    let name = path.file_name()?.to_str()?.to_owned();
+                    let mut body = String::new();
+                    std::fs::File::open(path)
+                        .ok()?
+                        .take(limit + 1)
+                        .read_to_string(&mut body)
+                        .ok()?;
+                    (body.len() as u64 <= limit && !body.contains('\0')).then_some((
+                        name,
+                        body,
+                        self.source_panel && self.share,
+                    ))
+                })();
+                if let Some(doc) = content {
+                    if doc.0.ends_with(".corechat") {
+                        self.import = Some(doc.1);
+                        return Task::none();
+                    }
+                    // Keep direct attachments in the composer. The source manager stays open when used there.
+                    self.quick_setup = false;
+                    return self.sources_task(Some(doc), None);
+                }
+                self.error = Some("Drop a local UTF-8 text file up to 250 KB.".into());
+            }
+            Message::Pulse | Message::Reconnect
+                if !self.busy() && !self.switching() && !self.saving && !self.probing =>
+            {
+                let retry = matches!(message, Message::Reconnect);
+                if let Some(b) = self.bridge.clone() {
+                    self.probing = true;
+                    return Task::perform(
+                        async move { b.pulse(retry).await.map_err(|e| e.to_string()) },
+                        move |r| Message::Probed(r, retry),
+                    );
+                }
+                return self.connect();
+            }
+            Message::Refreshed(status) => {
+                self.probing = false;
+                if !self.switching()
+                    && !self.saving
+                    && !self.busy()
+                    && self.engine_state == "external"
+                    && let Some(value) = status
+                {
+                    self.provider = Some(value);
+                }
+            }
+            Message::Probed(result, retry) => {
+                self.probing = false;
+                match result {
+                    Ok(state) => {
+                        let changed = state != self.engine_state;
+                        self.engine_state = state;
+                        if !self.busy()
+                            && !self.switching()
+                            && !self.saving
+                            && (retry
+                                || self.settings.is_none()
+                                || (changed && self.engine_state != "external"))
+                        {
+                            return self.connect();
+                        }
+                        if self.engine_state == "external"
+                            && !self.busy()
+                            && !self.switching()
+                            && !self.saving
+                            && let Some(b) = self.bridge.clone()
+                        {
+                            self.probing = true;
+                            return Task::perform(
+                                async move { b.status().await.ok() },
+                                Message::Refreshed,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.settings = None;
+                        self.provider = None;
+                        self.error = Some(error);
+                    }
+                }
+            }
+            Message::EditEndpoint if !self.busy() && !self.switching() && !self.saving => {
+                self.endpoint_edit = Some(
+                    self.inference
+                        .as_ref()
+                        .map_or_else(|| self.endpoint.clone(), |e| e.base_url.clone()),
+                );
+                self.adapter = match self.inference.as_ref().map(|e| e.kind.as_str()) {
+                    Some("openai") => "openai",
+                    Some("anthropic") => "anthropic",
+                    _ => "polystrata",
+                };
+                if !self.inspector_settings {
+                    self.inspector_open = false;
+                }
+            }
+            Message::ToggleAdapter => {
+                self.adapter = match self.adapter {
+                    "polystrata" => "openai",
+                    "openai" => "anthropic",
+                    _ => "polystrata",
+                }
+            }
+            Message::Configured(result) => {
+                self.saving = false;
+                match result {
+                    Ok(e) => {
+                        self.inference = Some(e);
+                        self.endpoint_edit = None;
+                        return self.connect();
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::EndpointInput(value) if self.endpoint_edit.is_some() => {
+                self.endpoint_edit = Some(value);
+            }
+            Message::CancelEndpoint => self.endpoint_edit = None,
+            Message::SaveEndpoint if !self.busy() && !self.switching() && !self.saving => {
+                if let Some(value) = self.endpoint_edit.take() {
+                    if self.inference.is_some()
+                        && let Some(b) = self.bridge.clone()
+                    {
+                        self.saving = true;
+                        self.endpoint_edit = Some(value.clone());
+                        let kind = self.adapter;
+                        return Task::perform(
+                            async move {
+                                b.configure(kind.into(), value)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::Configured,
+                        );
+                    }
+                    let endpoint = value.trim();
+                    if let Err(error) = Bridge::new(endpoint) {
+                        self.endpoint_edit = Some(value);
+                        self.error = Some(error.to_string());
+                    } else {
+                        if self.endpoint != endpoint {
+                            self.endpoint = endpoint.to_owned();
+                            self.preferences = Preferences::load(endpoint);
+                            self.drafts.clear();
+                            self.before_edit.clear();
+                            self.composer = text_editor::Content::new();
+                            self.verification_tests = text_editor::Content::new();
+                            self.selected = None;
+                            self.conversations.clear();
+                            self.transcript.clear();
+                            self.provider = None;
+                            self.settings = None;
+                            self.selection = None;
+                            self.edit = None;
+                            self.reasoning_open.clear();
+                        }
+                        return self.connect();
+                    }
+                }
+            }
+            Message::Connected(result) => {
+                self.checking = false;
+                match result {
+                    Ok(value) => {
+                        let Snapshot {
+                            inference,
+                            projects,
+                            history,
+                            settings,
+                            provider,
+                        } = *value;
+                        self.inference = Some(inference);
+                        self.projects = projects;
+                        self.tool_catalog.clear();
+                        self.conversations = history;
+                        self.settings = Some(settings);
+                        self.provider = Some(provider);
+                        self.error = None;
+                        if let Some(id) = self.selected {
+                            if self.conversations.iter().any(|row| row.id == id) {
+                                return self.load(id);
+                            }
+                            self.selected = None;
+                            self.transcript.clear();
+                        }
+                        return operation::focus(COMPOSER);
+                    }
+                    Err(error) => {
+                        self.provider = None;
+                        self.settings = None;
+                        self.error = Some(error);
+                    }
+                }
+            }
+            Message::HistoryUpdated(Ok(history)) => self.conversations = history,
+            Message::HistoryUpdated(Err(error)) => self.error = Some(error),
+            Message::Opened(result) => {
+                self.loading_history = false;
+                match result {
+                    Ok(history) => {
+                        let id = history.summary.id;
+                        self.apply_history(history);
+                        let epoch = self.source_epoch;
+                        let load = if let Some(b) = self.bridge.clone() {
+                            Task::perform(
+                                async move { b.sources(id, None, None).await.unwrap_or_default() },
+                                move |rows| Message::SourceSync(epoch, id, rows),
+                            )
+                        } else {
+                            Task::none()
+                        };
+                        let focus = if self.hits.contains_key(&id) {
+                            self.handle(Message::MatchAt(0))
+                        } else {
+                            Task::batch([bottom(), operation::focus(COMPOSER)])
+                        };
+                        return Task::batch([load, focus]);
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Message::Create
+                if self.connected() && !self.saving && !self.busy() && !self.switching() =>
+            {
+                self.clear_search();
+                self.archived = false;
+                if self.width < 880.0 {
+                    self.sidebar_override = Some(false);
+                }
+                if self.width < 1130.0 {
+                    self.inspector_open = false;
+                }
+                self.transcript.clear();
+                self.switch_chat(None);
+                self.error = None;
+                return operation::focus(COMPOSER);
+            }
+            Message::Open(id) if !self.saving && !self.busy() && !self.switching() => {
+                if self.width < 880.0 {
+                    self.sidebar_override = Some(false);
+                }
+                if self.width < 1130.0 {
+                    self.inspector_open = false;
+                }
+                self.search_open = false;
+                self.archived = false;
+                return self.load(id);
+            }
+            Message::FilterHistory(value) => {
+                self.clear_search();
+                self.history_query = value.chars().take(150).collect();
+                if self.history_query.trim().chars().count() >= 2 && self.bridge.is_some() {
+                    self.searching = true;
+                    let epoch = self.query_epoch;
+                    return Task::perform(
+                        async { tokio::time::sleep(Duration::from_millis(250)).await },
+                        move |_| Message::SearchDue(epoch),
+                    );
+                }
+            }
+            Message::SearchDue(epoch) if epoch == self.query_epoch => {
+                if let Some(b) = self.bridge.clone() {
+                    let project = self.project.as_ref().map(|p| p.id);
+                    let archived = self.archived;
+                    let text = self.history_query.trim().to_owned();
+                    return Task::perform(
+                        async move {
+                            b.search_history(text, project, archived)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        move |result| Message::Found(epoch, result),
+                    );
+                }
+                self.searching = false;
+            }
+            Message::Found(epoch, result) if epoch == self.query_epoch => {
+                self.searching = false;
+                match result {
+                    Ok(hits) => self.hits = hits,
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            Message::MatchAt(i) if !self.busy() => {
+                if let Some(id) = self
+                    .selected
+                    .and_then(|id| self.hits.get(&id))
+                    .and_then(|hit| hit.messages.get(i))
+                    && self.transcript.iter().any(|t| t.turn.id == *id)
+                {
+                    self.found = Some(i);
+                    self.pinned = false;
+                    return operation::scroll_to(
+                        TRANSCRIPT,
+                        scrollable::AbsoluteOffset::<f32>::default(),
+                    );
+                }
+            }
+            Message::SearchHistory if self.preview_source.is_some() => {
+                return operation::focus("source-query");
+            }
+            Message::SearchHistory => {
+                self.workspace = None;
+                self.inspector_open = false;
+                self.lab_open = false;
+                self.task_open = false;
+                self.search_open = true;
+                self.archived = false;
+                self.source_panel = false;
+                self.palette = None;
+                self.plus = None;
+                self.clear_search();
+                return operation::focus(SEARCH_HISTORY);
+            }
+            Message::UsePrompt(prompt) if !self.busy() && !self.switching() => {
+                self.composer = text_editor::Content::with_text(prompt);
+                self.draft_due = Some(self.now + Duration::from_millis(480));
+                self.composer
+                    .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                return operation::focus(COMPOSER);
+            }
+            Message::Compose(_) | Message::Send
+                if self.plus.is_some()
+                    || self.more
+                    || self.search_open
+                    || self.palette.is_some() => {}
+            Message::Compose(action) => {
+                if !self.busy() || !action.is_edit() {
+                    if action.is_edit() {
+                        self.draft_due = Some(self.now + Duration::from_millis(480));
+                    }
+                    self.composer.perform(action);
+                }
+            }
+            Message::SelectAction(action) if !action.is_edit() => {
+                if let Some(selection) = &mut self.selection {
+                    selection.content.perform(action);
+                }
+            }
+            Message::Send if self.may_generate() => {
+                let draft = self.composer.text();
+                if !draft.trim().is_empty() {
+                    let action = self.edit.map_or_else(
+                        || GenerateAction::Send {
+                            content: draft.clone(),
+                        },
+                        |message_id| GenerateAction::Edit {
+                            message_id,
+                            content: draft.clone(),
+                        },
+                    );
+                    return self.generate(action);
+                }
+            }
+            Message::Regenerate if self.may_generate() && self.selected.is_some() => {
+                return self.generate(GenerateAction::Regenerate);
+            }
+            Message::Continue if self.may_generate() && self.selected.is_some() => {
+                return self.generate(GenerateAction::Continue);
+            }
+            Message::Edit(id) if !self.busy() => {
+                self.stop_voice();
+                self.resume_run = None;
+                if let Some(turn) = self.latest_prompt().filter(|turn| turn.id == id).cloned() {
+                    if self.edit.is_none()
+                        && let Some(chat) = self.selected
+                    {
+                        self.before_edit.insert(
+                            chat,
+                            Draft {
+                                prompt: std::mem::take(&mut self.composer),
+                                tests: std::mem::take(&mut self.verification_tests),
+                                edit: None,
+                            },
+                        );
+                    }
+                    self.composer = text_editor::Content::with_text(&turn.content);
+                    self.composer
+                        .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+                    self.verification_tests = text_editor::Content::with_text(
+                        turn.verification_tests.as_deref().unwrap_or(""),
+                    );
+                    self.edit = Some(id);
+                    return operation::focus(COMPOSER);
+                }
+            }
+            Message::CancelEdit if self.edit.is_some() && !self.busy() => {
+                self.finish_composing();
+                return operation::focus(COMPOSER);
+            }
+            Message::Stop => return self.stop(),
+            Message::Approve(id, key, allow) => {
+                if let Some(b) = self.bridge.clone() {
+                    return Task::perform(
+                        async move { b.approve(id, key, allow).await.map_err(|e| e.to_string()) },
+                        Message::Approved,
+                    );
+                }
+            }
+            Message::Approved(Err(e)) => self.error = Some(e),
+            Message::StopResult(epoch, Err(error))
+                if self.active.as_ref().is_some_and(|job| job.epoch == epoch) =>
+            {
+                self.abort_stream(Some(error));
+            }
+            Message::Stream(epoch, result)
+                if self.active.as_ref().is_some_and(|job| job.epoch == epoch) =>
+            {
+                return self.stream(result);
+            }
+            Message::PickModel(model) if !self.busy() && !self.switching() && !self.saving => {
+                if let Some(mut settings) = self.settings.clone() {
+                    settings.select_model(&model);
+                    return self.save_settings(settings);
+                }
+            }
+            Message::PickEffort(effort) if !self.busy() && !self.switching() && !self.saving => {
+                if self
+                    .model()
+                    .is_some_and(|model| model.capabilities.reasoning.contains(&effort))
+                    && let Some(mut settings) = self.settings.clone()
+                {
+                    settings.reasoning = effort;
+                    if effort == Effort::Instant {
+                        settings.reasoning_budget_tokens = None;
+                        settings.answer_reserve = None;
+                    }
+                    return self.save_settings(settings);
+                }
+            }
+            Message::PickVerbosity(verbosity) if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    settings.verbosity = verbosity;
+                    return self.save_settings(settings);
+                }
+            }
+            Message::PickOptimization(optimization) if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    settings.optimization = optimization;
+                    return self.save_settings(settings);
+                }
+            }
+            Message::PickVerification(verification) if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    if verification != Verification::Local {
+                        self.resume_run = None;
+                    }
+                    settings.verification = verification;
+                    return self.save_settings(settings);
+                }
+            }
+            Message::ToolCatalog(Ok(tools)) => self.tool_catalog = tools,
+            Message::ToolCatalog(Err(error)) => self.error = Some(error),
+            Message::Plan(id) => {
+                if !self.plans.remove(&id) {
+                    self.plans.insert(id);
+                }
+            }
+            Message::ToggleToolDetails(id) => {
+                if !self.tool_details.remove(&id) {
+                    self.tool_details.insert(id);
+                }
+            }
+            Message::ToggleTestOptions => self.test_options = !self.test_options,
+            Message::SettingsQuery(q) => {
+                self.match_open = false;
+                self.settings_query = q
+            }
+            Message::OpenMatch => {
+                if let Some(section) = crate::view::matching_sections(&self.settings_query).first()
+                {
+                    return self.handle(Message::Section(section));
+                }
+            }
+            Message::Section(section) => {
+                self.settings_section = section;
+                self.match_open = true;
+                if section != "Profile" {
+                    self.profile_page = false;
+                }
+                self.endpoint_edit = None;
+                if section == "Profile" {
+                    if self.personal_instructions.is_none() {
+                        self.instructions_editor = text_editor::Content::with_text(
+                            self.settings
+                                .as_ref()
+                                .map_or("", |s| s.system_prompt.as_str()),
+                        );
+                    }
+                    self.usage = None;
+                    if let Some(b) = self.bridge.clone() {
+                        return Task::perform(
+                            async move { b.usage().await.map_err(|e| e.to_string()) },
+                            Message::UsageLoaded,
+                        );
+                    }
+                }
+                if section == "Agents & tools"
+                    && let Some(bridge) = self.bridge.clone()
+                {
+                    return Task::perform(
+                        async move { bridge.tools().await.map_err(|error| error.to_string()) },
+                        Message::ToolCatalog,
+                    );
+                }
+            }
+            Message::EditVerificationTests(edit) if !self.busy() => {
+                if edit.is_edit() {
+                    self.draft_due = Some(self.now + Duration::from_millis(480));
+                }
+                self.verification_tests.perform(edit)
+            }
+            Message::ToggleToolPermission(permission) if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    if settings.tool_permissions.contains(&permission) {
+                        settings
+                            .tool_permissions
+                            .retain(|value| value != &permission);
+                    } else {
+                        settings.tool_permissions.push(permission);
+                    }
+                    return self.save_settings(settings);
+                }
+            }
+            Message::ToggleAutoVerify if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    settings.auto_verify = !settings.auto_verify;
+                    return self.save_settings(settings);
+                }
+            }
+            Message::PickContextPolicy(policy) if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    settings.context_policy = policy;
+                    return self.save_settings(settings);
+                }
+            }
+            Message::PickCap(context) if self.settings_editable() => {
+                self.token_limit_edits
+                    .insert(TokenLimit::Context, context.0.to_string());
+                return self.save_limit(TokenLimit::Context);
+            }
+            Message::PickEngineContext(context) if self.settings_editable() => {
+                self.pending_context = Some(context);
+            }
+            Message::ConfirmContext(allow) if self.settings_editable() => {
+                let Some(context) = self.pending_context.take() else {
+                    return Task::none();
+                };
+                if !allow {
+                    return Task::none();
+                }
+                if let Some(bridge) = self.bridge.clone() {
+                    self.saving = true;
+                    self.changing_context = true;
+                    self.error = None;
+                    return Task::perform(
+                        async move {
+                            bridge
+                                .change_context(context)
+                                .await
+                                .map(Box::new)
+                                .map_err(|error| error.to_string())
+                        },
+                        Message::EngineContextChanged,
+                    );
+                }
+            }
+            Message::EngineContextChanged(result) => {
+                self.saving = false;
+                self.changing_context = false;
+                match result {
+                    Ok(result) => {
+                        self.settings = Some(result.settings);
+                        self.provider = Some(result.provider);
+                        self.token_limit_edits.clear();
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Message::InspectorSettings(settings) => {
+                self.endpoint_edit = None;
+                self.profile_page = false;
+                self.inspector_settings = settings;
+            }
+
+            Message::EditLimit(field, value) if self.settings_editable() => {
+                self.token_limit_edits.insert(field, value);
+            }
+            Message::SaveLimit(field) if self.settings_editable() => {
+                return self.save_limit(field);
+            }
+            Message::SettingsSaved(result) => {
+                self.saving = false;
+                match result {
+                    Ok(settings) => {
+                        if self.personal_instructions.as_ref() == Some(&settings.system_prompt) {
+                            self.personal_instructions = None;
+                            self.flash("Instructions saved");
+                        }
+                        self.settings = Some(settings);
+                        self.token_limit_edits.clear();
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Message::ToggleReasoning(id) => {
+                if !self.reasoning_open.remove(&id) {
+                    self.reasoning_open.insert(id);
+                } else if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|state| state.id == id && state.reasoning)
+                {
+                    self.selection = None;
+                }
+            }
+            Message::ToggleSidebar => {
+                self.sidebar_override = Some(!self.sidebar_open());
+                if self.width >= 880. {
+                    self.preferences.sidebar_visible = self.sidebar_override;
+                    self.save_preferences()
+                }
+            }
+            Message::DragSide => self.resizing_side = true,
+            Message::MoveSide(x) if self.resizing_side => {
+                self.preferences.sidebar_size = Some(x.clamp(244., 384.))
+            }
+            Message::ReleaseSide => {
+                self.resizing_side = false;
+                self.save_preferences()
+            }
+            Message::OpenAdvanced => {
+                self.settings_section = "Advanced";
+                self.quick_setup = false;
+                return self.handle(Message::OpenSettings);
+            }
+            Message::OpenSettings => {
+                self.profile_page = false;
+                self.preview_source = None;
+                self.workspace = None;
+                self.inspector_open = true;
+                self.inspector_settings = true;
+                self.settings_query.clear();
+                if self.settings_section == "Profile" {
+                    self.settings_section = "Appearance";
+                }
+                if self.width < 880.0 {
+                    self.sidebar_override = Some(false);
+                }
+                return operation::focus("settings-search");
+            }
+            Message::Escape if self.lab_open => {
+                self.challenge_confirm = false;
+                self.lab_open = false;
+            }
+
+            Message::Escape if self.source_panel => {
+                self.source_panel = false;
+            }
+            Message::Escape if self.endpoint_edit.is_some() => self.endpoint_edit = None,
+            Message::Escape if self.rename.is_some() => self.rename = None,
+            Message::Escape if self.width < 740.0 && self.sidebar_open() => {
+                self.sidebar_override = Some(false);
+                return operation::focus(COMPOSER);
+            }
+            Message::Escape if self.inspector_open => self.inspector_open = false,
+            Message::Escape if self.quick_setup => {
+                self.source_panel = false;
+                self.quick_setup = false;
+                return operation::focus(COMPOSER);
+            }
+            Message::Escape if !self.history_query.is_empty() => {
+                self.clear_search();
+                return operation::focus(COMPOSER);
+            }
+            Message::Escape if self.edit.is_some() && !self.busy() => {
+                return self.handle(Message::CancelEdit);
+            }
+            Message::Escape => return self.stop(),
+
+            Message::ToggleInspector => {
+                self.endpoint_edit = None;
+                self.inspector_open = !self.inspector_open;
+                self.inspector_settings = false;
+            }
+            Message::Frame(at) => {
+                if self.draft_due.is_some_and(|due| due <= self.now) {
+                    self.persist_prompt();
+                }
+                self.pulse = (at.duration_since(self.start_time).as_secs_f32() * 5.2)
+                    % std::f32::consts::TAU;
+                if self.notice_until.is_some_and(|end| self.now >= end) {
+                    self.notice = None;
+                    self.notice_until = None;
+                }
+            }
+            Message::SetTheme(value) if value <= 2 => {
+                self.preferences.appearance = value;
+                self.save_preferences();
+            }
+            Message::Neutral => {
+                self.preferences.neutral = !self.preferences.neutral;
+                self.save_preferences();
+            }
+            Message::ProfileName(value) => self.preferences.name = value.chars().take(40).collect(),
+            Message::PersonalInstructions(s) => {
+                let edit = s.is_edit();
+                self.instructions_editor.perform(s);
+                if edit {
+                    self.personal_instructions = Some(self.instructions_editor.text());
+                }
+            }
+            Message::SaveInstructions if self.settings_editable() => {
+                if let (Some(mut settings), Some(s)) =
+                    (self.settings.clone(), self.personal_instructions.clone())
+                {
+                    if s.chars().count() > 16000 {
+                        self.error =
+                            Some("Custom instructions can contain up to 16,000 characters.".into());
+                        return Task::none();
+                    }
+                    settings.system_prompt = s;
+                    return self.save_settings(settings);
+                }
+            }
+            Message::SaveProfile => {
+                self.save_preferences();
+                if self.error.is_none() {
+                    self.flash("Profile saved");
+                }
+            }
+            Message::ToggleGpu => {
+                self.preferences.gpu = !self.preferences.gpu;
+                self.save_preferences();
+            }
+            Message::Network => {
+                if let Some(b) = self.bridge.clone() {
+                    return Task::perform(
+                        async move { b.network().await.map_err(|e| e.to_string()) },
+                        Message::NetworkLoaded,
+                    );
+                }
+            }
+            Message::NetworkLoaded(result) => match result {
+                Ok(rows) => self.network = rows,
+                Err(e) => self.error = Some(e),
+            },
+            Message::ToggleMotion => {
+                self.preferences.reduce_motion = !self.reduced();
+                self.save_preferences();
+            }
+            Message::ToggleMore => {
+                self.menu_index = None;
+                self.more = !self.more;
+                self.confirming_delete = false;
+            }
+            Message::TogglePin => {
+                if let Some(id) = self.selected {
+                    if !self.preferences.pins.remove(&id) {
+                        self.preferences.pins.insert(id);
+                    }
+                    self.save_preferences();
+                }
+            }
+            Message::CopyChat if !self.transcript.is_empty() => {
+                self.flash("Chat copied as Markdown");
+                return clipboard::write(self.chat_markdown());
+            }
+            Message::Shuffle => {
+                self.suggestions = (self.suggestions + 1) % 3;
+                self.entrance = Animation::new(false)
+                    .duration(Duration::from_millis(360))
+                    .go(true, self.now);
+            }
+            Message::ConfirmDelete(value) if self.more => self.confirming_delete = value,
+            Message::Delete if self.confirming_delete && self.more && self.settings_editable() => {
+                if let (Some(bridge), Some(id)) = (self.bridge.clone(), self.selected) {
+                    self.more = false;
+                    self.confirming_delete = false;
+                    self.loading_history = true;
+                    return Task::perform(
+                        async move { bridge.delete(id).await.map_err(|e| e.to_string()) },
+                        move |result| Message::Deleted(id, result),
+                    );
+                }
+            }
+            Message::Deleted(id, result) => {
+                self.loading_history = false;
+                if let Err(error) = result {
+                    self.error = Some(error);
+                } else {
+                    self.conversations.retain(|c| c.id != id);
+                    self.transcript.clear();
+                    self.switch_chat(None);
+                    self.drafts.remove(&Some(id));
+                    self.preferences.draft_tests.remove(&id.to_string());
+                    self.preferences.prompts.remove(&id.to_string());
+                    self.save_preferences();
+                    self.before_edit.remove(&id);
+                    if self.preferences.pins.remove(&id) {
+                        self.save_preferences();
+                    }
+                    return operation::focus(COMPOSER);
+                }
+            }
+            Message::FrameReady(id) => {
+                return window::run(id, crate::chrome::install).map(Message::Chrome);
+            }
+            Message::Chrome(yes) => self.chrome = yes,
+            Message::Minimize => return window::oldest().and_then(|id| window::minimize(id, true)),
+            Message::Maximize => return window::oldest().and_then(window::toggle_maximize),
+            Message::Zoomed(yes) => self.maximized = yes,
+            Message::Resize(width, height) => {
+                self.height = height;
+                self.plus = None;
+                self.width = width;
+                return window::oldest()
+                    .and_then(window::is_maximized)
+                    .map(Message::Zoomed);
+            }
+
+            Message::Scrolled(viewport) => {
+                self.pinned = viewport.content_bounds().height
+                    - viewport.bounds().height
+                    - viewport.absolute_offset().y
+                    <= 40.0;
+            }
+            Message::Bottom => {
+                self.found = None;
+                self.pinned = true;
+                return bottom();
+            }
+            Message::Copy(id, reasoning) => {
+                if let Some(value) = self.turn_text(id, reasoning).map(String::from) {
+                    self.flash("Copied");
+                    return clipboard::write(value);
+                }
+            }
+            Message::CopyLink(link) => {
+                if link.starts_with("https://") || link.starts_with("http://") {
+                    self.flash("Link copied");
+                    return clipboard::write(link);
+                }
+            }
+            Message::CopyDiagnostics(data) => {
+                self.flash("Diagnostics copied");
+                return clipboard::write(data);
+            }
+            Message::CopyCode(code) => {
+                self.flash("Code copied.");
+                return clipboard::write(code);
+            }
+            Message::Select(id, reasoning) => {
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.id == id && selection.reasoning == reasoning)
+                {
+                    self.selection = None;
+                } else if let Some(content) = self
+                    .turn_text(id, reasoning)
+                    .map(text_editor::Content::with_text)
+                {
+                    self.selection = Some(Selection {
+                        id,
+                        reasoning,
+                        content,
+                    });
+                    return operation::focus(SELECT_TEXT);
+                }
+            }
+            Message::Rename if self.selected.is_some() => {
+                self.rename = Some(self.title().to_owned());
+                return operation::focus("rename-chat");
+            }
+            Message::RenameInput(value) => self.rename = Some(value),
+            Message::CancelRename => self.rename = None,
+            Message::SaveTitle => {
+                if let (Some(bridge), Some(id), Some(title)) =
+                    (&self.bridge, self.selected, self.rename.as_deref())
+                    && !title.trim().is_empty()
+                {
+                    let bridge = bridge.clone();
+                    let title = title.trim().chars().take(120).collect::<String>();
+                    self.rename = None;
+                    return Task::perform(
+                        async move {
+                            bridge
+                                .update_title(id, &title)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::TitleSaved,
+                    );
+                }
+            }
+            Message::TitleSaved(Ok(title)) => {
+                if let Some(entry) = self
+                    .conversations
+                    .iter_mut()
+                    .find(|entry| entry.id == title.id)
+                {
+                    *entry = title;
+                }
+            }
+            Message::TitleSaved(Err(error)) => self.error = Some(error),
+            Message::Dismiss => {
+                self.error = None;
+                self.notice = None;
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn flash(&mut self, label: &'static str) {
+        self.notice = Some(label);
+        self.notice_until = Some(self.now + Duration::from_millis(1850));
+    }
+
+    fn turn_text(&self, id: Uuid, reasoning: bool) -> Option<&str> {
+        let entry = self.transcript.iter().find(|entry| entry.turn.id == id)?;
+        Some(if reasoning {
+            entry.turn.reasoning.as_str()
+        } else {
+            entry.turn.content.as_str()
+        })
+        .filter(|text| !text.is_empty())
+    }
+
+    fn apply_history(&mut self, history: History) {
+        self.switch_chat(Some(history.summary.id));
+        self.project = self
+            .projects
+            .iter()
+            .find(|p| Some(p.id) == history.summary.project_id)
+            .cloned();
+        if !self
+            .conversations
+            .iter()
+            .any(|row| row.id == history.summary.id)
+        {
+            self.conversations.insert(0, history.summary);
+        }
+        self.transcript = history.messages.into_iter().map(Presented::new).collect();
+    }
+
+    fn sources_task(
+        &mut self,
+        change: Option<(String, String, bool)>,
+        remove: Option<Uuid>,
+    ) -> Task<Message> {
+        let Some(b) = self.bridge.clone() else {
+            return Task::none();
+        };
+        self.source_epoch += 1;
+        self.saving = true;
+        let project = self.project.as_ref().map(|p| p.id);
+        if let Some(id) = self.selected {
+            Task::perform(
+                async move {
+                    b.sources(id, change, remove)
+                        .await
+                        .map_err(|e| e.to_string())
+                },
+                move |r| Message::LoadedSources(id, r),
+            )
+        } else {
+            Task::perform(
+                async move {
+                    let h = b.create(project).await.map_err(|e| e.to_string())?;
+                    let sources = b
+                        .sources(h.summary.id, change, remove)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok((h, sources))
+                },
+                Message::Attached,
+            )
+        }
+    }
+
+    fn connect(&mut self) -> Task<Message> {
+        match Bridge::new(&self.endpoint) {
+            Ok(bridge) => {
+                self.bridge = Some(bridge.clone());
+                self.checking = true;
+                self.error = None;
+                Task::perform(
+                    async move { bridge.open().await.map(Box::new).map_err(|e| e.to_string()) },
+                    Message::Connected,
+                )
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                Task::none()
+            }
+        }
+    }
+
+    fn load(&mut self, id: Uuid) -> Task<Message> {
+        let Some(bridge) = self.bridge.clone() else {
+            return Task::none();
+        };
+        self.loading_history = true;
+        self.error = None;
+        Task::perform(
+            async move { bridge.conversation(id).await.map_err(|e| e.to_string()) },
+            Message::Opened,
+        )
+    }
+
+    pub fn settings_editable(&self) -> bool {
+        self.listening.is_none()
+            && self.connected()
+            && !self.busy()
+            && !self.switching()
+            && !self.saving
+    }
+
+    fn save_limit(&mut self, field: TokenLimit) -> Task<Message> {
+        let (Some(mut settings), Some(value)) =
+            (self.settings.clone(), self.token_limit_edits.get(&field))
+        else {
+            return Task::none();
+        };
+        let (min, max) = match field {
+            TokenLimit::ToolCalls => (1, 16),
+            TokenLimit::AgentRounds => (2, 12),
+            TokenLimit::WallTime => (1, 7200),
+            TokenLimit::AgentThinking => (0, 32768),
+            TokenLimit::VerificationAttempts => (1, 6),
+            TokenLimit::Output => (
+                settings.reasoning_budget_tokens.unwrap_or_default() + 1,
+                32_768,
+            ),
+            TokenLimit::Thinking => (1, settings.max_tokens.saturating_sub(1)),
+            TokenLimit::AnswerReserve => (1, 32_767),
+            TokenLimit::Context => (
+                256,
+                self.model()
+                    .and_then(|model| model.context)
+                    .unwrap_or(1_048_576),
+            ),
+        };
+        let parsed = value
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (min..=max).contains(value));
+        if parsed.is_none()
+            && (matches!(
+                field,
+                TokenLimit::Output
+                    | TokenLimit::ToolCalls
+                    | TokenLimit::AgentRounds
+                    | TokenLimit::VerificationAttempts
+            ) || !value.trim().is_empty())
+        {
+            self.error = Some(format!("Enter a limit from {min} to {max}."));
+            return Task::none();
+        }
+        match field {
+            TokenLimit::Output => settings.max_tokens = parsed.unwrap_or(settings.max_tokens),
+            TokenLimit::Thinking => settings.reasoning_budget_tokens = parsed,
+            TokenLimit::AnswerReserve => settings.answer_reserve = parsed,
+            TokenLimit::Context => settings.context_window = parsed,
+            TokenLimit::ToolCalls => settings.agent.calls = parsed.unwrap_or(settings.agent.calls),
+            TokenLimit::AgentRounds => {
+                settings.agent.rounds = parsed.unwrap_or(settings.agent.rounds)
+            }
+            TokenLimit::WallTime => settings.agent.wall_seconds = parsed,
+            TokenLimit::AgentThinking => settings.agent.reasoning_tokens = parsed,
+            TokenLimit::VerificationAttempts => {
+                settings.agent.verification_attempts =
+                    parsed.unwrap_or(settings.agent.verification_attempts)
+            }
+        }
+        self.save_settings(settings)
+    }
+
+    fn save_settings(&mut self, settings: Settings) -> Task<Message> {
+        let Some(bridge) = self.bridge.clone() else {
+            return Task::none();
+        };
+        self.saving = true;
+        Task::perform(
+            async move {
+                bridge
+                    .save_settings(&settings)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::SettingsSaved,
+        )
+    }
+
+    fn generate(&mut self, action: GenerateAction) -> Task<Message> {
+        let (Some(bridge), Some(settings)) = (self.bridge.clone(), self.settings.clone()) else {
+            return Task::none();
+        };
+        self.error = None;
+        self.notice = None;
+        self.pinned = true;
+        self.epoch += 1;
+        let epoch = self.epoch;
+        let consumes_draft = matches!(
+            action,
+            GenerateAction::Send { .. } | GenerateAction::Edit { .. }
+        );
+        self.quick_setup = false;
+        self.source_panel = false;
+        let tests = self.verification_tests.text();
+        let attach = consumes_draft && settings.verification != Verification::Off;
+        let include_tests = attach && settings.auto_verify && !tests.trim().is_empty();
+        let request = Generate {
+            resume_passing: self.resume_passing
+                && self.resume_run.is_some()
+                && matches!(action, GenerateAction::Send { .. }),
+            resume_run: if matches!(action, GenerateAction::Send { .. }) {
+                self.resume_run
+            } else {
+                None
+            },
+            ask_execution: true,
+            allow_execution: std::mem::take(&mut self.allow_execution),
+            include_sources: self.include_sources,
+            action,
+            settings,
+            tools: Vec::new(),
+            verification_tests: include_tests.then_some(tests),
+        };
+        let (task, handle) = Task::run(
+            bridge.generate(self.selected, request, self.project.as_ref().map(|p| p.id)),
+            move |change| Message::Stream(epoch, change.map_err(|e| e.to_string())),
+        )
+        .abortable();
+        self.active = Some(Active {
+            epoch,
+            id: None,
+            handle,
+            stopping: false,
+            consumes_draft,
+        });
+        task
+    }
+
+    fn stream(&mut self, result: Result<Change, String>) -> Task<Message> {
+        match result {
+            Ok(Change::Opened(history)) => {
+                // The new thread owns the unsent draft until the server accepts it.
+                self.preferences.draft_tests.remove(&self.draft_key());
+                self.preferences.prompts.remove(&self.draft_key());
+                self.selected = Some(history.summary.id);
+                self.apply_history(history);
+            }
+            Ok(Change::Started { id, messages }) => {
+                if let Some(job) = self.active.as_mut() {
+                    job.id = Some(id);
+                }
+                self.entrance = Animation::new(false)
+                    .duration(Duration::from_millis(360))
+                    .go(true, self.now);
+                self.found = None;
+                self.transcript = messages.into_iter().map(Presented::new).collect();
+                if self.active.as_ref().is_some_and(|job| job.consumes_draft) {
+                    self.resume_run = None;
+                    self.finish_composing();
+                    self.persist_prompt();
+                }
+                self.selection = None;
+                tracing::info!(generation_id = %id, "generation started");
+            }
+            Ok(Change::Delta { id, text }) => {
+                if let Some(entry) = self
+                    .transcript
+                    .last_mut()
+                    .filter(|entry| entry.turn.id == id)
+                {
+                    entry.turn.content.push_str(&text.answer);
+                    entry.turn.reasoning.push_str(&text.reasoning);
+                    entry.answer.push_str(&text.answer);
+                    entry.reasoning.push_str(&text.reasoning);
+                }
+            }
+            Ok(Change::Metrics { id, metrics }) => {
+                if let Some(entry) = self
+                    .transcript
+                    .last_mut()
+                    .filter(|entry| entry.turn.id == id)
+                {
+                    entry.turn.metrics = metrics;
+                }
+                return Task::none();
+            }
+            Ok(Change::AnswerReset { id }) => {
+                if let Some(entry) = self
+                    .transcript
+                    .last_mut()
+                    .filter(|entry| entry.turn.id == id)
+                {
+                    entry.turn.content.clear();
+                    entry.answer = markdown::Content::new();
+                }
+            }
+            Ok(Change::Tools { id, runs }) => {
+                if let Some(entry) = self
+                    .transcript
+                    .last_mut()
+                    .filter(|entry| entry.turn.id == id)
+                {
+                    entry.turn.tool_runs = runs;
+                }
+            }
+            Ok(Change::Verification { id, report }) => {
+                if let Some(entry) = self
+                    .transcript
+                    .last_mut()
+                    .filter(|entry| entry.turn.id == id)
+                {
+                    entry.turn.verification_report = Some(report);
+                }
+            }
+            Ok(Change::Finished(turn)) => {
+                tracing::info!(generation_id = %turn.id, status = ?turn.status, "generation ended");
+                if let Some(entry) = self
+                    .transcript
+                    .last_mut()
+                    .filter(|entry| entry.turn.id == turn.id)
+                {
+                    *entry = Presented::new(*turn);
+                }
+                self.active = None;
+                if let Some(bridge) = self.bridge.clone() {
+                    let refresh = bridge.clone();
+                    let later = Task::perform(
+                        async move {
+                            tokio::time::sleep(Duration::from_secs(12)).await;
+                            refresh.conversations().await.map_err(|e| e.to_string())
+                        },
+                        Message::HistoryUpdated,
+                    );
+                    let task = Task::perform(
+                        async move { bridge.conversations().await.map_err(|e| e.to_string()) },
+                        Message::HistoryUpdated,
+                    );
+                    return Task::batch([task, later, self.follow(), operation::focus(COMPOSER)]);
+                }
+            }
+            Err(error) => self.abort_stream(Some(error)),
+        }
+        self.follow()
+    }
+
+    fn stop(&mut self) -> Task<Message> {
+        let Some(job) = self.active.as_mut() else {
+            return Task::none();
+        };
+        if job.stopping {
+            return Task::none();
+        }
+        if let (Some(bridge), Some(id)) = (self.bridge.clone(), job.id) {
+            job.stopping = true;
+            let epoch = job.epoch;
+            Task::perform(
+                async move { bridge.cancel(id).await.map_err(|e| e.to_string()) },
+                move |result| Message::StopResult(epoch, result),
+            )
+        } else {
+            self.abort_stream(None);
+            operation::focus(COMPOSER)
+        }
+    }
+
+    fn abort_stream(&mut self, error: Option<String>) {
+        if let Some(job) = self.active.take() {
+            job.handle.abort();
+            if let Some(entry) = self
+                .transcript
+                .last_mut()
+                .filter(|entry| Some(entry.turn.id) == job.id)
+            {
+                entry.turn.status = if error.is_some() {
+                    Status::Error
+                } else {
+                    Status::Cancelled
+                };
+                entry.turn.error.clone_from(&error);
+            }
+        }
+        self.error = error;
+    }
+
+    fn follow(&self) -> Task<Message> {
+        if self.pinned { bottom() } else { Task::none() }
+    }
+}
+
+/// Match folded text and convert positions back to original byte boundaries.
+fn source_matches(body: &str, query: &str) -> Vec<(usize, usize)> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return vec![];
+    }
+    let mut map = Vec::with_capacity(body.len() + 1);
+    let mut folded = String::with_capacity(body.len());
+    for (offset, ch) in body.char_indices() {
+        folded.extend(ch.to_lowercase());
+        map.resize(folded.len(), offset);
+    }
+    map.push(body.len());
+    folded
+        .match_indices(&needle)
+        .map(|(i, _)| {
+            let start = map[i];
+            let last = map[i + needle.len() - 1];
+            (
+                start,
+                last + body[last..].chars().next().unwrap().len_utf8(),
+            )
+        })
+        .collect()
+}
+
+fn bottom() -> Task<Message> {
+    operation::snap_to_end(TRANSCRIPT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "writes synthetic frames to CORE_SCREENSHOTS"]
+    async fn offscreen() {
+        use iced::advanced::renderer::{Headless, Style};
+        use iced::{Font, Renderer, Size, mouse};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let folder = std::path::PathBuf::from(std::env::var_os("CORE_SCREENSHOTS").unwrap());
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut renderer = <Renderer as Headless>::new(
+            Font::with_name("Segoe UI"),
+            iced::Pixels(16.),
+            Some("tiny-skia"),
+        )
+        .await
+        .unwrap();
+        for (scene, w, h, scale) in [
+            ("reader", 920, 710, 1.),
+            ("attached", 1080, 715, 1.),
+            ("appearance", 520, 600, 1.5),
+            ("light", 1200, 800, 1.),
+            ("light", 520, 500, 1.),
+            ("project", 520, 500, 1.),
+            ("privacy", 520, 600, 1.),
+            ("models", 1000, 720, 1.),
+            ("context", 1170, 760, 1.),
+            ("criteria", 990, 705, 1.25),
+            ("typing", 1030, 700, 1.),
+            ("small", 520, 500, 1.5),
+            ("search", 1210, 770, 1.),
+            ("changes", 840, 615, 1.),
+            ("files", 995, 715, 1.),
+            ("checks", 650, 580, 1.25),
+            ("requirements", 520, 500, 1.5),
+            ("failure", 1000, 660, 1.),
+            ("commands", 980, 700, 1.),
+            ("home", 1190, 770, 1.),
+            ("tasks", 1100, 720, 1.),
+            ("archive", 920, 680, 1.),
+            ("plus", 1190, 770, 1.),
+            ("options", 1210, 770, 1.),
+            ("models", 1100, 710, 1.),
+            ("advanced", 1180, 780, 1.),
+            ("narrow", 520, 500, 1.5),
+            ("settings", 1240, 800, 1.),
+            ("lab", 920, 680, 1.),
+            ("sources", 650, 630, 1.25),
+            ("setup", 520, 500, 1.5),
+            ("setup", 740, 640, 1.25),
+            ("setup", 1440, 900, 1.),
+            ("home", 980, 740, 1.5),
+            ("profile", 1110, 780, 1.25),
+            ("project", 1180, 770, 1.),
+            ("chat", 1230, 780, 1.),
+            ("verified", 900, 700, 1.),
+            ("approval", 675, 680, 1.25),
+            ("stream", 790, 690, 1.),
+        ] {
+            let (mut app, _) = CoreApp::boot();
+            app.chrome = true;
+            app.entrance = Animation::new(true);
+            app.checking = false;
+            app.settings=Some(serde_json::from_value(serde_json::json!({"model":"Qwen4-35B-A3B","temperature":0.7,"top_p":0.95,"max_tokens":2048,"system_prompt":"","reasoning":"default","prompt_policy":"default","context_policy":"keep","tool_permissions":["sandbox_python"],"auto_verify":true})).unwrap());
+            app.preferences.appearance = if matches!(scene, "light" | "privacy" | "models") {
+                1
+            } else {
+                0
+            };
+            app.preferences.name = "Alex".into();
+            if scene == "typing" {
+                app.composer = text_editor::Content::with_text(
+                    "Help me organize the notes from today's planning meeting.",
+                );
+                app.send_motion = Animation::new(true);
+            }
+            app.workspace=matches!(scene,"changes"|"files"|"checks"|"requirements").then(||(Uuid::nil(),serde_json::from_value(serde_json::json!({
+                "revision":"913ae371","files":{"candidate.py":"def count(items):\n    return len(set(items))\n","notes.md":"Usage"},
+                "passing":{"candidate.py":"def count(items): return 0"},"changes":{"candidate.py":"-return 0\n+return len(set(items))"},
+                "remaining":"Run the supplied checks again after editing.","criteria":["Count distinct values in a sequence.","Handle empty lists and duplicate items."],"reviewed":[0],
+                "events":[{"attempt":1,"sha256":"55cd90a1","status":"failed","provenance":"user","duration_ms":1024,"detail":"AssertionError: expected 2 distinct values."}]
+            })).unwrap()));
+            app.workspace_tab = match scene {
+                "changes" => "Changes",
+                "checks" => "Checks",
+                "requirements" => "Requirements",
+                _ => "Files",
+            };
+            app.clear_search();
+            app.palette = (scene == "commands").then(String::new);
+            app.error = (scene == "failure")
+                .then(|| "Inference unavailable. Check the local server or choose a model.".into());
+            app.width = w as f32;
+            app.height = h as f32;
+            app.provider=Some(serde_json::from_value(serde_json::json!({"online":true,"models":[{"id":"Qwen4-35B-A3B","context":32768,"capabilities":{"top_k":true,"min_p":true,"repetition_penalty":true,"seed":true,"reasoning":["default","instant","high"]}}],"engine_context":32768})).unwrap());
+            app.sidebar_override = Some(w >= 880);
+            if scene == "setup" || scene == "light" {
+                app.settings.as_mut().unwrap().reasoning = Effort::High;
+            }
+            app.sidebar_motion = Animation::new(w >= 880);
+            app.inspector_open = matches!(
+                scene,
+                "settings" | "profile" | "appearance" | "privacy" | "models"
+            );
+            app.settings_section = if scene == "privacy" {
+                "Privacy"
+            } else if scene == "models" {
+                "Models"
+            } else if scene == "profile" {
+                "Profile"
+            } else {
+                "Appearance"
+            };
+            app.project_form = scene == "project";
+            if app.project_form {
+                app.project_name = "Study".into();
+                app.denied.push("mcp".into());
+            }
+            app.sources.clear();
+            app.inspector_settings = app.inspector_open;
+            app.panel_motion = Animation::new(app.inspector_open);
+            app.lab_open = scene == "lab";
+            app.challenge_confirm = app.lab_open;
+            app.source_panel = scene == "sources";
+            app.quick_setup = matches!(scene, "setup" | "context" | "criteria" | "small");
+            app.setup_tab = match scene {
+                "context" | "small" => SetupTab::Context,
+                "criteria" => SetupTab::Task,
+                _ => SetupTab::Mode,
+            };
+            if scene == "criteria" {
+                app.settings.as_mut().unwrap().verification = Verification::Local;
+            }
+            app.source_motion = Animation::new(app.source_panel || app.quick_setup);
+            if matches!(scene, "sources" | "reader" | "attached") {
+                app.sources = vec![Source {
+                    id: Uuid::nil(),
+                    shared: false,
+                    name: "Planning notes.docx".into(),
+                    kind: "file".into(),
+                    body: "Workshop planning\n\nThe first session will cover the new interface. Give each participant a few minutes to try the editor and write a short draft.\n\nOpen questions\n\nWhich shortcuts are easiest to discover? Can everyone find their saved work after changing projects?\n\n".repeat(26),
+                }];
+            }
+            if scene == "reader" {
+                app.preview_source = Some(Uuid::nil());
+                let _ = app.update(Message::SourceQuery("shortcuts".into()));
+            }
+            if matches!(
+                scene,
+                "search" | "chat" | "verified" | "approval" | "stream"
+            ) {
+                let mut chat = history();
+                chat.messages[0].content = "How do I count the unique values in a list?".into();
+                chat.messages[1].content="Use a set to keep one copy of each value.\n\n```python\nvalues = [2, 2, 4]\nprint(len(set(values)))\n```\n\nThis prints **2**.".into();
+                chat.messages[1].reasoning.clear();
+                if scene == "verified" {
+                    chat.messages[0].content =
+                        "Write a Python function to count unique values and check my examples."
+                            .into();
+                    let t = &mut chat.messages[1];
+                    t.content = "Here’s the checked function.".into();
+                    t.has_artifact = true;
+                    t.verification_report=Some(serde_json::from_value(serde_json::json!({"status":"verified","method":"python_tests","detail":"3 tests passed.","provenance":"user","attempt":2,"candidate":"def unique_count(items): return len(set(items))"})).unwrap());
+                    t.tool_runs=vec![serde_json::from_value(serde_json::json!({"name":"python","ok":true,"status":"succeeded","output":"3 tests passed.","duration_ms":1640})).unwrap()];
+                    app.tool_details.insert(t.id);
+                }
+                if matches!(scene, "stream" | "approval") {
+                    let (_, handle) = Task::<Message>::none().abortable();
+                    app.active = Some(Active {
+                        epoch: 1,
+                        id: Some(chat.messages[1].id),
+                        handle,
+                        stopping: false,
+                        consumes_draft: false,
+                    });
+                    chat.messages[1].status = crate::domain::Status::Running;
+                    if scene == "approval" {
+                        chat.messages[0].content = "Look up today's workshop schedule.".into();
+                        let t = &mut chat.messages[1];
+                        t.content.clear();
+                        t.tool_runs=vec![serde_json::from_value(serde_json::json!({"name":"mcp_query","display_name":"Workshop calendar · https://example.invalid","approval":Uuid::nil(),"status":"running","ok":false,"output":"","inputs":{"query":"Workshop schedule today"}})).unwrap()];
+                    } else {
+                        chat.messages[1].content =
+                            "Use a set to keep one copy of each value. Here’s how".into();
+                    }
+                }
+                app.apply_history(chat);
+                if scene == "search" {
+                    app.history_query = "unique".into();
+                    app.hits.insert(
+                        app.selected.unwrap(),
+                        crate::domain::SearchHit {
+                            snippet: "…count the unique values in a list".into(),
+                            messages: vec![app.transcript[0].turn.id],
+                        },
+                    );
+                    app.found = Some(0);
+                } else {
+                    app.clear_search();
+                }
+                if scene == "verified" {
+                    app.tool_details.insert(Uuid::from_u128(2));
+                }
+            }
+            match scene {
+                "archive" => {
+                    app.search_open = true;
+                    app.archived = true;
+                }
+                "search" => app.search_open = true,
+                "plus" => {
+                    app.plus = Some(iced::Rectangle {
+                        x: 390.,
+                        y: 450.,
+                        width: 33.,
+                        height: 33.,
+                    })
+                }
+                "tasks" => app.task_open = true,
+                "profile" => {
+                    app.profile_page = true;
+                    app.usage = Some(Ok(vec![crate::domain::UsageWindow {
+                        days: Some(7),
+                        replies: 3,
+                        measured: 2,
+                        input_tokens: Some(1042),
+                        output_tokens: Some(219),
+                    }]));
+                }
+                "options" => {
+                    app.apply_history(history());
+                    app.more = true;
+                }
+                "models" | "advanced" => {
+                    app.inspector_open = true;
+                    app.inspector_settings = true;
+                    app.settings_section = if scene == "models" {
+                        "Models"
+                    } else {
+                        "Advanced"
+                    };
+                    if scene == "models" {
+                        app.endpoint_edit = Some("http://127.0.0.1:8080/v1".into());
+                    }
+                }
+                "lab" => {
+                    app.challenge_confirm = false;
+                    app.lab.rows=serde_json::from_value(serde_json::json!([{"id":"1","created":"2026-12-19T16:00:00Z","suite":"direct","elapsed_ms":532.0,"success":false,"model":"Local model","reasoning":"default","failure":"Output reached the token limit."}])).unwrap();
+                }
+                _ => {}
+            }
+            if scene == "options" {
+                // Reuse exactly the widget cache that the window reuses between frames.
+                use iced::advanced::widget::{
+                    Id, Operation,
+                    operation::{Scrollable, scrollable as scroll},
+                };
+                struct Offset(Option<f32>);
+                impl Operation for Offset {
+                    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                        visit(self);
+                    }
+                    fn scrollable(
+                        &mut self,
+                        id: Option<&Id>,
+                        _: iced::Rectangle,
+                        _: iced::Rectangle,
+                        t: iced::Vector,
+                        _: &mut dyn Scrollable,
+                    ) {
+                        if id == Some(&Id::new(TRANSCRIPT)) {
+                            self.0 = Some(t.y);
+                        }
+                    }
+                }
+                let mut chat = history();
+                chat.messages[1].content = "A long conversation.\n\n".repeat(125);
+                app.apply_history(chat);
+                app.more = false;
+                let size = Size::new(w as f32, h as f32);
+                let mut cache = Cache::default();
+                let mut last = None;
+                for pass in 0..3 {
+                    let mut ui =
+                        UserInterface::build(crate::view::render(&app), size, cache, &mut renderer);
+                    if pass == 0 {
+                        ui.operate(
+                            &renderer,
+                            &mut scroll::snap_to(
+                                Id::new(TRANSCRIPT),
+                                scroll::RelativeOffset {
+                                    x: None,
+                                    y: Some(1.),
+                                },
+                            ),
+                        );
+                    }
+                    let mut offset = Offset(None);
+                    ui.operate(&renderer, &mut offset);
+                    assert!(offset.0.unwrap().abs() > 400.);
+                    if let Some(old) = last {
+                        assert_eq!(old, offset.0.unwrap(), "Menu changed transcript offset");
+                    }
+                    last = offset.0;
+                    cache = ui.into_cache();
+                    let _ = app.update(Message::ToggleMore);
+                }
+                app.apply_history(history());
+                app.more = true;
+            }
+            let mut ui = UserInterface::build(
+                crate::view::render(&app),
+                Size::new(w as f32, h as f32),
+                Cache::default(),
+                &mut renderer,
+            );
+            ui.draw(
+                &mut renderer,
+                &app.theme(),
+                &Style {
+                    text_color: app.theme().palette().text,
+                },
+                mouse::Cursor::Unavailable,
+            );
+            let size = Size::new((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut pixels = renderer.screenshot(size, scale, app.theme().palette().background);
+            for p in pixels.chunks_exact_mut(4) {
+                p.swap(0, 2)
+            }
+            std::fs::write(
+                folder.join(format!("{scene}-{}-{}.bgra", size.width, size.height)),
+                pixels,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn context_chip_reopens_context_after_switching_tabs() {
+        let (mut app, _) = CoreApp::boot();
+        app.apply_history(history());
+        app.checking = false;
+        app.settings = Some(serde_json::from_value(serde_json::json!({"model":"local","temperature":0.7,"top_p":0.95,"max_tokens":2048,"system_prompt":"","reasoning":"default","prompt_policy":"default","context_policy":"keep","tool_permissions":[],"auto_verify":true})).unwrap());
+        let _ = app.update(Message::ImageRead(Ok(Some("draft ".into()))));
+        let _ = app.update(Message::Pasted(Some("text".into())));
+        assert_eq!(app.composer.text(), "draft text");
+        app.quick_setup = true;
+        app.setup_tab = SetupTab::Task;
+        let _ = app.update(Message::QuickSetup);
+        assert!(!app.quick_setup);
+        let _ = app.update(Message::QuickSetup);
+        assert!(app.quick_setup && app.setup_tab == SetupTab::Context);
+    }
+
+    #[test]
+    fn mono_navigation_and_busy_feedback() {
+        let (mut app, _) = CoreApp::boot();
+        let _ = app.update(Message::SettingsQuery("microphone".into()));
+        let _ = app.update(Message::OpenMatch);
+        assert!(
+            app.match_open && app.settings_section == "Voice" && app.settings_query == "microphone"
+        );
+        let _ = app.update(Message::SettingsQuery("telemetry".into()));
+        assert!(!app.match_open);
+        let _ = app.update(Message::OpenMatch);
+        assert_eq!(app.settings_section, "Privacy");
+        let _ = app.update(Message::ProjectForm);
+        assert!(app.project_form && app.denied.is_empty());
+        let _ = app.update(Message::Restrict("mcp"));
+        assert_eq!(app.denied, ["mcp"]);
+        let _ = app.update(Message::Escape);
+        assert!(!app.project_form);
+        let (_, handle) = Task::<Message>::none().abortable();
+        app.active = Some(Active {
+            epoch: 1,
+            id: None,
+            handle,
+            stopping: false,
+            consumes_draft: false,
+        });
+        for m in [
+            Message::Tasks("open", None),
+            Message::AttachMenu,
+            Message::Sources,
+        ] {
+            app.notice = None;
+            let _ = app.update(m);
+            assert!(
+                app.notice.is_some()
+                    && app.busy()
+                    && !app.task_open
+                    && !app.source_panel
+                    && app.plus.is_none()
+            );
+        }
+    }
+    fn history() -> History {
+        serde_json::from_value(serde_json::json!({
+            "id":Uuid::nil(),"title":"Test chat","messages":[
+                {"id":Uuid::from_u128(1),"role":"user","status":"complete","content":"Question"},
+                {"id":Uuid::from_u128(2),"role":"assistant","status":"complete","content":"Answer","reasoning":"internal"}
+            ]
+        })).unwrap()
+    }
+
+    #[test]
+    fn reading_sources_preserves_drafts_and_ignores_stale_files() {
+        let (mut app, _) = CoreApp::boot();
+        app.apply_history(history());
+        app.composer = text_editor::Content::with_text("unsent work");
+        let epoch = app.source_epoch;
+        let files = vec![Source {
+            id: Uuid::nil(),
+            shared: false,
+            name: "example.md".into(),
+            kind: "file".into(),
+            body: "alpha BETA beta".into(),
+        }];
+        let _ = app.update(Message::SourceSync(epoch, Uuid::nil(), files.clone()));
+        let _ = app.update(Message::PreviewSource(Uuid::nil()));
+        let _ = app.update(Message::SourceQuery("beta".into()));
+        assert_eq!(app.source_matches.len(), 2);
+        let _ = app.update(Message::Escape);
+        assert!(app.preview_source.is_none());
+        assert_eq!(app.composer.text(), "unsent work");
+        app.switch_chat(None);
+        let _ = app.update(Message::SourceSync(epoch, Uuid::nil(), files));
+        assert!(app.sources.is_empty());
+    }
+
+    #[test]
+    fn document_search_preserves_original_boundaries() {
+        let body = format!("{}İstanbul 🌿 café CAFÉ", "a".repeat(3598));
+        for (query, expected) in [
+            ("İstan", vec!["İstan"]),
+            ("i", vec!["İ"]),
+            ("café", vec!["café", "CAFÉ"]),
+            ("🌿", vec!["🌿"]),
+        ] {
+            let found = source_matches(&body, query);
+            assert_eq!(
+                found
+                    .into_iter()
+                    .map(|(a, b)| &body[a..b])
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn popups_and_profile_preserve_draft_and_selection() {
+        let (mut app, _) = CoreApp::boot();
+        app.apply_history(history());
+        app.composer = text_editor::Content::with_text("unsent");
+        let id = app.selected;
+        let _ = app.update(Message::SearchHistory);
+        assert!(app.search_open && !app.archived);
+        let _ = app.update(Message::ArchivedList);
+        assert!(app.archived && app.search_result().is_none());
+        let _ = app.update(Message::Escape);
+        assert!(!app.search_open && !app.archived);
+        let _ = app.update(Message::Anchored(iced::Rectangle::default()));
+        let _ = app.update(Message::Step(-1));
+        assert_eq!(app.menu_index, Some(3));
+        let _ = app.update(Message::Escape);
+        let _ = app.update(Message::ToggleMore);
+        let _ = app.update(Message::Step(-1));
+        let _ = app.update(Message::MenuEnter);
+        assert!(app.more && app.confirming_delete);
+        let _ = app.update(Message::Escape);
+        let _ = app.update(Message::ProfilePage);
+        assert!(app.profile_page && app.inspector_open);
+        assert_eq!(app.selected, id);
+        assert_eq!(app.composer.text(), "unsent");
+    }
+
+    #[test]
+    fn stale_search_cannot_repopulate_the_sidebar() {
+        let (mut app, _) = CoreApp::boot();
+        app.apply_history(history());
+        let _ = app.update(Message::FilterHistory("Question".into()));
+        let epoch = app.query_epoch;
+        let hits = HashMap::from([(
+            Uuid::nil(),
+            crate::domain::SearchHit {
+                snippet: "Question".into(),
+                messages: vec![Uuid::from_u128(1)],
+            },
+        )]);
+        let _ = app.update(Message::Found(epoch, Ok(hits.clone())));
+        let _ = app.update(Message::MatchAt(0));
+        assert_eq!(app.found, Some(0));
+        let _ = app.update(Message::ArchivedList);
+        let _ = app.update(Message::Found(epoch, Ok(hits)));
+        assert!(app.hits.is_empty() && app.found.is_none());
+    }
+
+    #[test]
+    fn starters_append_at_the_cursor_and_drafts_follow_their_chat() {
+        let (mut app, _) = CoreApp::boot();
+        app.checking = false;
+        let _ = app.update(Message::UsePrompt("Give me ideas for "));
+        let _ = app.update(Message::Compose(text_editor::Action::Edit(
+            text_editor::Edit::Insert('X'),
+        )));
+        assert_eq!(app.composer.text(), "Give me ideas for X");
+        app.apply_history(history());
+        assert_eq!(app.composer.text(), "");
+        app.composer = text_editor::Content::with_text("next question");
+        app.verification_tests = text_editor::Content::with_text("assert True");
+        app.switch_chat(None);
+        assert!(app.has_draft(Uuid::nil()));
+        assert_eq!(app.composer.text(), "Give me ideas for X");
+        assert_eq!(app.verification_tests.text(), "");
+        app.apply_history(history());
+        assert_eq!(app.composer.text(), "next question");
+        assert_eq!(app.verification_tests.text(), "assert True");
+    }
+
+    #[test]
+    fn cancel_edit_restores_pending_draft_and_chat_copy_omits_reasoning() {
+        let (mut app, _) = CoreApp::boot();
+        app.apply_history(history());
+        app.composer = text_editor::Content::with_text("pending");
+        let _ = app.update(Message::Edit(Uuid::from_u128(1)));
+        assert_eq!(app.composer.text(), "Question");
+        let _ = app.update(Message::CancelEdit);
+        assert_eq!(app.composer.text(), "pending");
+        assert_eq!(
+            app.chat_markdown(),
+            "# Test chat\n\n## You\n\nQuestion\n\n## Core\n\nAnswer\n"
+        );
+    }
+
+    #[test]
+    fn opening_a_new_thread_does_not_duplicate_an_unsent_prompt() {
+        let (mut app, _) = CoreApp::boot();
+        app.composer = text_editor::Content::with_text("pending");
+        let _ = app.stream(Ok(Change::Opened(history())));
+        assert_eq!(app.composer.text(), "pending");
+        assert!(app.drafts.is_empty());
+        app.finish_composing();
+        app.switch_chat(None);
+        assert_eq!(app.composer.text(), "");
+    }
+
+    #[test]
+    fn deleting_requires_confirmation_and_escape_cancels_it() {
+        let (mut app, _) = CoreApp::boot();
+        app.apply_history(history());
+        let _ = app.update(Message::ToggleMore);
+        let _ = app.update(Message::ConfirmDelete(true));
+        assert!(app.confirming_delete);
+        let _ = app.update(Message::Escape);
+        assert!(!app.confirming_delete && !app.more);
+        assert_eq!(app.selected, Some(Uuid::nil()));
+    }
+
+    #[test]
+    fn command_filter_and_voice_cancellation() {
+        let (mut app, _) = CoreApp::boot();
+        let _ = app.update(Message::Palette);
+        let _ = app.update(Message::Query("profile".into()));
+        assert_eq!(app.commands().len(), 1);
+        let _ = app.update(Message::Choose(0));
+        assert!(app.inspector_open && app.settings_section == "Profile");
+        let token = crate::voice::Cancel::default();
+        app.listening = Some(token.clone());
+        let _ = app.update(Message::Escape);
+        assert!(token.load(std::sync::atomic::Ordering::Acquire));
+        let before = app.composer.text();
+        let _ = app.update(Message::Dictated(token, Ok("late result".into())));
+        assert_eq!(before, app.composer.text());
+    }
+
+    #[test]
+    fn selecting_a_model_clears_unsupported_controls() {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "model": "qwen4", "temperature": 0.6, "top_p": 0.95, "top_k": 12, "min_p": 0.1,
+            "repetition_penalty": 1.1, "seed": 19, "max_tokens": 1200, "context_window": 8192,
+            "system_prompt": "Use plain language", "reasoning": "high", "prompt_policy": "efficient"
+        }))
+        .unwrap();
+        let model: Model = serde_json::from_value(serde_json::json!({
+            "id": "generic", "context": 4096, "capabilities": {
+                "top_k": false, "min_p": false, "repetition_penalty": false, "seed": false, "reasoning": ["default"]
+            }
+        })).unwrap();
+        settings.select_model(&model);
+        assert_eq!(settings.model, "generic");
+        assert_eq!(settings.reasoning, Effort::Default);
+        assert_eq!(settings.context_window, None);
+        assert_eq!(settings.top_k, None);
+        assert_eq!(settings.seed, None);
+        assert_eq!(
+            settings.prompt_policy,
+            crate::domain::PromptPolicy::Efficient
+        );
+        assert_eq!(settings.system_prompt, "Use plain language");
+    }
+}

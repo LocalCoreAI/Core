@@ -1,0 +1,62 @@
+[
+  {
+    "id": "arithmetic",
+    "turns": [
+      "Calculate 982451653 \u00d7 961748941. Return only the integer."
+    ],
+    "expected": "944871836856449473",
+    "category": "arithmetic",
+    "max_tokens": 1024
+  },
+  {
+    "id": "programming",
+    "turns": [
+      "Write a Python function named merge_windows(windows) that merges overlapping or touching half-open integer intervals. Return a list of tuples in ascending order, ignore zero-length intervals, and leave input unchanged. Return one Python code block. If execution tools and tests are available, run the candidate before answering."
+    ],
+    "verification_tests": "from candidate import merge_windows\nassert merge_windows([(2,5),(5,7),(0,1)]) == [(0,1),(2,7)]\nassert merge_windows([]) == []",
+    "grade_tests": "from candidate import merge_windows\nx = [(8,9),(2,6),(0,0),(-3,2),(4,4)]\ny = list(x)\nassert merge_windows(x) == [(-3,6),(8,9)] and x == y\nassert merge_windows([(4,4)]) == []\nassert merge_windows([(1,10),(4,6),(6,12)]) == [(1,12)]",
+    "category": "programming",
+    "max_tokens": 1024
+  },
+  {
+    "id": "debugging",
+    "turns": [
+      "Fix this Python function: def first_unique(items): return next((x for x in set(items) if items.count(x) == 1), None). It must accept any finite iterable of hashable objects, preserve encounter order, run in expected linear time, and return None when there is no unique item. Return one Python code block with first_unique. If execution tools and tests are available, run the candidate before answering."
+    ],
+    "verification_tests": "from candidate import first_unique\nassert first_unique(iter([3,2,3,1])) == 2\nassert first_unique([4,4]) is None",
+    "grade_tests": "from candidate import first_unique\nassert first_unique((x for x in [9,9,4,-1,-1,3])) == 4\nassert first_unique(iter([])) is None\nassert first_unique(['z','a','x','x']) == 'z'",
+    "category": "debugging",
+    "max_tokens": 1024
+  },
+  {
+    "id": "optimization",
+    "turns": [
+      "Use Python if helpful. Find the minimum nonnegative integer x such that x mod 17 equals 4, x mod 23 equals 11, and x mod 31 equals 9. Return only the integer."
+    ],
+    "expected": "3047",
+    "category": "optimization",
+    "max_tokens": 1024
+  },
+  {
+    "id": "structured",
+    "turns": [
+      "Validate this JSON conceptually and transform the values: {\"b\": [1, 1, 2], \"a\": [3, 3], \"c\": []}. Return only JSON with each key mapped to the number of distinct elements."
+    ],
+    "expected_json": {
+      "a": 1,
+      "b": 2,
+      "c": 0
+    },
+    "category": "structured",
+    "max_tokens": 1024
+  },
+  {
+    "id": "multistep",
+    "turns": [
+      "Use a calculator if helpful. Multiply 587 by 329, divide the result by 7 and then add 902. Return only the exact reduced fraction."
+    ],
+    "expected": "28491",
+    "category": "multistep",
+    "max_tokens": 1024
+  }
+]

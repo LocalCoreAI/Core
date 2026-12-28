@@ -1,0 +1,27 @@
+{
+  "tools-off": {
+    "verification": "off",
+    "max_tokens": 1024,
+    "reasoning": "low",
+    "provider_sampling_defaults": true
+  },
+  "tools-on": {
+    "verification": "auto",
+    "tool_permissions": [
+      "sandbox_python"
+    ],
+    "max_tokens": 1024,
+    "reasoning": "low",
+    "provider_sampling_defaults": true
+  },
+  "tools-with-verification": {
+    "verification": "auto",
+    "tool_permissions": [
+      "sandbox_python"
+    ],
+    "auto_verify": true,
+    "max_tokens": 1024,
+    "reasoning": "low",
+    "provider_sampling_defaults": true
+  }
+}

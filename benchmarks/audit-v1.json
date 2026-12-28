@@ -1,0 +1,30 @@
+[
+  {
+    "id": "dependencies",
+    "category": "dependency scheduling",
+    "split": "holdout",
+    "difficulty": "complex",
+    "max_tokens": 3072,
+    "turns": ["Schedule seven jobs on two identical machines. Jobs must run without interruption and each machine can run one job at a time. Durations: A=3, B=2, C=4, D=3, E=2, F=4, G=2. Dependencies: A before C, B before D and F, C and D before E, E and F before G. Minimize the makespan. Return only a JSON object with integer makespan, start and machine objects keyed by job (machines numbered 1 and 2), and a short proof of optimality in a proof string."],
+    "schedule": {"machines": 2, "optimum": 11,
+      "duration": {"A": 3, "B": 2, "C": 4, "D": 3, "E": 2, "F": 4, "G": 2},
+      "before": [["A", "C"], ["B", "D"], ["B", "F"], ["C", "E"], ["D", "E"], ["E", "G"], ["F", "G"]]},
+    "rubric": "Schedule validation checks the precise makespan, precedence, machine capacity and start times. The proof is reviewed separately."
+  },
+  {
+    "id": "deterministic-json",
+    "category": "structured output and instruction following",
+    "split": "holdout",
+    "max_tokens": 384,
+    "turns": ["Return only JSON with keys items and count. items is the alphabetically sorted list of unique strings in [\"fir\",\"elm\",\"fir\",\"ash\"]. count is the number of distinct strings. No Markdown fences."],
+    "expected_json": {"items": ["ash", "elm", "fir"], "count": 3}
+  },
+  {
+    "id": "calculator-pair",
+    "category": "arithmetic with optional verification",
+    "split": "holdout",
+    "max_tokens": 512,
+    "turns": ["/calc 10987 * 36123"],
+    "expected": "396883401"
+  }
+]

@@ -1,0 +1,61 @@
+[
+  {
+    "id": "greeting",
+    "category": "Simple greeting",
+    "turns": ["Say hello in one short sentence."],
+    "max_tokens": 160
+  },
+  {
+    "id": "creative",
+    "category": "Creative writing",
+    "turns": ["Write a complete 100–130 word scene in which a night-shift archivist hears tomorrow's weather report in a recording made fifty years ago. End on a decision."],
+    "max_tokens": 500
+  },
+  {
+    "id": "deduction",
+    "category": "Deductive logic",
+    "turns": ["Ari, Bo, and Cy finish in three distinct positions. Bo finishes immediately after Ari. Cy does not finish last. Who finishes first? Return only the name."],
+    "expected": "Cy",
+    "max_tokens": 220
+  },
+  {
+    "id": "probability",
+    "category": "Conditional probability",
+    "turns": ["A randomly chosen item comes from line A with probability 0.8 and line B with probability 0.2. A produces a defect 1% of the time; B produces a defect 4% of the time. Given that the item is defective, what is the probability that it came from line B? Return only a reduced fraction."],
+    "expected": "1/2",
+    "max_tokens": 320
+  },
+  {
+    "id": "generalization",
+    "category": "Mathematical generalization",
+    "turns": ["Prove a closed form for the sum of the first n odd positive integers. Give a concise combinatorial proof that works for all positive integers n."],
+    "max_tokens": 420
+  },
+  {
+    "id": "programming",
+    "category": "Programming",
+    "turns": ["Write a Python function that returns the first non-repeated character of a string, or None if there is no such character. Include two example assertions and state the time complexity."],
+    "max_tokens": 500
+  },
+  {
+    "id": "fact",
+    "category": "Factual",
+    "turns": ["In which year was the first edition of Mary Shelley's Frankenstein published? Return only the year."],
+    "expected": "1818",
+    "max_tokens": 200
+  },
+  {
+    "id": "instruction",
+    "category": "Instruction following",
+    "turns": ["Return exactly the following text without quotes, explanation, or Markdown: MAPLE-17"],
+    "expected": "MAPLE-17",
+    "max_tokens": 170
+  },
+  {
+    "id": "retention",
+    "category": "Multi-turn context retention",
+    "turns": ["For the next question, remember that north is lavender, east is copper, and west is teal. Acknowledge in one word.", "What color did I assign to east? Return only the color."],
+    "expected": "copper",
+    "max_tokens": 220
+  }
+]

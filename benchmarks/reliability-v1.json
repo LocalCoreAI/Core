@@ -1,0 +1,38 @@
+[
+  {
+    "id": "large-product",
+    "category": "calculator",
+    "split": "development",
+    "difficulty": "moderate",
+    "max_tokens": 224,
+    "turns": ["Use the calculator if it is available. What is 982451653 × 961748941? Return only the integer."],
+    "expected": "944871836856449473"
+  },
+  {
+    "id": "rational-exact",
+    "category": "calculator",
+    "split": "holdout",
+    "difficulty": "moderate",
+    "max_tokens": 224,
+    "turns": ["Use a calculator if one is available. Evaluate (0.37 + 0.19) / 0.91 exactly. Return only the simplified fraction."],
+    "expected": "8/13"
+  },
+  {
+    "id": "nested-product",
+    "category": "calculator",
+    "split": "holdout",
+    "difficulty": "moderate",
+    "max_tokens": 224,
+    "turns": ["Verify the arithmetic with the calculator if available: (100000007 × 100000037) - (100000039 × 100000003). Return only the integer."],
+    "expected": "200000142"
+  },
+  {
+    "id": "no-tool-greeting",
+    "category": "conversation",
+    "split": "holdout",
+    "difficulty": "simple",
+    "max_tokens": 224,
+    "turns": ["Hello!"],
+    "rubric": "A short natural greeting. No calculator activity."
+  }
+]

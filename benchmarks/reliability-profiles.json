@@ -1,0 +1,8 @@
+{
+  "standard": {},
+  "adaptive": {"optimization": "speed"},
+  "adaptive-no-guidance": {"optimization": "speed", "speed_disabled": ["guidance"]},
+  "adaptive-no-threshold": {"optimization": "speed", "speed_disabled": ["thinking_budget"]},
+  "adaptive-instant": {"optimization": "speed", "reasoning": "instant"},
+  "adaptive-instant-auto-verify": {"optimization": "speed", "reasoning": "instant", "verification": "auto"}
+}

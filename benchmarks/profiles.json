@@ -1,0 +1,44 @@
+{
+  "engine-default": {
+    "provider_sampling_defaults": true,
+    "max_tokens": 3072
+  },
+  "instant": {
+    "provider_sampling_defaults": true,
+    "max_tokens": 3072,
+    "reasoning": "instant"
+  },
+  "low": {
+    "provider_sampling_defaults": true,
+    "max_tokens": 3072,
+    "reasoning": "low"
+  },
+  "high": {
+    "provider_sampling_defaults": true,
+    "max_tokens": 3072,
+    "reasoning": "high"
+  },
+  "xhigh": {
+    "provider_sampling_defaults": true,
+    "max_tokens": 3072,
+    "reasoning": "xhigh"
+  },
+  "high-budget128": {
+    "provider_sampling_defaults": true,
+    "max_tokens": 3072,
+    "reasoning": "high",
+    "reasoning_budget_tokens": 128
+  },
+  "instant-concise": {
+    "provider_sampling_defaults": true,
+    "max_tokens": 3072,
+    "reasoning": "instant",
+    "verbosity": "concise"
+  },
+  "instant-temp07": {
+    "max_tokens": 3072,
+    "reasoning": "instant",
+    "temperature": 0.7,
+    "top_p": 0.95
+  }
+}

@@ -1,0 +1,388 @@
+import asyncio
+import json
+import logging
+import os
+import secrets
+from . import artifacts, knowledge, lab, tasks, transfer
+from .scheduler import BackgroundQueue
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from uuid import UUID
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .contracts import (
+    AppError, ContextChange, ContextChanged, Conversation, ConversationDetail, ConversationTitle,
+    Generate, GenerationEvent, HistorySearch, PromptMessage, ProviderConfig, ProviderStatus, Settings, ToolAvailability, UsageWindow,
+)
+from .engine_profiles import SUPPORTED_PROFILES as PROFILES
+from .harness import Harness
+from .providers import InferenceProvider, PolyStrataProvider, make_provider
+from .store import Store
+from .tool_registry import ToolRegistry
+from .tools import DISCOVER, REGISTRY
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ProviderFactory = Callable[[httpx.AsyncClient, ProviderConfig, str], InferenceProvider]
+
+
+def create_app(
+    database: Path | None = None, *, factory: ProviderFactory = make_provider,
+    transport: httpx.AsyncBaseTransport | None = None, registry: ToolRegistry = REGISTRY, manager=None,
+) -> FastAPI:
+    store = Store(database or Path(os.environ.get("WORKBENCH_DB", ROOT / ".data/workbench.sqlite3")))
+    default_provider = ProviderConfig(base_url=os.environ.get("WORKBENCH_PROVIDER_URL", ProviderConfig().base_url))
+    key = os.environ.get("WORKBENCH_PROVIDER_API_KEY", "")
+    harness = Harness(store, registry=registry)
+
+    workspace = lab.Lab(store, harness)
+    queue = BackgroundQueue(store, lambda: harness.busy or bool(manager and manager.pending()))
+    token = os.environ.get("CORE_SESSION")
+    if database is None and not token:
+        token = secrets.token_urlsafe(32)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        logging.getLogger("uvicorn.error.workbench").setLevel(logging.INFO)
+        store.initialize(default_provider)
+        async with httpx.AsyncClient(
+            trust_env=False, follow_redirects=False, transport=transport,
+            timeout=httpx.Timeout(connect=4, read=180, write=12, pool=5),
+        ) as client:
+            app.state.inference = client
+            if manager:
+                await manager.start(store)
+            queue.start(run_title,lambda row:tasks.run(row,store,harness,provider_for))
+            try:
+                yield
+            finally:
+                await workspace.stop()
+                await queue.close()
+                if harness.job is not None:
+                    job = harness.job
+                    job.stop()
+                    if job.task:
+                        await job.task
+
+                if manager:
+                    await manager.close()
+
+    app = FastAPI(title="Core", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+
+    @app.middleware("http")
+    async def privacy_headers(request: Request, call_next):
+        if token and not secrets.compare_digest(request.headers.get("x-core-session", "").encode(), token.encode()):
+            return JSONResponse({"detail": "Session required."}, status_code=401)
+        origin = request.headers.get("origin")
+        if request.headers.get("content-length","0").isdigit() and int(request.headers.get("content-length","0")) > 2_000_000:
+            return JSONResponse({"detail":"Request exceeds 2 MB."}, status_code=413)
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and origin and origin != str(request.base_url).rstrip("/"):
+            return JSONResponse({"detail": "This browser origin cannot change Core data."}, status_code=403)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        else:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
+            )
+        return response
+
+    @app.exception_handler(AppError)
+    async def application_error(_request: Request, error: AppError):
+        return JSONResponse({"detail": str(error)}, status_code=error.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request: Request, error: RequestValidationError):
+        field = ".".join(str(part) for part in error.errors()[0]["loc"] if part != "body")
+        return JSONResponse({"detail": f"Check the value for {field or 'the request'}."}, status_code=422)
+
+    def provider_for(config: ProviderConfig) -> InferenceProvider:
+        if manager and (owned := manager.route(app.state.inference,config,factory)):
+            return owned
+        # The optional key belongs only to the operator-configured endpoint.
+        return factory(app.state.inference, config, key if config.base_url == default_provider.base_url else "")
+
+    def editable():
+        if harness.busy:
+            raise AppError("Wait for the current generation or model change before making this change.", 409)
+
+    async def get_provider_status(provider: InferenceProvider) -> ProviderStatus:
+        models = await provider.list_models()
+        status = ProviderStatus(online=True, models=models, detail=None if models else "No models were listed.")
+        if isinstance(provider, PolyStrataProvider):
+            try:
+                if manager and manager.state=="ready" and provider.base_url==manager.engine.url:
+                    from .capacity import profile_notes
+                    status.engine_context,status.context_choices=manager.allocation, manager.choices()
+                    status.context_notes=profile_notes(manager.terminal,status.context_choices)
+                else:
+                    status.engine_context, status.context_choices = await provider.context_options()
+            except AppError:
+                pass
+        return status
+
+    async def summarize_title(conversation_id: str, provider: InferenceProvider, model: str = "") -> bool:
+        generate_title = getattr(provider, "summarize_title", None)
+        source = store.title_source(conversation_id) if generate_title is not None else None
+        if source is None or harness.busy:
+            return False
+        first_id, prompt = source
+        quoted = json.dumps(prompt[:1600], ensure_ascii=False)
+        messages = [PromptMessage(role="user", content=(
+            "Summarize the topic of the following quoted message for a chat sidebar. Do not answer it.\n"
+            f"{quoted}\n\nWrite a specific title in 3 to 7 words, in the same language. Output only the title."
+        ))]
+        harness.maintenance = True
+        try:
+            async with asyncio.timeout(10):
+                if not model:
+                    available = await provider.list_models()
+                    if not available:
+                        return False
+                    model = available[0].id
+                value = await generate_title(messages, model)
+            if not isinstance(value, str) or not value.strip():
+                return False
+            title = " ".join(value.split()).strip("`*\"'“”‘’# ").removesuffix(".")
+            if not 1 <= len(title) <= 72:
+                return False
+            return store.save_automatic_title(conversation_id, first_id, title)
+        except (AppError, TimeoutError):
+            return False
+        finally:
+            harness.maintenance = False
+
+    async def run_title(chat):
+        return await summarize_title(chat, provider_for(store.provider()))
+
+    artifacts.routes(app,store)
+    knowledge.routes(app, store, editable)
+    lab.routes(app, workspace, provider_for, queue)
+    tasks.routes(app, store, queue)
+    transfer.routes(app, store, editable)
+
+    @app.get("/api/work")
+    async def work():
+        return queue.list_recent()
+
+    @app.get("/api/profile/usage")
+    def profile_usage() -> list[UsageWindow]:
+        return store.profile_usage()
+
+    @app.get("/api/network")
+    async def network():
+        from .network import events
+        return list(reversed(events))
+
+    @app.get("/api/health")
+    async def health():
+        return {"status": "ok", "service": "workbench", "generation_active": harness.busy,
+                "engine":manager.state if manager else "external"}
+
+    @app.post("/api/provider/reconnect")
+    async def reconnect():
+        editable()
+        if manager and manager.state=="failed":
+            await manager.close()
+            await manager.start(store)
+        return {"ok":True}
+
+    @app.get("/api/provider")
+    async def provider_config() -> ProviderConfig:
+        return store.provider()
+
+    @app.put("/api/provider")
+    async def save_provider(config: ProviderConfig) -> ProviderConfig:
+        editable()
+        if manager:
+            await manager.close()
+        store.configure_provider(config)
+        if manager:
+            await manager.start(store)
+        return config
+
+    @app.get("/api/provider/status")
+    async def provider_status() -> ProviderStatus:
+        try:
+            return await get_provider_status(provider_for(store.provider()))
+        except AppError as error:
+            return ProviderStatus(online=False, detail=str(error))
+
+    @app.put("/api/provider/context")
+    async def engine_context(update: ContextChange) -> ContextChanged:
+        editable()
+        provider = provider_for(store.provider())
+        if not isinstance(provider, PolyStrataProvider):
+            raise AppError("This provider manages its context window outside Core.", 422)
+        harness.maintenance = True
+        try:
+            if manager and manager.state=="ready" and provider.base_url==manager.engine.url:
+                await manager.change(update.tokens)
+                provider=provider_for(store.provider())
+            else:
+                await provider.switch_context(update.tokens)
+            settings = store.save_engine_context(update.tokens, set(PROFILES.values()))
+            return ContextChanged(provider=await get_provider_status(provider), settings=settings)
+        finally:
+            harness.maintenance = False
+
+    @app.get("/api/tools")
+    async def available_tools() -> list[ToolAvailability]:
+        return [
+            ToolAvailability(
+                name=tool.name, display_name=tool.display_name, description=tool.description,
+                permission=tool.permission, confirmation=tool.confirmation,
+                unavailable=await tool.availability() if tool.availability else None,
+            )
+            for tool in registry.tools.values() if tool.name != DISCOVER.name
+        ]
+
+    @app.get("/api/settings")
+    async def get_settings() -> Settings:
+        return store.settings()
+
+    @app.put("/api/settings")
+    async def save_settings(settings: Settings) -> Settings:
+        editable()
+        settings = settings.inherit_tool_choices(store.settings())
+        store.save_preference("settings", settings)
+        return settings
+
+    @app.post("/api/documents/word-text")
+    async def word_text(request:Request):
+        from .word_text import word_text, MAX_ARCHIVE
+        payload=bytearray()
+        async for chunk in request.stream():
+            if len(payload)+len(chunk)>MAX_ARCHIVE:
+                raise AppError("Choose a DOCX under 1.9 MB.",413)
+            payload.extend(chunk)
+        return await asyncio.to_thread(word_text,bytes(payload))
+
+    @app.post("/api/history/search")
+    def search_history(query:HistorySearch):
+        return store.search_history(query.text, str(query.project) if query.project else None, query.archived)
+
+    @app.get("/api/conversations")
+    async def list_conversations() -> list[Conversation]:
+        return store.conversations()
+
+    @app.post("/api/conversations", status_code=201)
+    async def create_conversation(project: UUID | None = None) -> ConversationDetail:
+        return store.create(str(project) if project else None)
+
+    @app.get("/api/conversations/{conversation_id}")
+    async def read_conversation(conversation_id: UUID) -> ConversationDetail:
+        return store.conversation(str(conversation_id))
+
+    @app.patch("/api/conversations/{conversation_id}")
+    async def rename_conversation(conversation_id: UUID, update: ConversationTitle) -> Conversation:
+        return store.rename(str(conversation_id), update.title)
+
+    @app.post("/api/conversations/{conversation_id}/summarize-title")
+    async def title_conversation(conversation_id: UUID):
+        editable()
+        return {"changed": await summarize_title(str(conversation_id), provider_for(store.provider()))}
+
+    @app.delete("/api/conversations/{conversation_id}", status_code=204)
+    async def delete_conversation(conversation_id: UUID):
+        editable()
+        store.delete(str(conversation_id))
+
+    @app.post("/api/conversations/{conversation_id}/generate")
+    async def generate(conversation_id: UUID, action: Generate, request: Request):
+        await queue.preempt()
+        saved = store.settings()
+        proposed = (action.settings or saved).inherit_tool_choices(saved)
+        grants = tuple(p for p in proposed.tool_permissions if p in saved.tool_permissions and
+                       ((p == "sandbox_python" and (action.allow_execution or action.ask_execution)) or p in ("mcp", "specialist", "web_read", "web_search")))
+        action.settings = proposed.model_copy(update={"tool_permissions": grants})
+        config = store.provider()
+        provider = provider_for(config)
+        job = await harness.start(str(conversation_id), action, provider, config, request.is_disconnected)
+        # Legacy desktop clients decode a closed SSE event enum. The final message still carries tool records.
+        live_tools = (request.headers.get("accept") != "text/event-stream" or
+                      request.headers.get("x-barnum-tool-events") in ("1", "2"))
+
+        async def events():
+            try:
+                started = GenerationEvent(
+                    type="generation_started", generation_id=job.assistant.id,
+                    context=job.assistant.context, messages=job.visible_messages,
+                )
+                yield f"data: {started.model_dump_json(exclude_none=True)}\n\n"
+                while True:
+                    try:
+                        event = await asyncio.wait_for(job.events.get(), 10)
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+                        continue
+                    if event.type == "answer_reset" and request.headers.get("x-barnum-tool-events") != "2":
+                        continue
+                    if event.type in ("tool_update", "verification_update") and not live_tools:
+                        continue
+                    if event.type == "generation_finished" and event.message and event.message.settings:
+                        context = event.message.context
+                        policy = context.policy if context else None
+                        tool = registry.tools.get(policy.local_tool) if policy else None
+                        if tool and tool.title and policy.tool_mode in ("direct", "before_inference"):
+                            source = store.title_source(str(conversation_id))
+                            if source is not None:
+                                store.save_automatic_title(str(conversation_id), source[0], tool.title)
+                        else:
+                            if getattr(provider, "summarize_title", None) and (source := store.title_source(str(conversation_id))):
+                                queue.enqueue(str(conversation_id), source[0])
+                    yield f"data: {event.model_dump_json(exclude_none=True)}\n\n"
+                    if event.type in ("generation_finished", "generation_cancelled", "generation_error"):
+                        return
+            finally:
+                job.stop()
+
+        return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+    @app.get("/api/approval")
+    async def pending_approval():
+        job = harness.job
+        if job and job.pending and not job.cancel_requested:
+            return {"generation":job.assistant.id,"key":job.pending[0]}
+        return {}
+
+    @app.post("/api/generations/{generation_id}/approval/{key}")
+    async def approve(generation_id: UUID, key: UUID, allow: bool):
+        job = harness.job
+        if (not job or job.cancel_requested or job.assistant.id != str(generation_id)
+                or not job.pending or job.pending[0] != key or job.pending[1].done()):
+            raise AppError("This approval has expired.", 409)
+        job.pending[1].set_result(allow)
+        return {"accepted": True}
+
+    @app.post("/api/generations/{generation_id}/cancel", status_code=202)
+    async def cancel(generation_id: UUID):
+        job = harness.job
+        if job is None or job.assistant.id != str(generation_id):
+            raise AppError("This generation is no longer active.", 404)
+        job.stop()
+        return {"status": "cancelling"}
+
+    static = ROOT / "frontend/dist"
+    if (static / "index.html").is_file():
+        app.mount("/assets", StaticFiles(directory=static / "assets"), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        async def frontend():
+            return FileResponse(static / "index.html", headers={"Cache-Control": "no-cache"})
+
+    return app
+
+
+app = create_app()
