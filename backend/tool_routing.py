@@ -27,6 +27,15 @@ NO_EXECUTION = re.compile(
 )
 
 
+def excludes_files(text: str) -> bool:
+    """A chat-only turn may still request ephemeral sandbox execution."""
+    return bool(re.search(
+        r"\b(?:chat[ -]only|only in (?:the )?chat|no[ -](?:new |output |workspace )?(?:files?|artifacts?)"
+        r"|without (?:creating |saving |writing )?(?:any |a )?files?"
+        r"|(?:do not|don['’]t|never)\s+(?:write|save|create|modify|make|touch|generate)"
+        r"\s+(?:to )?(?:any |a |new |the )*(?:disk|files?|artifacts?))\b", text, re.I))
+
+
 def excludes_execution(text):
     return bool(NO_TOOLS.search(text) or NO_EXECUTION.search(text) or re.search(r"\bno python\b", text, re.I))
 
@@ -94,12 +103,17 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
     workspace_task = bool(re.search(r"\b(workspace|task files?|patch (?:a |the )?file|multiple files|multi-file|list files|create files?)\b", head, re.I))
     capability_question = bool(re.search(r"\b(tools?|capabilities|available|access|can you run|can you execute)\b",head,re.I))
     catalog_question = bool(re.search(r"\b(?:what|which|list|show)\b.{0,50}\b(?:tools?|capabilities)\b|\btools? (?:are )?available\b", head, re.I))
-    result.workspace_requested = workspace_task or "workspace" in explicit
+    if excludes_files(text):
+        workspace_task = False
+    result.workspace_requested = workspace_task or ("workspace" in explicit and not excludes_files(text))
     agent = settings.verification == "local"
     for name in explicit:
         if name not in registry.tools:
             result.unavailable[name] = "Unknown tool."
     for tool in registry.tools.values():
+        if tool.name == "workspace" and excludes_files(text):
+            result.unavailable[tool.name] = "Chat only. No task files will be saved."
+            continue
         if no_execution and tool.permission == "sandbox_python":
             if tool.name in explicit or independent_tests:
                 result.unavailable[tool.name] = "The request excludes execution."

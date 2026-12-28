@@ -165,6 +165,7 @@ pub struct CoreApp {
     pub delay_text: String,
     pub lab: crate::domain::Lab,
     pub lab_open: bool,
+    pub trial_detail: Option<(String, String)>,
     pub chrome: bool,
     pub maximized: bool,
     pub challenge_confirm: bool,
@@ -193,7 +194,11 @@ pub struct CoreApp {
     pub projects: Vec<Project>,
     pub project: Option<Project>,
     pub project_name: String,
-    pub instructions: String,
+    pub instructions: text_editor::Content,
+    pub effort_menu: Option<usize>,
+    pub effort_focus: bool,
+    pub voice_probe: Option<String>,
+    pub review_key: Option<Uuid>,
     pub editing_project: Option<Uuid>,
     pub denied: Vec<String>,
     pub editing_memory: Option<Uuid>,
@@ -259,6 +264,7 @@ pub struct CoreApp {
     notice_until: Option<Instant>,
     pub plans: HashSet<Uuid>,
     pub tool_details: HashSet<Uuid>,
+    pub raw_tools: HashSet<Uuid>,
     pub test_options: bool,
     pub settings_section: &'static str,
     pub match_open: bool,
@@ -302,6 +308,8 @@ pub enum Message {
     UsageDays(Option<u32>),
     LabFilter(&'static str),
     Compare(String),
+    TrialDetail(String),
+    TrialLoaded(String, Result<String, String>),
     DelayText(String),
     Lab(&'static str),
     Tasks(&'static str, Option<Uuid>),
@@ -321,7 +329,11 @@ pub enum Message {
     Restrict(&'static str),
     EditMemory(Option<Uuid>),
     ProjectName(String),
-    Instructions(String),
+    Instructions(text_editor::Action),
+    EffortMenu,
+    ProbeVoice,
+    VoiceChecked(Result<String, String>),
+    ReviewPayload(Option<Uuid>),
     SaveProject,
     ProjectSaved(Result<Project, String>),
     PickProject(Option<Project>),
@@ -399,6 +411,7 @@ pub enum Message {
     ToolCatalog(Result<Vec<AvailableTool>, String>),
     Plan(Uuid),
     ToggleToolDetails(Uuid),
+    ToggleRawTools(Uuid),
     ToggleTestOptions,
     Section(&'static str),
     OpenMatch,
@@ -524,6 +537,7 @@ impl CoreApp {
             delay_text: "0".into(),
             lab: Default::default(),
             lab_open: false,
+            trial_detail: None,
             chrome: false,
             maximized: false,
             challenge_confirm: false,
@@ -552,7 +566,11 @@ impl CoreApp {
             projects: vec![],
             project: None,
             project_name: String::new(),
-            instructions: String::new(),
+            instructions: text_editor::Content::new(),
+            effort_menu: None,
+            effort_focus: false,
+            voice_probe: None,
+            review_key: None,
             editing_memory: None,
             editing_project: None,
             denied: vec![],
@@ -626,6 +644,7 @@ impl CoreApp {
             notice_until: None,
             plans: HashSet::new(),
             tool_details: HashSet::new(),
+            raw_tools: HashSet::new(),
             test_options: false,
             settings_section: "Appearance",
             match_open: false,
@@ -740,6 +759,7 @@ impl CoreApp {
                             .and_then(|i| i.checked_sub(1))
                             .and_then(|i| PROJECT_ACCESS.get(i))
                             .map(|k| Message::Restrict(k)),
+                        Key::Character("e") if modifiers.alt() => Some(Message::EffortMenu),
                         Key::Character("b") if modifiers.command() => Some(Message::ToggleSidebar),
                         Key::Character("c" | "C") if modifiers.command() && modifiers.shift() => {
                             Some(Message::CopyChat)
@@ -1143,6 +1163,7 @@ impl CoreApp {
         self.reasoning_open.clear();
         self.plans.clear();
         self.tool_details.clear();
+        self.raw_tools.clear();
         self.rename = None;
         self.pinned = true;
         self.notice = None;
@@ -1185,6 +1206,67 @@ impl CoreApp {
             )
         {
             return Task::none();
+        }
+        if self.review_key.is_some() && matches!(message, Message::Escape) {
+            self.review_key = None;
+            return Task::none();
+        }
+        if let Some(idx) = self.effort_menu {
+            let choices = self
+                .model()
+                .map(|m| m.capabilities.reasoning.clone())
+                .unwrap_or_default();
+            match message {
+                Message::Escape | Message::EffortMenu => {
+                    self.effort_menu = None;
+                    self.effort_focus = true;
+                    return Task::none();
+                }
+                Message::Step(_) | Message::Traverse(_) if !choices.is_empty() => {
+                    let d = match message {
+                        Message::Step(d) => d as i32,
+                        Message::Traverse(true) => -1,
+                        _ => 1,
+                    };
+                    self.effort_menu =
+                        Some((idx as i32 + d).rem_euclid(choices.len() as i32) as usize);
+                    return Task::none();
+                }
+                Message::MenuEnter => {
+                    self.effort_menu = None;
+                    if let Some(e) = choices.get(idx) {
+                        return self.update(Message::PickEffort(*e));
+                    }
+                    return Task::none();
+                }
+                Message::PickEffort(_)
+                | Message::Section(_)
+                | Message::OpenSettings
+                | Message::SettingsQuery(_)
+                | Message::Palette
+                | Message::QuickSetup
+                | Message::SearchHistory
+                | Message::ToggleInspector => self.effort_menu = None,
+                _ => {}
+            }
+        }
+        if self.effort_focus
+            && matches!(message, Message::MenuEnter)
+            && self.inspector_open
+            && self.settings_section == "Models"
+        {
+            return self.update(Message::EffortMenu);
+        }
+        if matches!(
+            message,
+            Message::Traverse(_)
+                | Message::Escape
+                | Message::SettingsQuery(_)
+                | Message::Section(_)
+                | Message::OpenSettings
+                | Message::PickModel(_)
+        ) {
+            self.effort_focus = false;
         }
         if let Message::Traverse(reverse) = message {
             if self.more || self.plus.is_some() || self.palette.is_some() {
@@ -1294,7 +1376,32 @@ impl CoreApp {
             return iced::exit();
         }
         match message {
-            Message::Tasks("open", _) | Message::AttachMenu | Message::Sources if self.busy() => {
+            Message::ProbeVoice
+                if self.listening.is_none() && self.voice_probe.as_deref() != Some("Checking…") =>
+            {
+                self.voice_probe = Some("Checking…".into());
+                return Task::perform(crate::voice::probe(), Message::VoiceChecked);
+            }
+            Message::VoiceChecked(v) => self.voice_probe = Some(v.unwrap_or_else(|e| e)),
+            Message::ReviewPayload(key) => self.review_key = key,
+            Message::EffortMenu
+                if self.inspector_open
+                    && self.settings_section == "Models"
+                    && self.settings_editable() =>
+            {
+                self.effort_focus = true;
+                self.effort_menu = Some(
+                    self.model()
+                        .and_then(|m| {
+                            m.capabilities.reasoning.iter().position(|e| {
+                                Some(*e) == self.settings.as_ref().map(|s| s.reasoning)
+                            })
+                        })
+                        .unwrap_or(0),
+                ); // Iced buttons are not text focus targets. Move typing away from search.
+                return operation::focus("core-effort-navigation");
+            }
+            Message::AttachMenu | Message::Sources if self.busy() => {
                 self.flash("Wait for the reply to finish or press Stop to continue.")
             }
             Message::Escape if self.project_form && !self.saving => {
@@ -1373,6 +1480,25 @@ impl CoreApp {
             Message::UsageLoaded(result) => self.usage = Some(result),
             Message::UsageDays(days) => self.usage_days = days,
             Message::LabFilter(filter) => self.lab_filter = filter,
+            Message::TrialDetail(key) => {
+                if self.trial_detail.as_ref().is_some_and(|(k, _)| k == &key) {
+                    self.trial_detail = None;
+                } else if let (Some(b), Ok(id)) = (self.bridge.clone(), Uuid::parse_str(&key)) {
+                    self.trial_detail = Some((key.clone(), "Loading local evidence…".into()));
+                    return Task::perform(
+                        async move { b.evidence(id).await.map_err(|e| e.to_string()) },
+                        move |r| Message::TrialLoaded(key.clone(), r),
+                    );
+                }
+            }
+            Message::TrialLoaded(key, r)
+                if self.lab_open && self.trial_detail.as_ref().is_some_and(|(k, _)| k == &key) =>
+            {
+                self.trial_detail = Some((key, r.unwrap_or_else(|s| s)))
+            }
+            Message::Escape if self.lab_open && self.trial_detail.is_some() => {
+                self.trial_detail = None
+            }
             Message::Compare(key) => {
                 if self.compare.contains(&key) {
                     self.compare.retain(|k| k != &key);
@@ -1530,6 +1656,9 @@ impl CoreApp {
                     Err(e) => self.error = Some(e),
                 }
             }
+            Message::Escape if self.task_open && self.task_delete.is_some() => {
+                self.task_delete = None
+            }
             Message::Escape if self.task_open => self.task_open = false,
             Message::LabInput(s) => self.lab_input = s,
             Message::LabAnswer(s) => self.lab_answer = s,
@@ -1555,6 +1684,7 @@ impl CoreApp {
                 }
                 if op == "close" {
                     self.lab_open = false;
+                    self.trial_detail = None;
                     return Task::none();
                 }
                 if op == "open" {
@@ -1628,7 +1758,7 @@ impl CoreApp {
                 self.project_form = !self.project_form || self.editing_project.is_some();
                 self.editing_project = None;
                 self.project_name.clear();
-                self.instructions.clear();
+                self.instructions = text_editor::Content::new();
                 self.denied.clear();
                 return operation::focus("project-name");
             }
@@ -1637,7 +1767,7 @@ impl CoreApp {
                     self.project_form = !self.project_form || self.editing_project.is_none();
                     self.editing_project = Some(p.id);
                     self.project_name = p.name.clone();
-                    self.instructions = p.instructions.clone();
+                    self.instructions = text_editor::Content::with_text(&p.instructions);
                     self.denied = p.denied.clone();
                     return operation::focus("project-name");
                 }
@@ -1659,7 +1789,7 @@ impl CoreApp {
                     .unwrap_or_default();
             }
             Message::ProjectName(s) => self.project_name = s,
-            Message::Instructions(s) => self.instructions = s,
+            Message::Instructions(s) => self.instructions.perform(s),
             Message::SaveProject
                 if self.project_form
                     && !self.project_name.trim().is_empty()
@@ -1668,7 +1798,7 @@ impl CoreApp {
                 if let Some(b) = self.bridge.clone() {
                     let id = self.editing_project;
                     let denied = self.denied.clone();
-                    let (n, i) = (self.project_name.clone(), self.instructions.clone());
+                    let (n, i) = (self.project_name.clone(), self.instructions.text());
                     self.saving = true;
                     return Task::perform(
                         async move { b.project(id, n, i, denied).await.map_err(|e| e.to_string()) },
@@ -1685,7 +1815,7 @@ impl CoreApp {
                         self.projects.sort_by_key(|a| a.name.to_lowercase());
                         self.project_form = false;
                         self.project_name.clear();
-                        self.instructions.clear();
+                        self.instructions = text_editor::Content::new();
                         if self.editing_project.take().is_some() {
                             if self.project.as_ref().is_some_and(|a| a.id == p.id) {
                                 if p.denied.iter().any(|d| d == "sandbox_python") {
@@ -2410,6 +2540,7 @@ impl CoreApp {
                 self.workspace = None;
                 self.inspector_open = false;
                 self.lab_open = false;
+                self.trial_detail = None;
                 self.task_open = false;
                 self.search_open = true;
                 self.archived = false;
@@ -2497,6 +2628,7 @@ impl CoreApp {
             }
             Message::Stop => return self.stop(),
             Message::Approve(id, key, allow) => {
+                self.review_key = None;
                 if let Some(b) = self.bridge.clone() {
                     return Task::perform(
                         async move { b.approve(id, key, allow).await.map_err(|e| e.to_string()) },
@@ -2561,6 +2693,11 @@ impl CoreApp {
             Message::Plan(id) => {
                 if !self.plans.remove(&id) {
                     self.plans.insert(id);
+                }
+            }
+            Message::ToggleRawTools(id) => {
+                if !self.raw_tools.remove(&id) {
+                    self.raw_tools.insert(id);
                 }
             }
             Message::ToggleToolDetails(id) => {
@@ -2759,6 +2896,7 @@ impl CoreApp {
             Message::Escape if self.lab_open => {
                 self.challenge_confirm = false;
                 self.lab_open = false;
+                self.trial_detail = None;
             }
 
             Message::Escape if self.source_panel => {
@@ -3316,6 +3454,11 @@ impl CoreApp {
                     .last_mut()
                     .filter(|entry| entry.turn.id == id)
                 {
+                    if runs.iter().any(|r| r.approval.is_some()) {
+                        self.task_open = false;
+                    } else {
+                        self.review_key = None;
+                    }
                     entry.turn.tool_runs = runs;
                 }
             }
@@ -3492,6 +3635,11 @@ mod tests {
             ("chat", 1230, 780, 1.),
             ("verified", 900, 700, 1.),
             ("approval", 675, 680, 1.25),
+            ("payload", 750, 640, 1.25),
+            ("effort", 1050, 740, 1.),
+            ("light-chat", 900, 720, 1.25),
+            ("archived-chat", 1050, 720, 1.),
+            ("light-project", 600, 640, 1.5),
             ("stream", 790, 690, 1.),
         ] {
             let (mut app, _) = CoreApp::boot();
@@ -3499,7 +3647,10 @@ mod tests {
             app.entrance = Animation::new(true);
             app.checking = false;
             app.settings=Some(serde_json::from_value(serde_json::json!({"model":"Qwen4-35B-A3B","temperature":0.7,"top_p":0.95,"max_tokens":2048,"system_prompt":"","reasoning":"default","prompt_policy":"default","context_policy":"keep","tool_permissions":["sandbox_python"],"auto_verify":true})).unwrap());
-            app.preferences.appearance = if matches!(scene, "light" | "privacy" | "models") {
+            app.preferences.appearance = if matches!(
+                scene,
+                "light" | "privacy" | "models" | "light-chat" | "light-project"
+            ) {
                 1
             } else {
                 0
@@ -3548,7 +3699,7 @@ mod tests {
             } else {
                 "Appearance"
             };
-            app.project_form = scene == "project";
+            app.project_form = matches!(scene, "project" | "light-project");
             if app.project_form {
                 app.project_name = "Study".into();
                 app.denied.push("mcp".into());
@@ -3584,7 +3735,14 @@ mod tests {
             }
             if matches!(
                 scene,
-                "search" | "chat" | "verified" | "approval" | "stream"
+                "search"
+                    | "chat"
+                    | "verified"
+                    | "approval"
+                    | "stream"
+                    | "payload"
+                    | "light-chat"
+                    | "archived-chat"
             ) {
                 let mut chat = history();
                 chat.messages[0].content = "How do I count the unique values in a list?".into();
@@ -3601,7 +3759,7 @@ mod tests {
                     t.tool_runs=vec![serde_json::from_value(serde_json::json!({"name":"python","ok":true,"status":"succeeded","output":"3 tests passed.","duration_ms":1640})).unwrap()];
                     app.tool_details.insert(t.id);
                 }
-                if matches!(scene, "stream" | "approval") {
+                if matches!(scene, "stream" | "approval" | "payload") {
                     let (_, handle) = Task::<Message>::none().abortable();
                     app.active = Some(Active {
                         epoch: 1,
@@ -3611,7 +3769,10 @@ mod tests {
                         consumes_draft: false,
                     });
                     chat.messages[1].status = crate::domain::Status::Running;
-                    if scene == "approval" {
+                    if matches!(scene, "approval" | "payload") {
+                        if scene == "payload" {
+                            app.review_key = Some(Uuid::nil());
+                        }
                         chat.messages[0].content = "Look up today's workshop schedule.".into();
                         let t = &mut chat.messages[1];
                         t.content.clear();
@@ -3622,6 +3783,15 @@ mod tests {
                     }
                 }
                 app.apply_history(chat);
+                if scene == "archived-chat" {
+                    app.conversations.push(Conversation {
+                        id: app.selected.unwrap(),
+                        title: "Test chat".into(),
+                        project_id: None,
+                        updated_at: String::new(),
+                        archived: true,
+                    });
+                }
                 if scene == "search" {
                     app.history_query = "unique".into();
                     app.hits.insert(
@@ -3668,10 +3838,14 @@ mod tests {
                     app.apply_history(history());
                     app.more = true;
                 }
-                "models" | "advanced" => {
+                "models" | "advanced" | "effort" => {
                     app.inspector_open = true;
                     app.inspector_settings = true;
-                    app.settings_section = if scene == "models" {
+                    app.settings_section = if matches!(scene, "models" | "effort") {
+                        if scene == "effort" {
+                            app.effort_menu = Some(1);
+                            app.effort_focus = true;
+                        }
                         "Models"
                     } else {
                         "Advanced"
@@ -3751,6 +3925,15 @@ mod tests {
                 Cache::default(),
                 &mut renderer,
             );
+            let _ = ui.update(
+                &[iced::Event::Window(window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut iced_runtime::core::clipboard::Null,
+                &mut Vec::new(),
+            );
             ui.draw(
                 &mut renderer,
                 &app.theme(),
@@ -3815,11 +3998,23 @@ mod tests {
             stopping: false,
             consumes_draft: false,
         });
-        for m in [
-            Message::Tasks("open", None),
-            Message::AttachMenu,
-            Message::Sources,
-        ] {
+        let _ = app.update(Message::SearchHistory);
+        assert!(app.search_open && app.busy());
+        let _ = app.update(Message::Escape);
+        let _ = app.update(Message::Tasks("open", None));
+        assert!(app.task_open && app.busy());
+        app.task_delete = Some(Uuid::nil());
+        let _ = app.update(Message::Escape);
+        assert!(app.task_open && app.task_delete.is_none());
+        let _ = app.update(Message::Escape);
+        assert!(!app.task_open && app.busy());
+        app.inspector_open = true;
+        app.settings_section = "Models";
+        app.effort_menu = Some(0);
+        let _ = app.update(Message::Escape);
+        assert!(app.inspector_open && app.effort_menu.is_none() && app.effort_focus);
+        let _ = app.update(Message::Escape);
+        for m in [Message::AttachMenu, Message::Sources] {
             app.notice = None;
             let _ = app.update(m);
             assert!(
@@ -3830,6 +4025,22 @@ mod tests {
                     && app.plus.is_none()
             );
         }
+    }
+    #[test]
+    fn keyboard_layers_keep_the_draft() {
+        let (mut app, _) = CoreApp::boot();
+        app.composer = text_editor::Content::with_text("keep me");
+        app.inspector_open = true;
+        app.settings_section = "Models";
+        app.effort_menu = Some(0);
+        app.review_key = Some(Uuid::nil());
+        let _ = app.update(Message::Escape);
+        assert!(app.review_key.is_none() && app.effort_menu.is_some());
+        let _ = app.update(Message::Escape);
+        assert!(app.inspector_open && app.effort_focus);
+        let _ = app.update(Message::Traverse(false));
+        assert!(!app.effort_focus);
+        assert_eq!(app.composer.text(), "keep me");
     }
     fn history() -> History {
         serde_json::from_value(serde_json::json!({

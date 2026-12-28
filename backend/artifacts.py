@@ -41,15 +41,18 @@ def criteria(request):
         if fence or not line or line.endswith(":"):
             continue
         item = re.sub(r"^(?:[-*+] |\d+[.)] )(?:\[[ xX]\] )?", "", line).strip()
-        if item and item not in items:
-            items.append(item[:299]+"…" if len(item)>300 else item)
-        if len(items)==12:
-            break
+        for clause in re.split(r"(?<=[.!?;])\s+(?=[A-Z])", item):
+            if clause and clause not in items:
+                items.append(clause[:299]+"…" if len(clause)>300 else clause)
+            if len(items)==12:
+                return items
     return items
 
 
 class Workspace:
     def __init__(self, store, run, request, tests, settings):
+        from .tool_routing import excludes_files
+        self.chat_only = excludes_files(request)
         self.store,self.run=store,run
         self.files={}
         self.last={}
@@ -72,6 +75,8 @@ class Workspace:
         self.persist()
 
     def persist(self):
+        if self.chat_only:
+            return
         record=dict(version=2,parent=self.parent,criteria=self.requirements,revision=digest(self.files),requirements=self.request,tests=self.tests,budget=self.budget,
                     files=self.files,events=self.events,passing=self.saved,remaining=self.remaining)
         with self.store.connection() as db:
@@ -107,6 +112,8 @@ class Workspace:
         self.persist()
 
     def capture(self,context):
+        if self.chat_only:
+            return
         report=context.verification
         code=(report.candidate if report else None) or context.state.get("candidate")
         if not code:

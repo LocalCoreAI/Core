@@ -135,3 +135,6 @@ def test_scratch_generation_task_and_lab(tmp_path):
         trial = report["rows"][0]
         assert not trial["success"] and "Actual 2" in trial["failure"]
         assert not {"answer","expected","grade","prompt"}.intersection(trial)
+        detail=api.get("/api/lab/evidence/"+trial["id"]).json()
+        assert "Expected" in detail and "Actual" in detail and "Finish" in detail
+        assert api.get("/api/lab/evidence/unknown").status_code==404

@@ -20,7 +20,7 @@ use crate::{
     },
 };
 
-const CHAT_WIDTH: f32 = 784.0;
+const CHAT_WIDTH: f32 = 850.;
 const INSPECTOR_DOCK_WIDTH: f32 = 1130.0;
 const BODY: f32 = 17.;
 const LABEL: f32 = 14.;
@@ -108,33 +108,33 @@ impl Skin {
         let rgb = Color::from_rgb8;
         if light {
             return Self {
-                base: rgb(251, 252, 253),
-                panel: rgb(233, 238, 243),
+                base: rgb(247, 249, 249),
+                panel: rgb(235, 240, 240),
                 surface: Color::WHITE,
-                hover: rgb(226, 232, 238),
-                line: rgb(125, 138, 151),
-                ink: rgb(25, 35, 45),
-                muted: rgb(49, 64, 79),
-                accent: rgb(84, 60, 170),
+                hover: rgb(220, 232, 231),
+                line: rgb(103, 120, 122),
+                ink: rgb(17, 28, 31),
+                muted: rgb(51, 69, 74),
+                accent: rgb(0, 87, 78),
                 accent_ink: Color::WHITE,
-                accent_bg: rgb(234, 229, 255),
-                good: rgb(24, 114, 83),
-                bad: rgb(168, 46, 54),
+                accent_bg: rgb(208, 235, 228),
+                good: rgb(0, 93, 67),
+                bad: rgb(148, 30, 45),
             };
         }
         Self {
-            base: rgb(24, 24, 24),
-            panel: rgb(14, 14, 14),
-            surface: rgb(39, 39, 39),
-            hover: rgb(53, 53, 53),
-            line: rgb(65, 65, 65),
-            ink: rgb(244, 244, 244),
-            muted: rgb(184, 184, 184),
-            accent: rgb(249, 249, 249),
-            accent_ink: rgb(18, 18, 18),
-            accent_bg: rgb(61, 61, 61),
-            good: rgb(136, 221, 178),
-            bad: rgb(255, 159, 153),
+            base: rgb(21, 22, 24),
+            panel: rgb(14, 15, 17),
+            surface: rgb(34, 36, 39),
+            hover: rgb(49, 54, 58),
+            line: rgb(129, 137, 144),
+            ink: rgb(247, 248, 249),
+            muted: rgb(188, 198, 203),
+            accent: rgb(151, 232, 209),
+            accent_ink: rgb(10, 32, 27),
+            accent_bg: rgb(33, 65, 61),
+            good: rgb(143, 226, 174),
+            bad: rgb(255, 164, 163),
         }
     }
 }
@@ -142,11 +142,7 @@ impl Skin {
 pub fn theme(light: bool) -> Theme {
     let skin = Skin::new(light);
     Theme::custom(
-        if light {
-            "Core Light"
-        } else {
-            "Core Dark"
-        },
+        if light { "Core Light" } else { "Core Dark" },
         iced::theme::Palette {
             background: skin.base,
             text: skin.ink,
@@ -194,10 +190,10 @@ fn styled(skin: Skin, look: ButtonLook, state: button::Status) -> button::Style 
     button::Style {
         background: background.map(Into::into),
         text_color: foreground,
-        border: border::rounded(if matches!(look, ButtonLook::Primary | ButtonLook::Line) {
-            24
+        border: border::rounded(if matches!(look, ButtonLook::Primary) {
+            14
         } else {
-            13
+            10
         })
         .width(1)
         .color(border_color),
@@ -244,7 +240,9 @@ fn action<'a>(
 fn panel(skin: Skin, color: Color, radius: f32) -> container::Style {
     container::Style {
         background: Some(color.into()),
-        border: border::rounded(radius).width(1).color(skin.line),
+        border: border::rounded(radius)
+            .width(1)
+            .color(skin.line.scale_alpha(0.34)),
         ..container::Style::default()
     }
 }
@@ -344,7 +342,7 @@ fn divider(skin: Skin) -> Element<'static, Message> {
     container(Space::new().height(1))
         .width(Fill)
         .style(move |_| container::Style {
-            background: Some(skin.line.into()),
+            background: Some(skin.line.scale_alpha(0.32).into()),
             ..Default::default()
         })
         .into()
@@ -420,6 +418,72 @@ pub fn render(app: &CoreApp) -> Element<'_, Message> {
         return body;
     }
     let skin = Skin::new(app.light());
+    if let Some(key) = app.review_key
+        && let Some(answer) = app.transcript.last().map(|t| &t.turn)
+        && let Some(run) = answer.tool_runs.iter().find(|r| r.approval == Some(key))
+    {
+        return container(
+            column![
+                row![
+                    text("Review operation")
+                        .size(26)
+                        .font(semibold())
+                        .width(Fill),
+                    action(
+                        "Back",
+                        Some(Message::ReviewPayload(None)),
+                        skin,
+                        ButtonLook::Quiet
+                    )
+                ]
+                .align_y(Alignment::Center),
+                text(run.display_name.as_deref().unwrap_or(&run.name)).font(semibold()),
+                subtitle(approval_scope(run), skin),
+                scrollable(
+                    container(
+                        text(
+                            run.inputs
+                                .as_ref()
+                                .map(|v| format!(
+                                    "{}\n\nRequest and execution context\n{}",
+                                    tool_fields(v),
+                                    serde_json::to_string_pretty(v).unwrap_or_default()
+                                ))
+                                .unwrap_or_default()
+                        )
+                        .font(iced::Font::MONOSPACE)
+                        .size(15)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                    )
+                    .padding(16)
+                    .width(Fill)
+                    .style(move |_| flat(skin.surface, 14.))
+                )
+                .height(Fill),
+                row![
+                    action(
+                        "Deny",
+                        Some(Message::Approve(answer.id, key, false)),
+                        skin,
+                        ButtonLook::Line
+                    ),
+                    action(
+                        "Allow once",
+                        Some(Message::Approve(answer.id, key, true)),
+                        skin,
+                        ButtonLook::Primary
+                    )
+                ]
+                .spacing(12)
+            ]
+            .spacing(15)
+            .max_width(1040),
+        )
+        .center_x(Fill)
+        .height(Fill)
+        .padding(24)
+        .into();
+    }
     let chrome_button = |symbol, label, action| {
         hint(
             button(
@@ -558,15 +622,32 @@ fn project_editor(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         subtitle("Project name",skin),
         input(skin,"Name",&app.project_name).id("project-name").on_input(Message::ProjectName).on_submit(Message::SaveProject),
         subtitle("Instructions for every chat in this project (optional)",skin),
-        input(skin,"What should Core keep in mind?",&app.instructions).on_input(Message::Instructions).on_submit(Message::SaveProject),
+text_editor(&app.instructions).placeholder("Add conventions, constraints or goals…").height(105).padding(12).on_action(Message::Instructions).style(move |_,status|text_editor::Style{background:skin.base.into(),border:border::rounded(10).width(1).color(if matches!(status,text_editor::Status::Focused{..}){skin.accent}else{skin.line}),placeholder:skin.muted,value:skin.ink,selection:skin.accent_bg}),
         divider(skin),text("Project access").font(semibold()),
-        subtitle("Inherit keeps your existing permissions and approval prompts. Block turns access off for this project only. Press Alt+1 through Alt+6 to toggle the rows in order.",skin)
+subtitle("Inherit follows global permissions, including any approval prompts. It grants nothing new. Block always denies access here. Alt+1–6 toggles each row.",skin)
     ].spacing(10).padding([8,16]);
-    for (i, k) in crate::app::PROJECT_ACCESS.into_iter().enumerate() {
+    for k in crate::app::PROJECT_ACCESS {
         let blocked = app.denied.iter().any(|x| x == k);
         fields = fields.push(
             row![
-                text(format!("{}   {}", i + 1, project_permission(k))).width(Fill),
+                text(project_permission(k)).width(Fill),
+                subtitle(
+                    if blocked {
+                        "Denied here"
+                    } else if k == "documents" {
+                        "Source controls"
+                    } else if app
+                        .settings
+                        .as_ref()
+                        .is_some_and(|s| s.tool_permissions.iter().any(|x| x == k))
+                    {
+                        "Global access"
+                    } else {
+                        "No global grant"
+                    },
+                    skin
+                ),
+                Space::new().width(12),
                 action(
                     if blocked { "Blocked" } else { "Inherit" },
                     editable.then_some(Message::Restrict(k)),
@@ -583,36 +664,42 @@ fn project_editor(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         );
     }
     container(
-        column![
-            text(if editing {
-                "Edit project"
-            } else {
-                "New project"
-            })
-            .font(semibold())
-            .size(24),
-            scrollable(fields).height(Fill),
-            app.error.as_ref().map(|e| text(e).size(14).color(skin.bad)),
-            row![
-                action("Cancel", Some(Message::Escape), skin, ButtonLook::Quiet),
-                Space::new().width(Fill),
-                action(
-                    if editing {
-                        "Save changes"
+        container(
+            scrollable(
+                column![
+                    text(if editing {
+                        "Edit project"
                     } else {
-                        "Create project"
-                    },
-                    (editable && !app.project_name.trim().is_empty())
-                        .then_some(Message::SaveProject),
-                    skin,
-                    ButtonLook::Primary
-                )
-            ]
-            .align_y(Alignment::Center)
-        ]
-        .spacing(12)
-        .max_width(600)
-        .height(Fill),
+                        "New project"
+                    })
+                    .font(semibold())
+                    .size(24),
+                    container(fields).style(move |_| panel(skin, skin.surface, 16.)),
+                    app.error.as_ref().map(|e| text(e).size(14).color(skin.bad)),
+                    row![
+                        Space::new().width(Fill),
+                        action("Cancel", Some(Message::Escape), skin, ButtonLook::Quiet),
+                        action(
+                            if editing {
+                                "Save changes"
+                            } else {
+                                "Create project"
+                            },
+                            (editable && !app.project_name.trim().is_empty())
+                                .then_some(Message::SaveProject),
+                            skin,
+                            ButtonLook::Primary
+                        )
+                    ]
+                    .align_y(Alignment::Center)
+                ]
+                .spacing(12)
+                .width(Fill),
+            )
+            .width(Fill)
+            .height(Fill),
+        )
+        .max_width(900),
     )
     .center_x(Fill)
     .height(Fill)
@@ -767,11 +854,12 @@ fn nav<'a>(
     selected: bool,
 ) -> Element<'a, Message> {
     let title: Cow<'a, str> = name.into();
+    let primary = title == "New chat";
     button(
         row![
             icon(glyph, 17.),
             text(title).size(15).width(Fill),
-            text(shortcut).size(12).color(skin.muted)
+            text(shortcut).size(12)
         ]
         .align_y(Alignment::Center)
         .spacing(12),
@@ -782,17 +870,19 @@ fn nav<'a>(
     .style(move |_, s| {
         let mut style = styled(
             skin,
-            if selected {
+            if primary {
+                ButtonLook::Primary
+            } else if selected {
                 ButtonLook::Selected
             } else {
                 ButtonLook::Quiet
             },
             s,
         );
-        if s != button::Status::Disabled {
+        if !primary && s != button::Status::Disabled {
             style.text_color = skin.ink;
         }
-        style.border = border::rounded(18);
+        style.border = border::rounded(11);
         style
     })
     .into()
@@ -1025,7 +1115,7 @@ fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             Some(Message::Palette),
             false
         ),
-        divider(skin),
+        container(subtitle("Workspace", skin).font(semibold())).padding([8, 12]),
         nav(
             skin,
             "",
@@ -1122,7 +1212,8 @@ fn tasks_view(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let valid = app.task_delay <= 43200;
     let mut list=column![
         row![text("Local tasks").size(26).font(semibold()).width(Fill),action("Back to chat",Some(Message::Tasks("close",None)),skin,ButtonLook::Quiet)],
-        container(column![
+app.busy().then(||text("Chat is active. Return to chat for approvals or to stop the reply.").color(skin.accent)),
+container(column![
             text("Schedule a request").font(semibold()).size(19),
             subtitle("One local run · 2 minute limit · no tools, memory or chat history",skin),
             input(skin,"What should Core do?",&app.task_input).on_input(Message::TaskInput).padding(13),
@@ -1133,7 +1224,7 @@ fn tasks_view(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             row![action(if app.task_edit.is_some(){"Save and queue"}else{"Queue task"},(valid&&ready&&!app.task_input.trim().is_empty()).then_some(Message::Tasks(if app.task_edit.is_some(){"edit"}else{"create"},app.task_edit)),skin,ButtonLook::Primary),
         app.task_edit.map(|_|action("Discard edit",Some(Message::Tasks("load",None)),skin,ButtonLook::Quiet))].align_y(Alignment::Center).spacing(10).wrap(),
         ].spacing(14)).padding(22).width(Fill).style(move |_|flat(skin.surface,22.)),
-        subtitle("Keep Core open. Chat takes priority. Tasks overdue at startup or over a minute late are marked missed.",skin),
+        subtitle("Keep Core open. Chat has priority. Overdue at startup or over a minute late means missed. Paused, stopped and missed tasks wait for you to choose Run again. This starts a fresh attempt.",skin),
         app.error.as_ref().map(|e|text(e).color(skin.bad)),divider(skin),
         row![text("Activity").size(18).width(Fill),action("Refresh",ready.then_some(Message::Tasks("refresh",None)),skin,ButtonLook::Quiet)]
     ].spacing(18).width(Fill).max_width(1120);
@@ -1213,7 +1304,8 @@ fn lab_view(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let ready = !active && !app.lab_wait;
     let mut content=column![
         row![text("Performance lab").size(26).font(semibold()).width(Fill),action(if app.inspector_open{"Back to settings"}else{"Back to chat"},Some(Message::Lab("close")),skin,ButtonLook::Quiet)],
-        subtitle("Temporary chats · local results only · one inference request at a time",skin),
+        subtitle("Temporary conversations · results stay in local history. Compare trials with the same model and limits.",skin),
+container(column![text("Choose a workload").font(semibold()).size(17),subtitle("Provider measures a direct model call. Direct adds chat handling. Agent requires two tool calls. Retrieval checks a key buried in context.",skin),subtitle("Time includes the full trial. Decode speed measures generated tokens per second. Evidence shows the stored response and available checks.",skin)].spacing(6)).padding(15).width(Fill).style(move |_|flat(skin.surface,14.)),
         row![text("Trials").size(14),pick_list([1,2,3,5,10],Some(app.repeats),Message::Repeats).style(field_style).menu_style(menu_surface),
              text("Retrieval target (tokens)").size(14),pick_list([1024,4096,8192,16384,24576,32768,49152,65536,98304,131072,196608,262144],Some(app.lab_tokens),Message::LabTokens).style(field_style).menu_style(menu_surface)
         ].spacing(9).align_y(Alignment::Center).wrap(),
@@ -1403,6 +1495,16 @@ fn lab_view(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                             .size(15),
                         subtitle(date, skin).width(Fill),
                         action(
+                            if app.trial_detail.as_ref().is_some_and(|(k, _)| k == &r.id) {
+                                "Hide"
+                            } else {
+                                "Evidence"
+                            },
+                            Some(Message::TrialDetail(r.id.clone())),
+                            skin,
+                            ButtonLook::Quiet
+                        ),
+                        action(
                             if selected { "Selected ✓" } else { "Compare" },
                             Some(Message::Compare(r.id.clone())),
                             skin,
@@ -1415,6 +1517,18 @@ fn lab_view(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
+                    app.trial_detail
+                        .as_ref()
+                        .filter(|(k, _)| k == &r.id)
+                        .map(|(_, s)| container(
+                            text(s.as_str())
+                                .font(iced::Font::MONOSPACE)
+                                .size(14)
+                                .wrapping(text::Wrapping::WordOrGlyph)
+                        )
+                        .padding(14)
+                        .width(Fill)
+                        .style(move |_| flat(skin.panel, 12.))),
                     (!r.success).then(|| text(
                         r.failure
                             .as_deref()
@@ -1722,6 +1836,26 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .width(Fill),
         );
     }
+    if let Some(id) = app.selected
+        && app.conversations.iter().any(|c| c.id == id && c.archived)
+    {
+        body = body.push(
+            container(
+                row![
+                    text("Archived chat").font(semibold()).width(Fill),
+                    action(
+                        "Unarchive",
+                        controls_enabled.then_some(Message::Archive(id, false)),
+                        skin,
+                        ButtonLook::Primary
+                    )
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 20])
+            .style(move |_| flat(skin.accent_bg, 0.)),
+        );
+    }
     if app.inspector_open && app.width < INSPECTOR_DOCK_WIDTH {
         body.push(inspector(app, skin)).into()
     } else if app.transcript.is_empty() {
@@ -1786,7 +1920,7 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         }
         .to_string()
     })
-    .size(if app.width < 740.0 { 26 } else { 36 })
+    .size(if app.width < 740.0 { 26 } else { 34 })
     .font(semibold())
     .width(Fill)
     .align_x(Alignment::Center);
@@ -1831,14 +1965,19 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     for (symbol, label, prompt) in prompts {
         suggestions = suggestions.push(
             button(
-                row![icon(symbol, 15.0), text(label).size(14)]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                row![
+                    icon(symbol, 16.0).color(skin.accent),
+                    text(label).size(14).color(skin.ink)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
             )
-            .padding([9, if app.width < 600. { 9 } else { 15 }])
+            .padding([12, if app.width < 600. { 9 } else { 21 }])
             .on_press_maybe((!app.busy() && !app.switching()).then_some(Message::UsePrompt(prompt)))
             .style(move |_, status| button::Style {
-                border: border::rounded(24).width(1).color(skin.line),
+                border: border::rounded(12)
+                    .width(1)
+                    .color(skin.line.scale_alpha(0.36)),
                 ..styled(skin, ButtonLook::Quiet, status)
             }),
         );
@@ -1859,7 +1998,7 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         app.entrance.interpolate(0., 1., app.now)
     };
     let stage = column![
-        (!compact).then(|| container(core_mark(skin, 1.24, progress))
+        (!compact).then(|| container(core_mark(skin, 1.12, progress))
             .center_x(Fill)
             .center_y(42)),
         (!expanded).then(|| container(intro).padding([0, 20])),
@@ -1879,10 +2018,10 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         if expanded || !empty {
             CHAT_WIDTH + 36.
         } else {
-            740.
+            815.
         }
     } else {
-        740. + 112.
+        815. + 72.
             * app
                 .send_motion
                 .interpolate(0., 1., app.now)
@@ -2068,6 +2207,14 @@ fn turn<'a>(
                     "inspect" if ran(&["read", "search"]) => "Read",
                     "edit" if ran(&["write", "patch"]) => "Changed",
                     "draft"
+                        if answer.tool_runs.iter().any(|r| {
+                            r.name == "python"
+                                && r.inputs.as_ref().and_then(|v| v.get("code")).is_some()
+                        }) =>
+                    {
+                        "Code proposed"
+                    }
+                    "draft"
                         if answer
                             .verification_report
                             .as_ref()
@@ -2079,6 +2226,16 @@ fn turn<'a>(
                         Some(v) if v.status == "verified" => "Tests passed",
                         Some(v) if v.status == "failed" => "Failed",
                         Some(v) if v.status == "partially_verified" => "Partial",
+                        _ if answer.tool_runs.iter().any(|r| r.approval.is_some()) => {
+                            "Awaiting approval"
+                        }
+                        _ if answer
+                            .tool_runs
+                            .last()
+                            .is_some_and(|r| r.error_code.as_deref() == Some("denied")) =>
+                        {
+                            "Declined"
+                        }
                         Some(v) if matches!(v.method.as_str(), "compile" | "lint") => "Syntax only",
                         _ if running => "Pending",
                         _ => "Unchecked",
@@ -2225,7 +2382,7 @@ fn turn<'a>(
     }
     let verification = answer.verification_report.as_ref();
     if !running && answer.has_artifact {
-        content = content.push(
+        content = content.push(subtitle("Virtual files saved in this chat’s local database. Export makes a separate ZIP. Attaching switches to Core mode and loads a snapshot. Describe the change or add independent tests, then send.",skin)).push(
             row![
                 action(
                     "View workspace",
@@ -2235,7 +2392,7 @@ fn turn<'a>(
                     ButtonLook::Primary
                 ),
                 action(
-                    "Resume task",
+                    "Attach to Core draft",
                     (app.settings_editable() && app.edit.is_none())
                         .then_some(Message::Resume(Some(answer.id), false)),
                     skin,
@@ -2267,7 +2424,7 @@ fn turn<'a>(
                 .unwrap_or(&run.name)
         } else {
             match verification.map(|report| report.status.as_str()) {
-                Some("verified") => "User tests passed",
+                Some("verified") => "Supplied suite passed · see checks for scope",
                 Some("partially_verified")
                     if verification.and_then(|report| report.provenance.as_deref())
                         == Some("none") =>
@@ -2304,6 +2461,27 @@ fn turn<'a>(
                 _ => "Tool activity",
             }
         };
+        if !running
+            && let Some(last) = latest_run
+            && !last.ok
+        {
+            let advice = match last.error_code.as_deref() {
+                Some("denied") => {
+                    "Declined. No permission granted. Ask for a non-executing answer or submit a new request for review."
+                }
+                Some("approval_timeout") => {
+                    "Approval expired. This operation did not run. Submit a new request to review it again."
+                }
+                Some("timeout") => {
+                    "Tool timed out. Inspect the partial output and narrow the workload before trying again."
+                }
+                Some("cancelled") => "Cancelled. Review the last saved state before restarting.",
+                _ => {
+                    "Open tool details for the recorded output. Correct the failing input or attach a failing test before retrying."
+                }
+            };
+            content = content.push(text(advice).size(14).color(skin.bad));
+        }
         if running
             && let Some(run) = answer.tool_runs.iter().find(|r| r.approval.is_some())
             && let Some(key) = run.approval
@@ -2315,12 +2493,20 @@ fn turn<'a>(
                             .size(16)
                             .font(semibold()),
                         subtitle(run.display_name.as_deref().unwrap_or("MCP"), skin),
+                        subtitle(approval_scope(run), skin),
+                        action(
+                            "Review full request",
+                            Some(Message::ReviewPayload(Some(key))),
+                            skin,
+                            ButtonLook::Line
+                        ),
                         container(scrollable(
                             text(run.inputs.as_ref().map(tool_fields).unwrap_or_default())
                                 .size(14)
+                                .font(iced::Font::MONOSPACE)
                                 .wrapping(text::Wrapping::WordOrGlyph)
                         ))
-                        .max_height(140)
+                        .max_height((app.height * 0.32).clamp(120., 380.))
                         .width(Fill),
                         row![
                             action(
@@ -2378,6 +2564,19 @@ fn turn<'a>(
             content=content.push(subtitle("The reply mentions verification. Core recorded Python execution only. No independent test result is available.",skin));
         }
         if app.tool_details.contains(&answer.id) {
+            let raw = app.raw_tools.contains(&answer.id);
+            if !running && !answer.tool_runs.is_empty() {
+                content = content.push(action(
+                    if raw {
+                        "Formatted results"
+                    } else {
+                        "Raw recorded output"
+                    },
+                    Some(Message::ToggleRawTools(answer.id)),
+                    skin,
+                    ButtonLook::Quiet,
+                ));
+            }
             for run in &answer.tool_runs {
                 let name = run.display_name.as_deref().unwrap_or(&run.name);
                 let status =
@@ -2388,7 +2587,17 @@ fn turn<'a>(
                     if status == "running" {
                         format!("{name} · {status}")
                     } else {
-                        format!("{name} · execution {status} · {:.0} ms", run.duration_ms)
+                        format!(
+                            "{name} · {status} · {:.0} ms total{}{}",
+                            run.duration_ms,
+                            run.approval_ms
+                                .map(|v| format!(" · {v:.0} ms waiting for approval"))
+                                .unwrap_or_default(),
+                            run.error_code
+                                .as_ref()
+                                .map(|e| format!(" · {e}"))
+                                .unwrap_or_default()
+                        )
                     },
                     skin,
                 ));
@@ -2396,6 +2605,15 @@ fn turn<'a>(
                     content = content.push(subtitle(tool_fields(inputs), skin));
                 }
                 if !run.output.is_empty() {
+                    if raw {
+                        content = content.push(
+                            text(run.output.as_str())
+                                .font(iced::Font::MONOSPACE)
+                                .size(14)
+                                .wrapping(text::Wrapping::WordOrGlyph),
+                        );
+                        continue;
+                    }
                     let output = serde_json::from_str(&run.output)
                         .map(|value| tool_fields(&value))
                         .unwrap_or_else(|_| run.output.clone());
@@ -2404,6 +2622,29 @@ fn turn<'a>(
             }
             if let Some(report) = verification {
                 content = content.push(subtitle(report.detail.as_str(), skin));
+                if report.provenance.as_deref() == Some("user") {
+                    let supplied = app
+                        .transcript
+                        .iter()
+                        .take_while(|t| t.turn.id != answer.id)
+                        .filter(|t| t.turn.role == Role::User)
+                        .last()
+                        .and_then(|t| t.turn.verification_tests.as_ref());
+                    if let Some(tests) = supplied {
+                        content = content
+                            .push(
+                                text("Attached checks · compare with the claims in the reply")
+                                    .font(semibold())
+                                    .size(14),
+                            )
+                            .push(
+                                text(tests.as_str())
+                                    .font(iced::Font::MONOSPACE)
+                                    .size(14)
+                                    .wrapping(text::Wrapping::WordOrGlyph),
+                            );
+                    }
+                }
                 if let Some(attempt) = report.attempt.filter(|count| *count > 0) {
                     let source = match report.provenance.as_deref() {
                         Some("user") => " · User-supplied tests",
@@ -2507,10 +2748,13 @@ fn plain_rows(body: &str) -> bool {
     body.contains('\n')
         && body.lines().all(|line| {
             let s = line.trim();
-            !s.is_empty() && s.len() <= 180
+            !s.is_empty()
+                && s.len() <= 180
                 && !["# ", "- ", "+ ", "> "].iter().any(|p| s.starts_with(*p))
                 && !s.contains(['\u{60}', '*', '|', '$', '\\', '[', '~'])
-                && !s.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(". ")
+                && !s
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .starts_with(". ")
         })
 }
 
@@ -2582,6 +2826,32 @@ impl<'a> markdown::Viewer<'a, Message> for MarkdownViewer {
     }
 }
 
+fn context_estimate(chars: usize, limit: usize) -> (usize, f32) {
+    let estimate = chars.div_ceil(4);
+    (
+        estimate,
+        (estimate as f32 / limit.max(1) as f32).clamp(0., 1.),
+    )
+}
+#[test]
+fn empty_context_and_overflow() {
+    assert_eq!(context_estimate(0, 32768), (0, 0.));
+    assert_eq!(context_estimate(16, 8), (4, 0.5));
+    assert_eq!(context_estimate(33, 8), (9, 1.));
+}
+#[test]
+fn streams_and_verdict_are_separate() {
+    let s = tool_fields(
+        &serde_json::json!({"stderr":"Ran 3 tests OK","stdout":"debug","exit_code":0,"verification":{"detail":"3 tests passed."}}),
+    );
+    assert!(
+        s.contains("stderr")
+            && s.contains("stdout")
+            && s.contains("Exit code\n0")
+            && !s.contains("Errors")
+            && !s.contains("3 tests passed.")
+    );
+}
 fn meter<'a>(ratio: f32, tint: Color, skin: Skin) -> Element<'a, Message> {
     let filled = (ratio.clamp(0., 1.) * 1000.).round() as u16;
     let segment = |weight, color| {
@@ -2718,37 +2988,9 @@ fn source_manager(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 skin,
                 ButtonLook::Quiet
             )),
-            app.settings
-                .as_ref()
-                .filter(|s| !blocked("sandbox_python")
-                    && s.verification != Verification::Off
-                    && s.tool_permissions.iter().any(|p| p == "sandbox_python"))
-                .map(|_| action(
-                    if app.allow_execution {
-                        "Revoke Python"
-                    } else {
-                        "Allow sandbox Python for next turn"
-                    },
-                    (editable
-                        && app
-                            .tool_catalog
-                            .iter()
-                            .any(|t| t.name == "python" && t.unavailable.is_none()))
-                    .then_some(Message::AllowExecution),
-                    skin,
-                    ButtonLook::Quiet
-                ))
         ]
         .wrap(),
     );
-    if let Some(reason) = app
-        .tool_catalog
-        .iter()
-        .find(|t| t.name == "python")
-        .and_then(|t| t.unavailable.as_ref())
-    {
-        sources = sources.push(subtitle(reason.as_str(), skin));
-    }
 
     let scope = app
         .project
@@ -2770,6 +3012,38 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     if app.busy()
         && let Some(last) = app.transcript.last()
     {
+        if !app.stopping()
+            && let Some(key) = last.turn.tool_runs.iter().find_map(|r| r.approval)
+        {
+            return container(
+                container(
+                    row![
+                        text("Approval needed").font(semibold()).width(Fill),
+                        action("Stop", Some(Message::Stop), skin, ButtonLook::Quiet),
+                        action(
+                            "Deny",
+                            Some(Message::Approve(last.turn.id, key, false)),
+                            skin,
+                            ButtonLook::Line
+                        ),
+                        action(
+                            "Review",
+                            Some(Message::ReviewPayload(Some(key))),
+                            skin,
+                            ButtonLook::Primary
+                        )
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .style(move |_| panel(skin, skin.surface, 18.))
+                .padding(14)
+                .max_width(CHAT_WIDTH),
+            )
+            .center_x(Fill)
+            .padding([12, 18])
+            .into();
+        }
         let run = last.turn.tool_runs.last();
         let label = if app.stopping() {
             "Stopping…"
@@ -2903,13 +3177,19 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
                         .filter(|n| *n <= max)
                         .map(crate::domain::EngineContext)
                         .collect::<Vec<_>>();
-                    let ratio = (cap as f32 / max.max(1) as f32).clamp(0., 1.);
+                    let chars = app
+                        .transcript
+                        .iter()
+                        .map(|t| t.turn.content.chars().count())
+                        .sum::<usize>()
+                        + app.composer.text().chars().count();
+                    let (used, ratio) = context_estimate(chars, cap as usize);
                     controls=controls.push(row![
-                text(format!("{cap} tokens")).size(19).font(semibold()).width(Fill),
-                subtitle(format!("{max} loaded"),skin)
+text(format!("~{used} in chat")).size(19).font(semibold()).width(Fill),
+subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             ].align_y(Alignment::Center))
-            .push(meter(ratio,skin.accent,skin))
-            .push(subtitle(format!("Output limit {} tokens   ·   Chat cap changes apply without reloading.",s.max_tokens),skin));
+            .push((used>0).then(||meter(ratio,skin.accent,skin)))
+.push(subtitle(format!("Rough estimate at 4 characters per token, including draft. Excludes system, tools and sources. Output limit {} tokens.",s.max_tokens),skin));
                     if !presets.is_empty() && editable {
                         controls = controls.push(
                             row![
@@ -3119,7 +3399,7 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             row![
                 subtitle(
                     format!(
-                        "Resume {} · {} · rerun checks",
+                        "Attached {} · {} · describe the change, then send",
                         &id.to_string()[..8],
                         if app.resume_passing {
                             "passing snapshot"
@@ -3495,20 +3775,29 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
         container(content.push(bar.push(container(hint(submit, label)).center_x(42).center_y(42))))
             .width(Fill)
             .clip(true)
-            .padding([14., GUTTER as f32])
-            .style(move |_| flat(skin.surface, 30.));
+            .padding([16., GUTTER as f32])
+            .style(move |_| container::Style {
+                shadow: iced::Shadow {
+                    color: Color::BLACK.scale_alpha(if skin.base.r > 0.5 { 0.13 } else { 0.38 }),
+                    offset: iced::Vector::new(0., 7.),
+                    blur_radius: 24.,
+                },
+                ..flat(skin.surface, 28.)
+            });
     // Draw one outline after the editor has resolved keyboard focus for this frame.
     let outline = container(Space::new())
         .width(Fill)
         .height(Fill)
         .style(move |_| container::Style {
-            border: border::rounded(30).width(1).color(if focused.get() {
-                skin.ink.scale_alpha(0.52)
-            } else if active {
-                skin.ink.scale_alpha(0.28)
-            } else {
-                skin.line
-            }),
+            border: border::rounded(28)
+                .width(if focused.get() { 2 } else { 1 })
+                .color(if focused.get() {
+                    skin.accent
+                } else if active {
+                    skin.muted
+                } else {
+                    skin.line
+                }),
             ..Default::default()
         });
     let form = iced::widget::stack![form, outline];
@@ -3569,7 +3858,7 @@ fn field_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
             skin.hover
         }
         .into(),
-        border: border::rounded(17).width(1).color(skin.line),
+        border: border::rounded(10).width(1).color(skin.line),
     }
 }
 
@@ -3616,11 +3905,24 @@ fn mono_theme_contrast() {
     }
     for light in [true, false] {
         let s = Skin::new(light);
-        for fg in [s.muted, s.ink] {
-            for bg in [s.panel, s.surface, s.base, s.hover] {
+        for fg in [s.muted, s.ink, s.good, s.bad, s.accent] {
+            for bg in [s.panel, s.surface, s.base, s.hover, s.accent_bg] {
                 let (a, b) = (luminance(fg), luminance(bg));
                 assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
             }
+        }
+        for bg in [s.base, s.surface, s.panel, s.hover] {
+            let (a, b) = (luminance(s.line), luminance(bg));
+            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 3.0);
+        }
+        for (a, b) in [
+            (s.accent_ink, s.accent),
+            (s.accent, s.accent_bg),
+            (s.muted, s.hover),
+            (s.ink, s.surface),
+        ] {
+            let (a, b) = (luminance(a), luminance(b));
+            assert!((a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5);
         }
         let t = theme(light);
         let selected = styled(s, ButtonLook::Selected, button::Status::Hovered);
@@ -3681,10 +3983,7 @@ pub fn matching_sections(query: &str) -> Vec<&'static str> {
             "Agents & tools",
             "python permissions verification mcp web search specialist",
         ),
-        (
-            "Projects & memory",
-            "files shared knowledge context sources",
-        ),
+        ("Projects & memory", "files shared knowledge sources"),
         (
             "Privacy",
             "offline connected network backup export import security data telemetry sharing",
@@ -3696,7 +3995,7 @@ pub fn matching_sections(query: &str) -> Vec<&'static str> {
         ("Benchmarks", "performance lab tests measurements"),
         (
             "Advanced",
-            "context window thinking limit budget agent calls rounds tokens",
+            "context window chat cap allocation thinking limit budget agent calls rounds tokens",
         ),
         ("About", "version licenses diagnostics"),
     ]
@@ -3772,9 +4071,17 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         let mut nav = row![].spacing(4);
         let matches = sections.len();
         for name in sections {
+            let result = if !search.is_empty()
+                && name == "Advanced"
+                && "context window chat cap allocation".contains(&search.to_lowercase())
+            {
+                "Advanced · Context cap"
+            } else {
+                name
+            };
             navigation = navigation.push(
                 action(
-                    name,
+                    result,
                     Some(Message::Section(name)),
                     skin,
                     if app.settings_section == name {
@@ -3788,7 +4095,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             );
             nav = nav.push(
                 action(
-                    name,
+                    result,
                     Some(Message::Section(name)),
                     skin,
                     if app.settings_section == name {
@@ -3849,6 +4156,10 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .push(action("Manage sources",(app.settings_editable() || app.busy()).then_some(Message::Sources),skin,ButtonLook::Line));
         }
         if section == "Voice" {
+            metrics=metrics.push(text("Windows speech input").font(semibold()).size(19)).push(subtitle("This check opens the default microphone without starting recognition. It does not test audio levels.",skin)).push(action("Check recognizer and microphone",(app.listening.is_none()&&app.voice_probe.as_deref()!=Some("Checking…")).then_some(Message::ProbeVoice),skin,ButtonLook::Line));
+            if let Some(status) = &app.voice_probe {
+                metrics = metrics.push(text(status.as_str()).color(skin.ink));
+            }
             metrics=metrics.push(subtitle("Dictation requires a default microphone and a Windows desktop speech language. Install Speech under Windows language options and allow desktop microphone access. Use the composer microphone to check the installed recognizer and default input. Errors identify missing Speech support or a blocked microphone. The first installed recognizer listens locally for one phrase. Press Esc to cancel. Review the draft before sending. Core saves no audio.",skin));
         }
         if section == "Benchmarks" {
@@ -3856,7 +4167,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .push(action("Open performance lab",app.settings_editable().then_some(Message::Lab("open")),skin,ButtonLook::Line));
         }
         if section == "About" {
-            metrics=metrics.push(subtitle("Core  ·  Windows  ·  0.1.0 Alpha 1",skin)).push(subtitle("Unsigned development build. Local data is stored in your Windows profile. Third-party notices are in the application folder.",skin));
+            metrics=metrics.push(subtitle("Core  ·  Windows  ·  0.1.0 Alpha 2  ·  Build A2.20261227.2",skin)).push(subtitle("Unsigned development build. Local data is stored in your Windows profile. Third-party notices are in the application folder.",skin));
         }
         if section == "Appearance" {
             let mut choices = row![].spacing(12);
@@ -4157,20 +4468,52 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             if let Some(model) = current
                 && model.capabilities.reasoning.len() > 1
             {
-                metrics = metrics.push(subtitle("Reasoning effort", skin));
+                metrics = metrics.push(subtitle("Reasoning effort   ·   Alt+E", skin));
                 metrics = if app.settings_editable() {
-                    metrics.push(
-                        pick_list(
-                            model.capabilities.reasoning.as_slice(),
-                            Some(settings.reasoning),
-                            Message::PickEffort,
+                    let mut choices = column![
+                        action(
+                            format!(
+                                "{}    {}",
+                                settings.reasoning,
+                                if app.effort_menu.is_some() {
+                                    "−"
+                                } else {
+                                    "+"
+                                }
+                            ),
+                            Some(Message::EffortMenu),
+                            skin,
+                            if app.effort_focus {
+                                ButtonLook::Selected
+                            } else {
+                                ButtonLook::Line
+                            }
                         )
                         .width(Fill)
-                        .text_size(14)
-                        .style(field_style)
-                        .menu_style(menu_surface)
-                        .padding([9, 12]),
-                    )
+                    ]
+                    .spacing(5);
+                    if let Some(index) = app.effort_menu {
+                        for (i, e) in model.capabilities.reasoning.iter().enumerate() {
+                            choices = choices.push(
+                                action(
+                                    e.to_string(),
+                                    Some(Message::PickEffort(*e)),
+                                    skin,
+                                    if i == index {
+                                        ButtonLook::Selected
+                                    } else {
+                                        ButtonLook::Quiet
+                                    },
+                                )
+                                .width(Fill),
+                            );
+                        }
+                        choices = choices.push(subtitle(
+                            "↑ ↓ to move   ·   Enter to choose   ·   Esc to close",
+                            skin,
+                        ));
+                    }
+                    metrics.push(choices)
                 } else {
                     metrics.push(subtitle(settings.reasoning.to_string(), skin))
                 };
@@ -4289,22 +4632,49 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                     }
                     let granted = settings.tool_permissions.contains(&tool.permission);
                     let toggle = app.settings_editable() && !tool.confirmation;
-                    metrics = metrics.push(action(
-                        format!(
-                            "{} {}",
-                            if tool.confirmation {
-                                "Approval required ·"
-                            } else if granted {
-                                "Allowed · Disable"
+                    metrics = metrics.push(
+                        row![
+                            text(project_permission(&tool.permission)).width(Fill),
+                            subtitle(
+                                if tool.confirmation {
+                                    "Ask each time"
+                                } else if granted {
+                                    "Allowed"
+                                } else {
+                                    "Off"
+                                },
+                                skin
+                            ),
+                            toggle.then(|| action(
+                                if granted { "Disable" } else { "Enable" },
+                                Some(Message::ToggleToolPermission(tool.permission.clone())),
+                                skin,
+                                ButtonLook::Line
+                            ))
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    );
+                    if tool.permission == "sandbox_python"
+                        && granted
+                        && settings.verification != Verification::Off
+                        && !app
+                            .project
+                            .as_ref()
+                            .is_some_and(|p| p.denied.iter().any(|k| k == "sandbox_python"))
+                    {
+                        metrics = metrics.push(action(
+                            if app.allow_execution {
+                                "Revoke next-turn access"
                             } else {
-                                "Off · Allow"
+                                "Authorize Python for the entire next turn"
                             },
-                            project_permission(&tool.permission)
-                        ),
-                        toggle.then(|| Message::ToggleToolPermission(tool.permission.clone())),
-                        skin,
-                        ButtonLook::Line,
-                    ));
+                            (app.settings_editable() && tool.unavailable.is_none())
+                                .then_some(Message::AllowExecution),
+                            skin,
+                            ButtonLook::Line,
+                        ));
+                    }
                     if let Some(reason) = &tool.unavailable {
                         metrics = metrics.push(subtitle(reason.as_str(), skin));
                     }
@@ -4312,6 +4682,17 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             }
         }
         if section == "Advanced" {
+            let context_match = !search.is_empty()
+                && "context window chat cap allocation".contains(&search.to_lowercase());
+            metrics = metrics.push(
+                text("Context & allocation")
+                    .font(semibold())
+                    .size(19)
+                    .color(if context_match { skin.accent } else { skin.ink }),
+            );
+            if context_match {
+                metrics=metrics.push(subtitle("Matching setting  ·  Chat cap limits this conversation within the loaded engine window.",skin)).push(limit_control(app,skin,TokenLimit::Context,settings.context_window));
+            }
             if let Some(provider) = &app.provider
                 && !provider.context_choices.is_empty()
             {
@@ -4376,18 +4757,22 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             } else {
                 metrics.push(subtitle(settings.context_policy.to_string(), skin))
             };
-            metrics = metrics.push(limit_control(
-                app,
-                skin,
-                TokenLimit::Output,
-                Some(settings.max_tokens),
-            ));
-            metrics = metrics.push(limit_control(
-                app,
-                skin,
-                TokenLimit::Context,
-                settings.context_window,
-            ));
+            metrics = metrics
+                .push(text("Generation limits").font(semibold()).size(19))
+                .push(limit_control(
+                    app,
+                    skin,
+                    TokenLimit::Output,
+                    Some(settings.max_tokens),
+                ));
+            if !context_match {
+                metrics = metrics.push(limit_control(
+                    app,
+                    skin,
+                    TokenLimit::Context,
+                    settings.context_window,
+                ));
+            }
             if let Some(max) = app.model().and_then(|m| m.context) {
                 let presets = [4, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256]
                     .into_iter()
@@ -4432,6 +4817,12 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 ));
             }
             if settings.verification != Verification::Off {
+                metrics = metrics
+                    .push(text("Agent budget").font(semibold()).size(19))
+                    .push(subtitle(
+                        "Stop at the first applicable limit. Each change applies separately.",
+                        skin,
+                    ));
                 for (field, value) in [
                     (TokenLimit::ToolCalls, Some(settings.agent.calls)),
                     (TokenLimit::AgentRounds, Some(settings.agent.rounds)),
@@ -4562,6 +4953,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 "completion_ms",
                 "finalization_ms",
                 "tool_ms",
+                "approval_ms",
                 "verification_ms",
                 "input_tokens",
                 "output_tokens",
@@ -4585,14 +4977,30 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 ))
                 .push(subtitle("Only numbers and metric names are copied.", skin));
         }
-        let local_only = turn.and_then(|t| t.metrics.get("inference_rounds"))
+        let local_only = turn
+            .and_then(|t| t.metrics.get("inference_rounds"))
             .is_some_and(|m| m.value == 0.0);
         metrics = metrics.extend([
-            text(if local_only { "Local tool · no inference" } else { "Inference run" }).font(semibold()).size(16).into(),
+            text(if local_only {
+                "Local tool · no inference"
+            } else {
+                "Inference run"
+            })
+            .font(semibold())
+            .size(16)
+            .into(),
             subtitle(label, skin).into(),
             divider(skin),
         ]);
         if let Some(turn) = turn {
+            if turn.metrics.contains_key("completion_ms") {
+                let seconds = |k: &str| {
+                    turn.metrics
+                        .get(k)
+                        .map_or_else(|| "—".into(), |m| format!("{:.2}s", m.value / 1000.))
+                };
+                metrics=metrics.push(container(column![text(format!("{} total",seconds("completion_ms"))).font(semibold()).size(21),subtitle(format!("{} model    {} decisions    {} checks",seconds("inference_ms"),seconds("approval_ms"),seconds("verification_ms")),skin),subtitle("First events start after preparation. An early draft can precede the final response. Tool durations can overlap. A dash means no measurement.",skin)].spacing(8)).padding(16).width(Fill).style(move |_|flat(skin.accent_bg,14.)));
+            }
             if let Some(reason) = &turn.finish_reason {
                 metrics = metrics.push(subtitle(format!("Stop reason  {reason}"), skin));
             }
@@ -4619,8 +5027,8 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             ("draft_acceptance_percent", "Draft acceptance", "%"),
             ("first_generated_ms", "First generated", "ms"),
             ("preparation_ms", "Request preparation", "ms"),
-            ("first_answer_ms", "First visible answer", "ms"),
-            ("first_meaningful_ms", "First meaningful answer", "ms"),
+            ("first_answer_ms", "First answer event", "ms"),
+            ("first_meaningful_ms", "Retained answer or fallback", "ms"),
             ("inference_ms", "Model inference time", "ms"),
             ("completion_ms", "End to end", "ms"),
             ("total_ms", "Generation and tools", "ms"),
@@ -4647,7 +5055,16 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             ("primary_ms", "Primary inference", "ms"),
             ("specialist_ms", "Specialist inference", "ms"),
             ("finalization_ms", "Finalization", "ms"),
-            ("tool_ms", "Tool calls incl. approval", "ms"),
+            ("approval_ms", "Waiting for decisions", "ms"),
+            (
+                "tool_ms",
+                if turn.is_some_and(|t| t.metrics.contains_key("approval_ms")) {
+                    "Tool work excluding checks and approval"
+                } else {
+                    "Tool calls incl. approval"
+                },
+                "ms",
+            ),
             ("verification_ms", "Verification time", "ms"),
             ("tools_succeeded", "Successful tool executions", ""),
             ("tools_failed", "Failed calls", ""),
@@ -4867,6 +5284,21 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         .into()
 }
 
+fn approval_scope(run: &crate::domain::ToolRun) -> String {
+    let scope = match run.name.as_str() {
+        "workspace" => "Use stored virtual files in this chat. Code runs inside local WASI",
+        "python" => {
+            "Run code and applicable tests in local WASI with virtual files, no network and 128 MiB guest memory"
+        }
+        _ => "Send the shown arguments to the named service",
+    };
+    format!(
+        "{scope}. One request only. Approval expires after 90 seconds.{}",
+        run.timeout_seconds
+            .map(|s| format!(" Tool limit {s} s."))
+            .unwrap_or_default()
+    )
+}
 fn tool_fields(value: &serde_json::Value) -> String {
     use serde_json::Value;
     let Some(fields) = value.as_object() else {
@@ -4885,18 +5317,13 @@ fn tool_fields(value: &serde_json::Value) -> String {
                 Value::Array(values) if values.is_empty() => return None,
                 Value::Object(values) if values.is_empty() => return None,
                 Value::String(value) => value.trim_end().to_owned(),
-                Value::Object(values) if key == "verification" => {
-                    return values
-                        .get("detail")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
+                Value::Object(_) if key == "verification" => return None,
                 value => serde_json::to_string_pretty(value).unwrap_or_default(),
             };
             let label = match key.as_str() {
                 "code" => "Code".into(),
-                "stdout" => "Output".into(),
-                "stderr" => "Errors".into(),
+                "stdout" => "Standard output (stdout)".into(),
+                "stderr" => "Standard error stream (stderr)".into(),
                 "exit_code" => "Exit code".into(),
                 key => key.replace('_', " "),
             };
@@ -4953,12 +5380,12 @@ fn limit_control(
         },skin),
         row![
             editor,
-            action(
+            draft.map(|_|action(
                 "Apply",
                 (editable && draft.is_some()).then_some(Message::SaveLimit(field)),
                 skin,
                 ButtonLook::Line,
-            ),
+            )),
         ]
         .spacing(6),
     ]
@@ -5130,9 +5557,28 @@ fn task_workspace<'a>(
             }
         }
         "Requirements" => {
-            body=body.push(subtitle("Review these excerpts from your requests. Your marks apply only to this revision and do not affect test results.",skin));
+            body=body.push(subtitle("Review marks belong to this revision. To associate a supplied test with an item, add a separate comment such as # R1 in the attached tests. Suite results do not prove individual coverage.",skin));
             for (i, item) in data.criteria.iter().enumerate() {
                 let done = data.reviewed.contains(&i);
+                let tag = format!("# R{}", i + 1);
+                let linked = data
+                    .tests
+                    .as_deref()
+                    .is_some_and(|tests| tests.lines().any(|l| l.trim() == tag));
+                let evidence = match current {
+                    Some(e) if linked && e.provenance == "user" => format!(
+                        "Linked to supplied suite · check {} · {} · {}",
+                        e.attempt,
+                        status,
+                        short(&e.sha256)
+                    ),
+                    Some(e) if e.provenance == "model" => {
+                        format!("Model check {} · independent coverage unknown", e.attempt)
+                    }
+                    _ if linked => "Linked · no current supplied check".to_owned(),
+                    _ => "No linked independent evidence".to_owned(),
+                };
+                body = body.push(subtitle(format!("R{}   ·   {evidence}", i + 1), skin));
                 body = body.push(divider(skin)).push(
                     row![
                         text(item)
@@ -5259,13 +5705,13 @@ fn task_workspace<'a>(
     }
     let footer = row![
         action(
-            "Resume latest",
+            "Attach latest to Core draft",
             resume.then_some(Message::Resume(Some(run), false)),
             skin,
             ButtonLook::Primary
         ),
         (!data.changes.is_empty()).then(|| action(
-            "Resume passing",
+            "Attach passing to Core draft",
             resume.then_some(Message::Resume(Some(run), true)),
             skin,
             ButtonLook::Line

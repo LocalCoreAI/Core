@@ -10,8 +10,8 @@ from test_agent import fake_engine, completed, call
 
 
 @pytest.mark.skipif(not wasi_installed(),reason="needs Core WASI")
-@pytest.mark.parametrize("allow",[True,False])
-def test_ask_before_execution(tmp_path,allow):
+@pytest.mark.parametrize("allow,chat_only",[(True,False),(False,False),(True,True)])
+def test_ask_before_execution(tmp_path,allow,chat_only):
     requests=[]
     def respond(body):
         requests.append(body)
@@ -21,14 +21,16 @@ def test_ask_before_execution(tmp_path,allow):
     with TestClient(create_app(tmp_path/"data.db",transport=fake_engine(respond)),base_url="http://localhost") as api:
         chat="/api/conversations/"+api.post("/api/conversations").json()["id"]
         with ThreadPoolExecutor(1) as worker:
-            future=worker.submit(api.post,chat+"/generate",json={"content":"Can you run Python? What tools are available?",
+            future=worker.submit(api.post,chat+"/generate",json={"content":"Can you run Python? What tools are available?" + (" Chat only, no files." if chat_only else ""),
                                  "settings":{"verification":"local"},"ask_execution":True})
             for _ in range(200):
                 gate=api.get("/api/approval").json()
                 if gate or future.done():
                     break
                 time.sleep(.02)
-            assert {"python","workspace","request_tools"} <= {t["name"] for t in requests[0]["tools"]}
+            names = {t["name"] for t in requests[0]["tools"]}
+            assert {"python","request_tools"} <= names
+            assert ("workspace" in names) != chat_only
             assert gate
             url=f"/api/generations/{gate['generation']}/approval/{gate['key']}?allow={str(allow).lower()}"
             api.post(url).raise_for_status()
@@ -40,7 +42,29 @@ def test_ask_before_execution(tmp_path,allow):
         assert "asks before use" in msg["context"]["policy"]["tool_states"]["python"]
         run=msg["tool_runs"][0]
         assert run["ok"]==allow
+        assert 0 < run["approval_ms"] <= run["duration_ms"]
+        assert msg["metrics"]["approval_ms"]["value"] == run["approval_ms"]
+        if chat_only:
+            import sqlite3
+            with sqlite3.connect(tmp_path/"data.db") as db:
+                assert db.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+            assert not msg.get("has_artifact")
+            assert not list(tmp_path.rglob("candidate.py"))
         assert ("42" in run["output"]) if allow else run["error_code"]=="denied"
+
+
+@pytest.mark.skipif(not wasi_installed(),reason="needs Core WASI")
+def test_expired_approval_does_not_run_or_retry(tmp_path,monkeypatch):
+    monkeypatch.setattr("backend.harness.APPROVAL_SECONDS",.01)
+    responses=iter([completed(call("python",json.dumps({"code":"print(7*6)"}),"first")),
+                    completed(answer="Stopped")])
+    with TestClient(create_app(tmp_path/"expire.db",transport=fake_engine(lambda body:next(responses))),base_url="http://localhost") as api:
+        chat="/api/conversations/"+api.post("/api/conversations").json()["id"]
+        api.post(chat+"/generate",json={"content":"Can you run Python? What tools are available?",
+                 "settings":{"verification":"local"},"ask_execution":True}).raise_for_status()
+        run,=api.get(chat).json()["messages"][-1]["tool_runs"]
+        assert run["error_code"]=="approval_timeout" and not run["ok"]
+        assert "Nothing ran" in run["output"] and not api.get("/api/approval").json()
 
 
 def test_empty_review_diagnostics(tmp_path):

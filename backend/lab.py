@@ -348,6 +348,24 @@ def failed_check(row):
 
 
 def routes(app, lab, provider_for, queue):
+    @app.get("/api/lab/evidence/{trial}")
+    async def evidence(trial: str):
+        row = next((r for r in lab.history() if r.get("id") == trial), None)
+        if not row:
+            raise AppError("This trial is no longer in recent history.", 404)
+        # Only on explicit local inspection. No prompt, private grader log or tool inputs.
+        expected = EXPECTED.get(row.get("case"), row.get("expected"))
+        def excerpt(value):
+            if value is None:
+                return "No record"
+            text = str(value)
+            return text[:4000] + ("… (excerpt)" if len(text) > 4000 else "")
+        checks = [f"{c.get('name')} · {c.get('status')} · {c.get('error_code') or 'no error recorded'}"
+                  for c in row.get("calls") or [] if isinstance(c, dict)]
+        return "\n".join(["Expected", excerpt(expected), "", "Actual", excerpt(row.get("answer")),
+                          "", f"Finish · {row.get('finish') or 'unknown'}",
+                          f"Verification · {row.get('verification') or 'no recorded verdict'}", *checks])
+
     @app.get("/api/lab")
     async def history():
         report = lab.report()

@@ -238,6 +238,8 @@ class ToolRun(Contract):
     ok: bool
     output: str
     duration_ms: float
+    approval_ms: float | None = None
+    timeout_seconds: float | None = None
     call_id: str | None = None
     display_name: str | None = None
     status: Literal["running", "succeeded", "failed", "cancelled", "interrupted"] | None = None

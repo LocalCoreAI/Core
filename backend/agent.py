@@ -176,8 +176,9 @@ async def run_agent(
         for capability in dict.fromkeys(requested):
             matches = [tool for tool in registry.tools.values() if
                        tool.name == capability or capability in tool.capabilities]
-            from .tool_routing import excludes_execution
-            permitted = [tool for tool in matches if not (tool.permission=="sandbox_python" and
+            from .tool_routing import excludes_execution, excludes_files
+            permitted = [tool for tool in matches if not (tool.name == "workspace" and excludes_files(context.request))
+                         and not (tool.permission=="sandbox_python" and
                          (excludes_execution(context.request) or context.state.get("sandbox_denied")))
                          and not await unavailable(tool, settings)]
             if not permitted:

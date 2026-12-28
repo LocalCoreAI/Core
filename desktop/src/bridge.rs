@@ -293,6 +293,13 @@ impl Bridge {
         })
         .await
     }
+    pub async fn evidence(&self, id: uuid::Uuid) -> Result<String, Error> {
+        self.json(
+            self.http
+                .get(self.endpoint(&format!("/api/lab/evidence/{id}"))),
+        )
+        .await
+    }
     pub async fn export_lab(&self) -> Result<Export, Error> {
         self.json(self.http.post(self.endpoint("/api/lab/export")))
             .await

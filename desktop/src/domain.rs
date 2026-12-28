@@ -154,6 +154,9 @@ pub struct ToolRun {
     pub status: Option<String>,
     #[serde(default)]
     pub duration_ms: f64,
+    pub approval_ms: Option<f64>,
+    pub timeout_seconds: Option<f64>,
+    pub error_code: Option<String>,
     pub inputs: Option<serde_json::Value>,
 }
 

@@ -21,6 +21,8 @@ from .tool_registry import LocalRequest, Tool, ToolContext, ToolRegistry, execut
 from .tool_routing import GUI_TARGET, excludes_execution, select_tools
 from .tools import REGISTRY
 
+APPROVAL_SECONDS = 90
+
 
 log = logging.getLogger("uvicorn.error.workbench")
 
@@ -320,6 +322,9 @@ class Harness:
             explicit = action.tools or current.selected_tools
             resume = None
             if action.resume_run:
+                from .tool_routing import excludes_files
+                if excludes_files(current.content):
+                    raise AppError("Detach the workspace before sending a chat-only request.", 409)
                 from .artifacts import load_workspace
                 if action.mode!="send" or settings.verification!="local" or "sandbox_python" not in permissions:
                     raise AppError("Resume requires Core mode and sandbox access in this chat.",403)
@@ -454,7 +459,8 @@ class Harness:
                 ("tool_calls", len(message.tool_runs)),
                 ("tools_succeeded", sum(entry.ok for entry in completed)),
                 ("tools_failed", sum(entry.status == "failed" for entry in completed)),
-                ("tool_ms", round(sum(entry.duration_ms for entry in completed if entry.name!="review_excerpt") - tool_verification_ms, 3)),
+                ("approval_ms", round(sum(entry.approval_ms or 0 for entry in completed), 3)),
+                ("tool_ms", round(sum(entry.duration_ms - (entry.approval_ms or 0) for entry in completed if entry.name!="review_excerpt") - tool_verification_ms, 3)),
             ):
                 message.metrics[name] = Metric(value=max(0, value), source="app")
             self.store.save_message(job.conversation_id, message)
@@ -465,17 +471,23 @@ class Harness:
             if job.cancel_requested or job.pending or run.inputs is None:
                 return False
             key, decision = uuid4(), asyncio.get_running_loop().create_future()
+            approved = False
             job.pending = (key, decision)
             run.approval, run.activity = key, "Waiting for permission"
             try:
                 publish(run, phase=True)
-                async with asyncio.timeout(90):
-                    return await decision and not job.cancel_requested
+                async with asyncio.timeout(APPROVAL_SECONDS):
+                    approved = await decision and not job.cancel_requested
+                    return approved
             except TimeoutError:
-                return False
+                from .tool_registry import ToolFailure
+                if run.name in ("python", "workspace"):
+                    context.state["sandbox_denied"] = True
+                raise ToolFailure("approval_timeout", f"Approval expired after {APPROVAL_SECONDS:g} seconds. Nothing ran. Request a new review.")
             finally:
                 job.pending = None
-                run.approval, run.activity = None, None
+                run.approval = None
+                run.activity = "Approved · running" if approved else "Not approved"
                 publish(run, phase=True)
 
         context.state["approve"] = approve

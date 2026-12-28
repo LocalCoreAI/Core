@@ -1,4 +1,4 @@
-Core 0.1.0 Alpha 1
+Core 0.1.0 Alpha 2
 
 This early Windows build is for private testing. Close any running Core session first. Back up your existing Core folder in %LOCALAPPDATA% before trying this build.
 

@@ -10,6 +10,7 @@ from test_agent import fake_engine, call, completed
 
 def test_review_text_and_diff():
     assert criteria("Task:\n1. Do it\n~~~py\npass\n~~~\n- [ ] Check it\n- Do it") == ["Do it","Check it"]
+    assert criteria("Sort the list. Preserve ties. Ignore blanks.")==["Sort the list.","Preserve ties.","Ignore blanks."]
     data=changes({"passing":{"a.py":"pass","old.txt":"x"},"files":{"a.py":"pass\n","new.txt":""}})
     assert "No newline" in data["a.py"] and "-x" in data["old.txt"] and "added" in data["new.txt"]
 

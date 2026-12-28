@@ -192,6 +192,11 @@ async def execute(
     try:
         if tool is None or not tool.permitted(context.settings):
             raise ToolFailure("unavailable", "This tool is unavailable for the request.")
+        run.timeout_seconds = tool.limits.timeout
+        if tool.name == "workspace":
+            from .tool_routing import excludes_files
+            if excludes_files(context.request):
+                raise ToolFailure("chat_only", "Task files are disabled for this chat-only request.")
         try:
             args = tool.parse(call.arguments)
         except (ValueError, RecursionError, UnicodeError) as error:
@@ -217,7 +222,26 @@ async def execute(
             if sandbox_request and context.state.get("sandbox_denied"):
                 raise ToolFailure("denied", "Execution was declined. Finish without running more code.")
             approve = context.state.get("approve")
-            if approve is None or not await approve(run):
+            before = monotonic()
+            summary = run.inputs
+            try:
+                # Only the live decision receives full arguments. Restore the bounded
+                # history projection even if the waiter is cancelled.
+                run.inputs = args.model_dump(mode="json")
+                if sandbox_request:
+                    if context.trusted_tests:
+                        run.inputs["attached_tests"] = context.trusted_tests
+                    elif call.name == "python" and not args.tests and context.state.get("model_tests"):
+                        run.inputs["prior_model_tests"] = context.state["model_tests"]
+                    if call.name == "workspace" and context.state.get("workspace"):
+                        run.inputs["current_virtual_files"] = context.state["workspace"].files.copy()
+                    if call.name == "python" and context.state.get("python_files"):
+                        run.inputs["prior_virtual_files"] = context.state["python_files"]
+                allowed_once = approve is not None and await approve(run)
+            finally:
+                run.inputs = summary
+                run.approval_ms = round((monotonic() - before) * 1000, 3)
+            if not allowed_once:
                 if sandbox_request:
                     context.state["sandbox_denied"] = True
                 raise ToolFailure("denied", "The operator did not authorize this operation.")

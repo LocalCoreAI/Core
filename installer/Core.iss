@@ -1,13 +1,13 @@
-#define Version "0.1.0-alpha.1"
+#define Version "0.1.0-alpha.2"
 [Setup]
 AppId={{1B3B3444-3F7F-4161-9117-2B59367DE677}
 AppName=Core
 AppVersion={#Version}
-AppVerName=Core 0.1.0 Alpha 1
+AppVerName=Core 0.1.0 Alpha 2
 AppPublisher=Core
 AppSupportURL=https://github.com/jeremymhayes/Core/issues
 AppUpdatesURL=https://github.com/jeremymhayes/Core/releases
-VersionInfoVersion=0.1.0.1
+VersionInfoVersion=0.1.0.2
 VersionInfoDescription=Core Alpha Setup
 VersionInfoProductName=Core
 ArchitecturesAllowed=x64compatible
@@ -21,7 +21,7 @@ WizardStyle=modern
 SetupIconFile=..\desktop\Core.ico
 UninstallDisplayIcon={app}\Core.exe
 OutputDir={#Dest}
-OutputBaseFilename=Core-Setup-0.1.0-alpha.1-x64
+OutputBaseFilename=Core-Setup-0.1.0-alpha.2-x64
 Compression=lzma2/fast
 SolidCompression=yes
 CloseApplications=yes

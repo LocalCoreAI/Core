@@ -153,6 +153,13 @@ async def verify_final_python(context: ToolContext, answer: str, files: dict[str
     report = context.verification
     if not blocks or (len(blocks) == 1 and report and candidate_digest(blocks[0]) == report.candidate_sha256):
         return
+    if context.state.get("ask_execution") or context.state.get("sandbox_denied"):
+        # The reviewed call cannot authorize a different final implementation.
+        context.verification = VerificationReport(
+            status="untested", method="none", provenance="none", attempt=context.verification_attempts,
+            candidate_sha256="", detail="The final code differs from the reviewed request. Submit it for fresh approval before testing.",
+        )
+        return
     if (len(blocks) == 1 and context.trusted_tests
             and context.verification_attempts < context.settings.agent.verification_attempts):
         await VERIFIERS.check("python_tests", context, blocks[0], None, files)
