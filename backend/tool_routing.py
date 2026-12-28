@@ -41,6 +41,17 @@ def excludes_execution(text):
 
 
 GUI_TARGET = re.compile(r"\b(?:tkinter|pygame|pyqt\d*|pyside\d*|GUI|desktop app|graphical interface|game window)\b",re.I)
+SCREEN_GAME = re.compile(
+    r"\b(?:snake|tetris|pong|breakout|asteroids|flappy|platformer|arcade|video|2-?d|3-?d)\b[^.\n]{0,24}\bgame\b"
+    r"|\b(?:tetris|pong|flappy bird|space invaders|pac-?man|breakout) (?:clone|in python)\b|\b(?:turtle graphics|curses)\b", re.I)
+DISPLAY_NOTICE = "The isolated checker cannot display windows or games. Core did not run this. Run it on this PC to try it."
+OTHER_TOOLKIT = re.compile(r"\b(?:pygame|pyqt\d*|pyside\d*|kivy|pyglet|wxpython|turtle(?: graphics)?|curses|arcade library)\b", re.I)
+WANTS_CHECK = re.compile(r"\b(?:unit ?tests?|tests?|tested|assertions?)\b", re.I)
+
+
+def screen_program(text: str) -> bool:
+    """A program people look at and control, which the isolated checker cannot show."""
+    return bool(GUI_TARGET.search(text) or SCREEN_GAME.search(text))
 
 
 def programming_request(text: str, previous: str = "") -> bool:
@@ -95,10 +106,11 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
     head = text[:4000]
     code_task = programming_request(head, previous)
     no_execution = excludes_execution(text)
-    if code_task and not explicit and not independent_tests and (GUI_TARGET.search(head) or GUI_TARGET.search(previous[:4000])):
-        if not EXECUTION.search(head):
+    if code_task and not explicit and not independent_tests and (screen_program(head) or screen_program(previous[:4000])):
+        # Only tkinter has a stand-in window. Nothing useful can run for other toolkits.
+        if not EXECUTION.search(head) and (OTHER_TOOLKIT.search(head) or OTHER_TOOLKIT.search(previous[:4000])):
             no_execution = True
-            result.check_notice = "The isolated checker cannot display GUI windows. Visual behavior is untested."
+            result.check_notice = DISPLAY_NOTICE
     selected = []
     workspace_task = bool(re.search(r"\b(workspace|task files?|patch (?:a |the )?file|multiple files|multi-file|list files|create files?)\b", head, re.I))
     capability_question = bool(re.search(r"\b(tools?|capabilities|available|access|can you run|can you execute)\b",head,re.I))

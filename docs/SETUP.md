@@ -1,6 +1,6 @@
 # Set up Core
 
-Download **Core-Setup-0.1.0-alpha.3-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.3). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
+Download **Core-Setup-0.1.0-alpha.4-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.4). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
 
 Close any running copy of Core. Back up the entire `%LOCALAPPDATA%\Core` profile before upgrading. Run Setup under your regular Windows account. The application installs separately in `%LOCALAPPDATA%\Programs\Core`.
 
@@ -14,7 +14,7 @@ The test machine used Swift Qwen4 35B A3B IQ4_XS under the legacy Qwen4 API iden
 
 ## Updates
 
-Alpha 1 and Alpha 2 have no updater, so install Alpha 3 once by hand. After that, Core can update itself.
+Alpha 1 and Alpha 2 have no updater, so install this version once by hand. After that, Core can update itself.
 
 - Core asks once on Home. Nothing is contacted before you choose **Turn on**. Change it later in **Settings → About**.
 - When on, Core checks this repository's releases when it opens and every six hours. New versions download in the background to `%LOCALAPPDATA%\Core\updates`. This also runs in Offline mode.

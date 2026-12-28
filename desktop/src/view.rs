@@ -2561,6 +2561,11 @@ fn turn<'a>(
             match verification.map(|report| report.status.as_str()) {
                 Some("verified") => "Supplied suite passed · see checks for scope",
                 Some("partially_verified")
+                    if verification.is_some_and(|r| r.method == "window_simulation") =>
+                {
+                    "Ran in a simulated window · looks not checked"
+                }
+                Some("partially_verified")
                     if verification.and_then(|report| report.provenance.as_deref())
                         == Some("none") =>
                 {
@@ -2582,6 +2587,9 @@ fn turn<'a>(
                 }
                 Some("untested") if verification.is_some_and(|r| r.method == "edit") => {
                     "Changed · checks needed"
+                }
+                Some("untested") if verification.is_some_and(|r| r.method == "unavailable") => {
+                    "Not run here · try it on this PC"
                 }
                 Some("untested") => "Unverified",
                 _ if latest_run.is_some_and(|run| run.name == "python" && run.ok) => {

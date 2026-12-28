@@ -121,9 +121,9 @@ async def run_agent(
     compact_repair = False
     changed_strategy = False
 
-    async def retry_edit(reason):
+    async def retry_edit(reason, *, mismatch=False):
         nonlocal inputs, compact_repair, changed_strategy, prompt_floor
-        if (changed_strategy or not context.trusted_tests or not context.fallback_answer
+        if (changed_strategy or not (context.trusted_tests or mismatch) or not context.fallback_answer
                 or round_index+1>=limits.rounds or ledger.room()<256):
             return False
         changed_strategy=True
@@ -294,7 +294,7 @@ async def run_agent(
         if compact_repair and "<<<<<<< SEARCH" in answer:
             answer = apply_corrections(context.fallback_answer, answer) if terminal.finish_reason == "stop" else None
             if answer is None:
-                if await retry_edit("The replacement did not match the file exactly."):
+                if await retry_edit("The replacement did not match the file exactly.", mismatch=True):
                     continue
                 context.verification.detail += " The edits could not be applied safely. Retained the previous draft."
                 context.checked_answer = context.fallback_answer
@@ -336,18 +336,29 @@ async def run_agent(
             if repairing and replace_draft:
                 replace_draft(answer)
             candidates.add(key)
+            skipped = answer_tool.answer_precheck(args, context) if answer_tool.answer_precheck else None
             used_calls += 1
-            call = ToolCall(call_id=f"check_{uuid4().hex}", name=answer_tool.name, arguments=key)
-            run = record_for(call, answer_tool)
-            if repairing:
-                run.activity = "Retesting"
-            context.verification = None
-            _, run = await execute_run(call, answer_tool, run, (answer_tool,), 1200)
-            check = context.verification
-            if not run.ok and check is None:
+            run = None
+            if skipped:
+                # Nothing runs, so there is nothing to approve. A syntax error still gets a correction.
+                context.verification = check = skipped
+                if check.status != "failed":
+                    context.checked_answer = answer
+                    return terminal
+                context.verification_attempts += 1
+                check.attempt = context.verification_attempts
+            else:
+                call = ToolCall(call_id=f"check_{uuid4().hex}", name=answer_tool.name, arguments=key)
+                run = record_for(call, answer_tool)
+                if repairing:
+                    run.activity = "Retesting"
+                context.verification = None
+                _, run = await execute_run(call, answer_tool, run, (answer_tool,), 1200)
+                check = context.verification
+            if run and not run.ok and check is None:
                 untested(f"Python check did not finish. {run.output[:350]}")
                 return terminal
-            if run.ok and check and check.status != "failed":
+            if run and run.ok and check and check.status != "failed":
                 context.checked_answer = answer
                 return terminal
             if (not check or check.status != "failed" or round_index + 1 >= limits.rounds or
@@ -378,7 +389,7 @@ async def run_agent(
                 check.detail += " The remaining response or context budget was too small for another correction."
                 return terminal
             repairing = True
-            if repair_started:
+            if run and repair_started:
                 repair_started(run)
             continue
 

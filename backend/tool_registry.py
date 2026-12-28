@@ -103,6 +103,7 @@ class Tool:
     feedback: Callable[[BaseModel], dict] | None = None
     accepts_attached_tests: bool = False
     answer_check: Callable[[str], dict | None] | None = None
+    answer_precheck: Callable[[dict, ToolContext], VerificationReport | None] | None = None
     activity: str | None = None
     success: Callable[[BaseModel], bool] | None = None
 

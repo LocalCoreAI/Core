@@ -9,13 +9,15 @@ from pydantic import Field, StringConstraints
 
 from . import sandbox
 from .contracts import Contract, VerificationReport
+from .environment import environment_limit, interactive, simulated_window, syntax_problem
 from .tool_registry import Tool, ToolContext, ToolFailure, ToolLimits
 from .verification import VerificationRegistry, candidate_digest
+from .window_check import RUNNER, STAND_IN
 
 Source = Annotated[str, StringConstraints(min_length=1, max_length=40000)]
 Filename = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")]
 FileText = Annotated[str, StringConstraints(max_length=4000)]
-RESERVED = {"candidate.py", "barnum_tests.py"}
+RESERVED = {"candidate.py", "barnum_tests.py", "barnum_window.py"}
 
 
 class PythonArguments(Contract):
@@ -27,6 +29,7 @@ class PythonArguments(Contract):
 
 class PythonResult(sandbox.SandboxResult):
     verification: VerificationReport | None = None
+    environment_limit: str | None = None
 
 
 async def python_checks(candidate: str, tests: str | None, files: dict[str, str], minimum: int = 0) -> tuple[bool, str]:
@@ -34,6 +37,7 @@ async def python_checks(candidate: str, tests: str | None, files: dict[str, str]
     marker = "barnum-tests-" + uuid4().hex
     runner = """import ast, pathlib, runpy, sys, types, unittest
 sys.path.append(str(pathlib.Path.cwd()))
+#WINDOW
 # Virtual files are not visible to linecache through os.stat. Supply only
 # workspace text so tracebacks show the exact failed assertion and source.
 import linecache
@@ -78,8 +82,12 @@ if passed < {minimum}:
 print(f"{{passed}} tests passed")
 print({marker!r})
 """
+    extra = {}
+    if simulated_window(candidate):
+        runner = runner.replace("#WINDOW", "import barnum_window; barnum_window.install()")
+        extra["barnum_window.py"] = STAND_IN
     result = await sandbox.run_python(
-        {**files, "candidate.py": candidate, "barnum_tests.py": tests or "", "barnum_check.py": runner},
+        {**files, **extra, "candidate.py": candidate, "barnum_tests.py": tests or "", "barnum_check.py": runner},
         "barnum_check.py", [],
     )
     if result.exit_code or not result.stdout.rstrip().endswith(marker):
@@ -89,6 +97,24 @@ print({marker!r})
     count = lines[-2] if len(lines) > 1 else ""
     return True, (count + "." if re.fullmatch(r"[1-9]\d* tests passed", count)
                   else "The supplied test script exited successfully.")
+
+
+async def window_check(candidate: str, files: dict[str, str]) -> tuple[bool | None, str]:
+    """Run a tkinter program against a stand-in window. None means the check itself was inconclusive."""
+    marker = "barnum-window-" + uuid4().hex
+    result = await sandbox.run_python(
+        {**files, "candidate.py": candidate, "barnum_window.py": STAND_IN,
+         "barnum_check.py": RUNNER.replace("MARKER", repr(marker))}, "barnum_check.py", [],
+    )
+    last = (result.stdout.rstrip().splitlines() or [""])[-1].split()
+    if len(last) != 3 or last[0] != marker:
+        return None, "The simulated window check did not finish. Run the program on this PC to try it."
+    if last[1] == "ok":
+        return True, (f"Ran {last[2]} steps in a simulated window with simulated input, without errors. "
+                      "Core cannot see how it looks or plays.")
+    if last[1] == "program" and not environment_limit(result.stderr):
+        return False, "The program failed in a simulated window.\n" + result.stderr[-1100:]
+    return None, "The simulated window does not support everything this program uses. Run it on this PC to try it."
 
 
 VERIFIERS = VerificationRegistry({"python_tests": python_checks})
@@ -187,6 +213,31 @@ def has_embedded_tests(source):
     return False
 
 
+def skip_reason(needs: str) -> str:
+    return (f"This program needs {needs}, which the isolated checker does not have. "
+            "Core did not run it. Its syntax is valid. Run it on this PC to try it.")
+
+
+def precheck(arguments: dict, context: ToolContext) -> VerificationReport | None:
+    """Settle answers that cannot be checked before asking for permission to run anything."""
+    if context.trusted_tests:
+        return None
+    code = arguments["code"]
+    if problem := syntax_problem(code):
+        # Compiling finds this without running anything, so no approval is needed.
+        return VerificationReport(
+            status="failed", method="compile", provenance="none", attempt=context.verification_attempts,
+            candidate_sha256=candidate_digest(code), candidate=code, detail=problem,
+        )
+    needs = interactive(code)
+    if not needs or simulated_window(code) or (not needs[1] and (arguments.get("tests") or has_embedded_tests(code))):
+        return None
+    return VerificationReport(
+        status="untested", method="unavailable", provenance="none", attempt=context.verification_attempts,
+        candidate_sha256=candidate_digest(code), candidate=code, detail=skip_reason(needs[0]),
+    )
+
+
 MIN_TESTS = re.compile(r"\b(\d{1,4})\+?\s+(?:(?:meaningful|python|unit|unittest|distinct|different|automated)[ -]+)*(?:tests?|(?<=unittest )methods?)\b", re.I)
 PROBE = re.compile(r"""(?:placeholder\s*=\s*True|pass|print\(\s*['"](?:hello(?:,? world)?!?|ready|test|ok)['"]\s*\))""", re.I)
 WRITTEN_MODULE = re.compile(r"""(?:Path|open)\(\s*['"]([A-Za-z0-9][A-Za-z0-9_.-]{0,44}\.py)['"]\s*(?:,\s*['"]w[bt]?['"]|\)\.write_text\()""")
@@ -252,7 +303,18 @@ async def execute_python(arguments: PythonArguments, context: ToolContext) -> Py
                 )
             raise
 
-    result = await run_candidate(code, targets)
+    # A program that needs a window or terminal is never started here. Its tests still can be.
+    needs = None if context.trusted_tests or written else interactive(code)
+    window = bool(needs) and auto and simulated_window(code)
+    if needs and not window and (needs[1] or not (auto and (model_tests or has_embedded_tests(code)))):
+        raise ToolFailure("unavailable_environment", skip_reason(needs[0]) +
+                          " Keep the program and put testable logic in functions that import without it.")
+    if needs:
+        result = sandbox.SandboxResult(exit_code=0, stdout="", stderr="", truncated=False, artifacts={}, omitted_artifacts=[])
+    else:
+        result = await run_candidate(code, targets)
+    limit = (environment_limit(result.stderr, context.request)
+             if result.exit_code and auto and candidate_call and not context.trusted_tests else None)
     if result.exit_code == 0:
         artifacts = {name: value for name, value in result.artifacts.items()
                      if name not in RESERVED and name != "barnum_check.py"}
@@ -272,6 +334,8 @@ async def execute_python(arguments: PythonArguments, context: ToolContext) -> Py
             if model_tests:
                 context.state["model_tests"] = model_tests
             checked = await run_candidate(candidate, [])
+            limit = (environment_limit(checked.stderr, context.request)
+                     if checked.exit_code and not context.trusted_tests else None)
             result = checked.model_copy(update={"artifacts": result.artifacts, "omitted_artifacts": result.omitted_artifacts})
         if written and candidate == code:
             context.verification = VerificationReport(
@@ -283,12 +347,19 @@ async def execute_python(arguments: PythonArguments, context: ToolContext) -> Py
             if context.activity:
                 context.activity("Retesting" if context.verification_attempts else "Running tests")
             verification = await VERIFIERS.check("python_tests", context, candidate, model_tests, files)
-            if result.exit_code and verification and verification.status in ("verified", "partially_verified"):
+            if (verification and verification.status == "failed" and not context.trusted_tests and
+                    (blocked := environment_limit(verification.detail, context.request))):
+                limit = blocked
+                verification.status = "untested"
+                verification.detail = f"The tests need {blocked}, which the isolated checker does not have."
+            elif limit:
+                pass
+            elif result.exit_code and verification and verification.status in ("verified", "partially_verified"):
                 verification.status = "failed"
                 verification.detail = "Tests passed but the script failed. " + (result.stderr[-800:] or str(result.exit_code))
             elif result.exit_code and verification and verification.status=="failed":
                 verification.detail="Entry failed: "+result.stderr[-560:]+"\nTests: "+verification.detail[-1100:]
-        elif context.checking_answer or candidate != code or has_embedded_tests(candidate):
+        elif context.checking_answer or window or candidate != code or has_embedded_tests(candidate):
             context.verification_attempts += 1
             minimum = MIN_TESTS.search(context.request)
             embedded = bool(has_embedded_tests(candidate))
@@ -300,14 +371,26 @@ async def execute_python(arguments: PythonArguments, context: ToolContext) -> Py
             )
             context.verification = verification
             try:
-                if result.exit_code:
+                if result.exit_code and not limit:
                     verification.status = "failed"
                     verification.detail = result.stderr or result.exception or f"Python exited with code {result.exit_code}."
                 elif embedded:
                     if context.activity:
                         context.activity("Running embedded tests")
                     ok, verification.detail = await python_checks(candidate, None, files, int(minimum[1]) if minimum else 0)
-                    verification.status = "partially_verified" if ok else "failed"
+                    blocked = None if ok else environment_limit(verification.detail, context.request)
+                    if blocked:
+                        limit = blocked
+                        verification.status = "untested"
+                        verification.detail = f"The tests need {blocked}, which the isolated checker does not have."
+                    else:
+                        verification.status = "partially_verified" if ok else "failed"
+                elif window:
+                    # Checked below against the stand-in window.
+                    verification.method = "window_simulation"
+                elif limit:
+                    verification.detail = (f"The program needs {limit}, which the isolated checker does not have. "
+                                           "Core could not check its behavior.")
                 elif minimum:
                     verification.status = "failed"
                     verification.detail = f"Found no discoverable tests. Include at least {minimum[1]} test methods."
@@ -329,8 +412,30 @@ async def execute_python(arguments: PythonArguments, context: ToolContext) -> Py
             status="untested", method="none", provenance="none", attempt=context.verification_attempts,
             candidate_sha256=candidate_digest(code), detail="The check limit was reached before testing this version.",
         )
+    if window and verification and verification.status in ("partially_verified", "untested"):
+        if context.activity:
+            context.activity("Trying it in a simulated window")
+        tested = verification.detail if verification.status == "partially_verified" else ""
+        try:
+            ok, detail = await window_check(code, files)
+        except ToolFailure as error:
+            ok, detail = None, str(error)
+        if ok is not None:
+            verification.status = "partially_verified" if ok else "failed"
+        verification.detail = f"{tested} {detail}".strip()
+        if not tested:
+            verification.method = "window_simulation" if ok is not None else "unavailable"
+        verification.duration_ms = round((monotonic() - start) * 1000, 3)
+    elif verification and verification.status == "partially_verified" and (needs or limit):
+        verification.detail += (f" The program itself needs {needs[0] if needs else limit} and was not checked here. "
+                                "Run it on this PC to try it.")
+    if needs and verification:
+        # Report the test outcome. The program was never started.
+        passed = verification.status != "failed"
+        result = result.model_copy(update={"exit_code": 0 if passed else 1,
+                                           "stdout" if passed else "stderr": verification.detail[-1800:]})
     set_checked_answer(context)
-    return PythonResult(**result.model_dump(), verification=(
+    return PythonResult(**result.model_dump(), environment_limit=needs[0] if needs else limit, verification=(
         verification.model_copy(update={"candidate": None}) if verification else None
     ))
 
@@ -343,7 +448,7 @@ PYTHON = Tool(
     PythonArguments, PythonResult, execute_python,
     invalid_input="Provide code as one JSON string. Optional tests is a string, files a filename-to-text object, artifacts a filename array.",
     permission="sandbox_python",
-    availability=sandbox.availability, accepts_attached_tests=True, answer_check=answer_arguments, activity="Running Python",
+    availability=sandbox.availability, accepts_attached_tests=True, answer_check=answer_arguments, answer_precheck=precheck, activity="Running Python",
     capabilities=frozenset({"programming", "simulation", "data_analysis", "optimization", "testing"}),
     hint=re.compile(r"\b(?:python|unit tests?|simulate|data analysis|debug(?:ging)?|run (?:this|the) code)\b", re.I),
     limits=ToolLimits(timeout=55, argument_bytes=80000, result_bytes=64000,
@@ -351,10 +456,12 @@ PYTHON = Tool(
     show_inputs=False, input_summary=lambda args: {
         "code": args.code, "input_files": list(args.files), "requested_artifacts": args.artifacts,
     },
-    success=lambda result: result.exit_code == 0,
+    success=lambda result: result.exit_code == 0 or bool(
+        result.environment_limit and result.verification and result.verification.status != "failed"),
     feedback=lambda result: {
         "verification": ({"status": result.verification.status, "detail": result.verification.detail[-550:]}
                          if result.verification else None),
+        "environment_limit": result.environment_limit,
         "program_exit_code": result.exit_code, "exception": result.exception,
         "stderr": result.stderr[-550:], "stdout": result.stdout[:400],
         "artifacts": list(result.artifacts), "truncated": result.truncated,

@@ -1,5 +1,30 @@
 # Release notes
 
+## 0.1.0-alpha.4 · December 27, 2026
+
+### New
+
+- **Core tries windowed Python programs before calling them done.** Programs that use tkinter run in a simulated window with simulated key presses. This finds crashes. It cannot judge how a program looks or plays.
+
+### Fixed
+
+- A program that needs a window, a terminal or keyboard input is no longer reported as broken because the isolated checker lacks one.
+- Tests inside such a program now run without starting the program itself.
+- Core no longer asks permission for a check that cannot run.
+- Syntax errors are found without running code, so they need no approval.
+- A correction that does not match the file gets one more attempt instead of being dropped.
+
+### Changed
+
+- Requests for games and windowed programs use tkinter unless you name another toolkit, and no longer add tests you did not ask for. Simple requests finish sooner.
+
+### Known limits
+
+- Only tkinter has a simulated window. Programs that use pygame, Qt, turtle or curses are marked as not run.
+- Running a check still needs your approval.
+- The app and installer are unsigned, so Windows may show a warning.
+- Screen readers cannot read Core’s controls yet, and Tab only reaches the message box.
+
 ## 0.1.0-alpha.3 · December 27, 2026
 
 ### New

@@ -58,7 +58,7 @@ def test_exclusions_survive_explicit_and_discovery(text):
 
 
 def test_gui_request_keeps_window():
-    selection=asyncio.run(select_tools("Build a Python game with tkinter.",None,Settings(),(),True))
+    selection=asyncio.run(select_tools("Build a Python game with pygame.",None,Settings(),(),True))
     assert not selection.answer_tool and selection.check_notice
 
 

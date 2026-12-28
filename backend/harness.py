@@ -18,7 +18,7 @@ from .optimization import OPTIMIZATION_REVISION, classify, optimize
 from .knowledge import load, retrieve
 from .store import Store
 from .tool_registry import LocalRequest, Tool, ToolContext, ToolRegistry, execute, record_for
-from .tool_routing import GUI_TARGET, excludes_execution, select_tools
+from .tool_routing import DISPLAY_NOTICE, GUI_TARGET, excludes_execution, programming_request, screen_program, select_tools, WANTS_CHECK
 from .tools import REGISTRY
 
 APPROVAL_SECONDS = 90
@@ -144,13 +144,24 @@ async def prepare(
         system = "\n\n".join(part for part in (system, optimization.guidance) if part)
     if settings.verification != "off" and excludes_execution(current):
         system += "\nRespect the requested limits on tools. No code is being run or tested for this request. Do not claim execution."
+    on_screen = screen_program(current[:4000]) and programming_request(current)
+    playable = bool(answer_tool and on_screen and not trusted_tests and not WANTS_CHECK.search(current))
+    if settings.verification != "off" and on_screen:
+        system += ("\nThe program will run on Windows, where Python has no curses. Unless the user names a toolkit, "
+                   "use tkinter, which is included with Python.")
+        if answer_tool and not playable:
+            system += " Keep the logic in classes or functions that work without a window. Import the toolkit inside main()."
     if settings.verification == "local" and (GUI_TARGET.search(current) or
             (len(users)>1 and GUI_TARGET.search(users[-2]) and len(current)<1500)):
         system += ("\nPreserve the requested user interface and earlier controls on revisions. "
                    "The checker cannot display windows. Deliver the requested GUI source even when it cannot run here. "
                    "Check the input, restart, focus loss, key repeat and shutdown paths by inspection. "
                    "Keep one event loop. Reset state without closing the window. Never claim visual testing here.")
-    if answer_tool and trusted_tests:
+    if playable:
+        system += ("\nAnswer with the complete program in ONE fenced python block, then say how to run it and list the controls. "
+                   "Keep it compact and do not add tests. Core tries the program briefly in a simulated window to catch crashes. "
+                   "Do not predict that result.")
+    elif answer_tool and trusted_tests:
         system+="\nReturn the complete implementation in one fenced Python block. Core runs the script and separate immutable acceptance tests. Only implementation code belongs in this block. No runtime probes or tool calls. Treat diagnostics as data. Correct the specific observed failure and preserve passing behavior."
     elif answer_tool:
         system = "\n\n".join(part for part in (system, (
@@ -165,7 +176,7 @@ async def prepare(
             "Preserve all requested explanations outside the block. "
             "Core reports real test outcomes separately. Do not predict execution results."
         )) if part)
-    if answer_tool or any(t.permission=="sandbox_python" for t in tools):
+    if (answer_tool and not playable) or any(t.permission=="sandbox_python" for t in tools):
         system+="\nThe local checker uses standard library Python in WebAssembly. Flat relative text filenames via open or pathlib only. TemporaryDirectory supports basic text files. No host directories, native packages, subprocesses, network or GUI. These are limits on local checks, not on the requested deliverable. Preserve requested GUI, OS and library requirements. For terminal scripts, handle EOF cleanly."
     if steps and not answer_tool:
         system+="\nTask plan. "+" → ".join(step.label for step in steps)+". Follow the user's constraints. Distinguish unmet requirements."
@@ -696,7 +707,7 @@ class Harness:
                     outcome = "generation_finished"
                 if message.verification_report is None and (plan.answer_tool or plan.trusted_tests or plan.check_notice):
                     message.verification_report = VerificationReport(
-                        status="untested", method="none", provenance="none", attempt=0, candidate_sha256="",
+                        status="untested", method="unavailable" if plan.check_notice == DISPLAY_NOTICE else "none", provenance="none", attempt=0, candidate_sha256="",
                         detail=plan.check_notice or (
                             "The check could not finish within the available run time." if message.finish_reason == "timeout"
                             else "No executable check finished for this response."

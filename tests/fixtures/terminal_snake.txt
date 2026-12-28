@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Terminal snake game: pure testable core + curses front-end."""
+import random
+import sys
+import unittest
+
+try:
+    import curses
+except ImportError:  # pragma: no cover
+    curses = None
+
+UP, DOWN, LEFT, RIGHT = "UP", "DOWN", "LEFT", "RIGHT"
+DELTAS = {UP: (0, -1), DOWN: (0, 1), LEFT: (-1, 0), RIGHT: (1, 0)}
+OPPOSITE = {UP: DOWN, DOWN: UP, LEFT: RIGHT, RIGHT: LEFT}
+
+
+class SnakeGame:
+    """Grid snake logic. Snake is a list of (x, y) with the head first."""
+
+    def __init__(self, width=24, height=14, rng=None, wrap=False):
+        if width < 3 or height < 1:
+            raise ValueError("board too small")
+        self.width = int(width)
+        self.height = int(height)
+        self.rng = rng or random.Random()
+        self.wrap = bool(wrap)
+        self.reset()
+
+    def reset(self):
+        cx, cy = self.width // 2, self.height // 2
+        self.snake = [(cx, cy), (cx - 1, cy), (cx - 2, cy)]
+        self.direction = RIGHT
+        self.pending = []
+        self.score = 0
+        self.game_over = False
+        self.won = False
+        self.place_food()
+
+    def place_food(self):
+        taken = set(self.snake)
+        free = [(x, y) for x in range(self.width) for y in range(self.height)
+                if (x, y) not in taken]
+        if not free:
+            self.food = None
+            self.won = True
+            self.game_over = True
+            return
+        self.food = free[self.rng.randrange(len(free))]
+
+    def turn(self, direction):
+        """Queue a turn. Returns True if it changed the planned direction."""
+        if direction not in DELTAS or self.game_over:
+            return False
+        last = self.pending[-1] if self.pending else self.direction
+        if direction == last or direction == OPPOSITE[last]:
+            return False
+        if len(self.pending) >= 2:
+            return False
+        self.pending.append(direction)
+        return True
+
+    def step(self):
+        """Advance one tick. Returns 'move', 'eat', 'die' or 'over'."""
+        if self.game_over:
+            return "over"
+        if self.pending:
+            self.direction = self.pending.pop(0)
+        hx, hy = self.snake[0]
+        dx, dy = DELTAS[self.direction]
+        nx, ny = hx + dx, hy + dy
+        if self.wrap:
+            nx %= self.width
+            ny %= self.height
+        elif not (0 <= nx < self.width and 0 <= ny < self.height):
+            self.game_over = True
+            return "die"
+        ate = (nx, ny) == self.food
+        body = self.snake if ate else self.snake[:-1]
+        if (nx, ny) in body:
+            self.game_over = True
+            return "die"
+        self.snake.insert(0, (nx, ny))
+        if ate:
+            self.score += 1
+            self.place_food()
+            return "eat"
+        self.snake.pop()
+        return "move"
+
+
+def _center(stdscr, text, attr):
+    h, w = stdscr.getmaxyx()
+    x = max(0, (w - len(text)) // 2)
+    stdscr.addnstr(h // 2, x, text, max(0, w - x), attr)
+    stdscr.refresh()
+
+
+def _draw(stdscr, game, snake_attr, food_attr, ui_attr, paused=False):
+    stdscr.erase()
+    stdscr.box()
+    for i, (x, y) in enumerate(game.snake):
+        stdscr.addch(1 + y, 1 + x, "@" if i == 0 else "o", snake_attr)
+    if game.food:
+        fx, fy = game.food
+        stdscr.addch(1 + fy, 1 + fx, "*", food_attr)
+    h, w = stdscr.getmaxyx()
+    status = " Score %d  Len %d  Arrows/WASD  p pause  q quit " % (game.score, len(game.snake))
+    stdscr.addnstr(h - 2, 1, status, max(0, w - 2), ui_attr)
+    if paused:
+        _center(stdscr, " PAUSED ", ui_attr)
+    stdscr.refresh()
+
+
+def _play(stdscr, width, height, base_delay, wrap):
+    if curses is None:
+        raise RuntimeError("curses is unavailable")
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    stdscr.keypad(True)
+    ui_attr = snake_attr = food_attr = 0
+    if curses.has_colors():
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(1, curses.COLOR_GREEN, -1)
+            curses.init_pair(2, curses.COLOR_RED, -1)
+            curses.init_pair(3, curses.COLOR_YELLOW, -1)
+            snake_attr, food_attr, ui_attr = 1, 2, 3
+        except curses.error:
+            pass
+    dirs = {
+        curses.KEY_UP: UP, curses.KEY_DOWN: DOWN,
+        curses.KEY_LEFT: LEFT, curses.KEY_RIGHT: RIGHT,
+        ord("w"): UP, ord("W"): UP, ord("s"): DOWN, ord("S"): DOWN,
+        ord("a"): LEFT, ord("A"): LEFT, ord("d"): RIGHT, ord("D"): RIGHT,
+    }
+    game = SnakeGame(width, height, wrap=wrap)
+    paused = False
+    while True:
+        sh, sw = stdscr.getmaxyx()
+        if sh < height + 3 or sw < width + 2:
+            stdscr.erase()
+            stdscr.addnstr(0, 0, "Need %dx%d terminal (have %dx%d). Press q."
+                           % (width + 2, height + 3, sw, sh), max(0, sw - 1), ui_attr)
+            stdscr.refresh()
+            stdscr.nodelay(False)
+            key = stdscr.getch()
+            stdscr.nodelay(True)
+            if key in (ord("q"), ord("Q")):
+                return
+            continue
+        _draw(stdscr, game, snake_attr, food_attr, ui_attr, paused)
+        if game.game_over:
+            _center(stdscr, " Game over! Score %d.  r restart, q quit " % game.score, ui_attr)
+            stdscr.nodelay(False)
+            key = stdscr.getch()
+            stdscr.nodelay(True)
+            if key in (ord("q"), ord("Q")):
+                return
+            if key in (ord("r"), ord("R")):
+                game.reset()
+                paused = False
+            continue
+        stdscr.timeout(int(max(0.03, base_delay - 0.004 * game.score) * 1000))
+        key = stdscr.getch()
+        if key in (ord("q"), ord("Q")):
+            return
+        if key in (ord("p"), ord("P"), ord(" ")):
+            paused = not paused
+            continue
+        if key == curses.KEY_RESIZE:
+            continue
+        d = dirs.get(key)
+        if d:
+            game.turn(d)
+        if not paused:
+            game.step()
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    width, height, base_delay, wrap = 24, 14, 0.12, False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--wrap":
+            wrap = True
+        elif a == "--size" and i + 1 < len(args):
+            try:
+                w, h = args[i + 1].split("x")
+                width, height = int(w), int(h)
+                i += 1
+            except ValueError:
+                pass
+        elif a == "--delay" and i + 1 < len(args):
+            try:
+                base_delay = float(args[i + 1])
+                i += 1
+            except ValueError:
+                pass
+        i += 1
+    if curses is None:
+        print("curses is unavailable on this platform.", file=sys.stderr)
+        return 1
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("Snake needs an interactive terminal; run it from a shell.")
+        return 1
+    try:
+        curses.wrapper(_play, width, height, base_delay, wrap)
+    except curses.error as exc:
+        print("Could not start curses: %s" % exc, file=sys.stderr)
+        return 1
+    return 0
+
+
+class SnakeGameTests(unittest.TestCase):
+    def setUp(self):
+        self.g = SnakeGame(10, 10, rng=random.Random(1))
+
+    def test_initial_state(self):
+        self.assertEqual(self.g.snake, [(5, 5), (4, 5), (3, 5)])
+        self.assertEqual(self.g.direction, RIGHT)
+        self.assertEqual(self.g.score, 0)
+        self.assertFalse(self.g.game_over)
+        fx, fy = self.g.food
+        self.assertTrue(0 <= fx < 10 and 0 <= fy < 10)
+        self.assertNotIn(self.g.food, self.g.snake)
+
+    def test_move_advances_head_and_drops_tail(self):
+        self.assertEqual(self.g.step(), "move")
+        self.assertEqual(self.g.snake[0], (6, 5))
+        self.assertEqual(len(self.g.snake), 3)
+        self.assertNotIn((3, 5), self.g.snake)
+
+    def test_eat_grows_scores_and_respawns_food(self):
+        self.g.food = (6, 5)
+        self.assertEqual(self.g.step(), "eat")
+        self.assertEqual(self.g.score, 1)
+        self.assertEqual(len(self.g.snake), 4)
+        self.assertEqual(self.g.snake[0], (6, 5))
+        self.assertNotIn(self.g.food, self.g.snake)
+
+    def test_wall_collision(self):
+        g = SnakeGame(5, 5, rng=random.Random(3))
+        g.snake = [(2, 2), (1, 2), (0, 2)]
+        g.direction = RIGHT
+        g.food = (4, 4)
+        self.assertEqual(g.step(), "move")
+        self.assertEqual(g.step(), "move")
+        self.assertEqual(g.step(), "die")
+        self.assertTrue(g.game_over)
+        self.assertEqual(g.step(), "over")
+
+    def test_self_collision_with_body_not_tail(self):
+        g = SnakeGame(9, 9, rng=random.Random(4))
+        g.snake = [(4, 4), (4, 5), (3, 5), (3, 4), (3, 3), (4, 3), (5, 3)]
+        g.direction = UP
+        g.food = (0, 0)
+        self.assertEqual(g.step(), "die")
+        self.assertTrue(g.game_over)
+
+    def test_moving_into_vacated_tail_is_legal(self):
+        g = SnakeGame(9, 9, rng=random.Random(5))
+        g.snake = [(3, 4), (4, 4), (4, 5), (3, 5)]
+        g.direction = DOWN
+        g.food = (0, 0)
+        self.assertEqual(g.step(), "move")
+        self.assertEqual(g.snake, [(3, 5), (3, 4), (4, 4), (4, 5)])
+
+    def test_reversal_is_rejected(self):
+        self.assertFalse(self.g.turn(LEFT))
+        self.assertEqual(self.g.direction, RIGHT)
+        self.g.step()
+        self.assertEqual(self.g.snake[0], (6, 5))
+
+    def test_two_turns_are_queued(self):
+        self.assertTrue(self.g.turn(UP))
+        self.assertTrue(self.g.turn(LEFT))
+        self.assertFalse(self.g.turn(DOWN))
+        self.g.step()
+        self.assertEqual(self.g.snake[0], (5, 4))
+        self.g.step()
+        self.assertEqual(self.g.snake[0], (4, 4))
+        self.assertEqual(self.g.direction, LEFT)
+
+    def test_turn_rejects_garbage_and_postmortem(self):
+        self.assertFalse(self.g.turn("NORTH"))
+        self.assertFalse(self.g.turn(None))
+        g = SnakeGame(5, 5, rng=random.Random(6))
+        g.snake = [(2, 2), (1, 2), (0, 2)]
+        g.direction = RIGHT
+        g.food = (4, 4)
+        g.step(); g.step(); g.step()
+        self.assertFalse(g.turn(UP))
+
+    def test_wrapping_horizontal_and_vertical(self):
+        g = SnakeGame(5, 5, rng=random.Random(7), wrap=True)
+        g.snake = [(4, 2), (3, 2), (2, 2)]
+        g.direction = RIGHT
+        g.food = (0, 4)
+        self.assertEqual(g.step(), "move")
+        self.assertEqual(g.snake[0], (0, 2))
+        g.snake = [(2, 4), (2, 3), (2, 2)]
+        g.direction = DOWN
+        g.food = (0, 0)
+        self.assertEqual(g.step(), "move")
+        self.assertEqual(g.snake[0], (2, 0))
+
+    def test_win_when_board_full(self):
+        g = SnakeGame(4, 1, rng=random.Random(8))
+        g.snake = [(0, 0), (1, 0), (2, 0)]
+        g.food = (3, 0)
+        g.direction = RIGHT
+        self.assertEqual(g.step(), "eat")
+        self.assertEqual(g.score, 1)
+        self.assertTrue(g.won)
+        self.assertTrue(g.game_over)
+        self.assertIsNone(g.food)
+
+    def test_reset_restores_state(self):
+        self.g.snake = [(2, 2), (1, 2), (0, 2)]
+        self.g.direction = RIGHT
+        self.g.food = (4, 4)
+        self.g.step(); self.g.step(); self.g.step()
+        self.assertTrue(self.g.game_over)
+        self.g.reset()
+        self.assertFalse(self.g.game_over)
+        self.assertEqual(self.g.score, 0)
+        self.assertEqual(len(self.g.snake), 3)
+
+    def test_rng_makes_runs_reproducible(self):
+        def run(seed):
+            g = SnakeGame(12, 12, rng=random.Random(seed))
+            out = [g.food]
+            for _ in range(60):
+                out.append(g.step())
+                out.append(tuple(g.snake))
+            return out
+        self.assertEqual(run(11), run(11))
+        self.assertNotEqual(run(11), run(12))
+
+    def test_long_run_invariants(self):
+        rng = random.Random(42)
+        g = SnakeGame(12, 12, rng=rng)
+        keys = [UP, DOWN, LEFT, RIGHT]
+        for _ in range(500):
+            if g.game_over:
+                break
+            g.turn(rng.choice(keys))
+            g.step()
+            self.assertEqual(len(set(g.snake)), len(g.snake))
+            self.assertEqual(len(g.snake), 3 + g.score)
+            if g.food is not None:
+                self.assertNotIn(g.food, g.snake)
+                self.assertTrue(0 <= g.food[0] < 12 and 0 <= g.food[1] < 12)
+
+    def test_board_size_validation(self):
+        with self.assertRaises(ValueError):
+            SnakeGame(2, 5)
+        with self.assertRaises(ValueError):
+            SnakeGame(5, 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
