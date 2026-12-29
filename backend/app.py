@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import secrets
-from . import artifacts, files, images, knowledge, lab, memory, resources, speech as speech_module, tasks, transfer, vision
+from . import artifacts, core_agent, core_tools, files, images, knowledge, lab, memory, resources, speech as speech_module, tasks, transfer, vision
 from .scheduler import BackgroundQueue
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .contracts import (
-    AppError, ContextChange, ContextChanged, Conversation, ConversationDetail, ConversationTitle,
+    AppError, ContextChange, ContextChanged, Conversation, CoreChange, NewConversation, ConversationDetail, ConversationTitle,
     Generate, GenerationEvent, HistorySearch, NetworkChange, PromptMessage, ProviderConfig, ProviderStatus, Settings, ToolAvailability, UsageWindow,
 )
 from .engine_profiles import SUPPORTED_PROFILES as PROFILES
@@ -312,8 +312,41 @@ def create_app(
         return store.conversations()
 
     @app.post("/api/conversations", status_code=201)
-    async def create_conversation(project: UUID | None = None) -> ConversationDetail:
-        return store.create(str(project) if project else None)
+    async def create_conversation(project: UUID | None = None, new: NewConversation | None = None) -> ConversationDetail:
+        new = new or NewConversation()
+        folder = str(core_tools.working_folder(new.folder)) if new.folder else None
+        return store.create(str(project) if project else None, kind=new.kind, folder=folder if new.kind == "core" else None, access=new.access)
+
+    def core_chat(conversation_id: UUID) -> Conversation:
+        chat = store.summary(str(conversation_id))
+        if chat.kind != "core":
+            raise AppError("This is not a Core chat.", 409)
+        return chat
+
+    @app.patch("/api/conversations/{conversation_id}/core")
+    async def change_core(conversation_id: UUID, update: CoreChange) -> Conversation:
+        editable()
+        chat = core_chat(conversation_id)
+        folder = str(core_tools.working_folder(update.folder)) if update.folder else None
+        if folder and folder != chat.folder or update.access and update.access != chat.access:
+            # What was allowed for the old setting does not carry over.
+            harness.allowed.pop(chat.id, None)
+        return store.change_core(chat.id, folder, update.access)
+
+    @app.post("/api/conversations/{conversation_id}/compact")
+    async def compact_core(conversation_id: UUID):
+        editable()
+        chat = core_chat(conversation_id)
+        harness.maintenance = True
+        try:
+            return await core_agent.compact_now(harness, chat, provider_for(store.provider()))
+        finally:
+            harness.maintenance = False
+
+    @app.post("/api/conversations/{conversation_id}/undo/{message_id}")
+    async def undo_core(conversation_id: UUID, message_id: UUID):
+        editable()
+        return await asyncio.to_thread(core_agent.undo_changes, harness, core_chat(conversation_id), str(message_id))
 
     @app.get("/api/conversations/{conversation_id}")
     async def read_conversation(conversation_id: UUID) -> ConversationDetail:
@@ -392,11 +425,12 @@ def create_app(
         return {}
 
     @app.post("/api/generations/{generation_id}/approval/{key}")
-    async def approve(generation_id: UUID, key: UUID, allow: bool):
+    async def approve(generation_id: UUID, key: UUID, allow: bool, remember: bool = False):
         job = harness.job
         if (not job or job.cancel_requested or job.assistant.id != str(generation_id)
                 or not job.pending or job.pending[0] != key or job.pending[1].done()):
             raise AppError("This approval has expired.", 409)
+        job.remember = allow and remember
         job.pending[1].set_result(allow)
         return {"accepted": True}
 

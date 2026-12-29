@@ -39,6 +39,13 @@ pub enum Error {
     Stream(#[from] sse::Error),
 }
 
+/// The chat that the first message or file opens.
+#[derive(Debug, Clone)]
+pub enum NewChat {
+    Thread(Option<Uuid>),
+    Core(Option<String>, Access),
+}
+
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub history: Vec<Conversation>,
@@ -89,6 +96,10 @@ pub enum Change {
     Progress {
         id: Uuid,
         updates: Vec<crate::domain::ProgressNote>,
+    },
+    Work {
+        id: Uuid,
+        work: crate::domain::WorkReport,
     },
     Checks {
         id: Uuid,
@@ -166,6 +177,7 @@ impl StreamState {
                 report: verification_report,
             }),
             Event::Progress { updates, .. } => Some(Change::Progress { id, updates }),
+            Event::WorkUpdate { work, .. } => Some(Change::Work { id, work }),
             Event::ChecksUpdate { checks, .. } => Some(Change::Checks { id, checks }),
             Event::GenerationFinished { message, .. }
             | Event::GenerationCancelled { message, .. }
@@ -666,12 +678,51 @@ impl Bridge {
         self.json(self.http.get(self.endpoint(&path))).await
     }
 
-    pub async fn create(&self, project: Option<Uuid>) -> Result<History, Error> {
-        let path = project.map_or_else(
-            || "/api/conversations".to_string(),
-            |id| format!("/api/conversations?project={id}"),
-        );
-        self.json(self.http.post(self.endpoint(&path))).await
+    pub async fn create(&self, new: &NewChat) -> Result<History, Error> {
+        let mut url = self.endpoint("/api/conversations");
+        let body = match new {
+            NewChat::Thread(project) => {
+                if let Some(id) = project {
+                    url.set_query(Some(&format!("project={id}")));
+                }
+                serde_json::json!({ "kind": "thread" })
+            }
+            NewChat::Core(folder, access) => {
+                serde_json::json!({ "kind": "core", "folder": folder, "access": access })
+            }
+        };
+        self.json(self.http.post(url).json(&body)).await
+    }
+
+    pub async fn change_core(
+        &self,
+        id: Uuid,
+        folder: Option<String>,
+        access: Option<Access>,
+    ) -> Result<Conversation, Error> {
+        self.json(
+            self.http
+                .patch(self.endpoint(&format!("/api/conversations/{id}/core")))
+                .json(&serde_json::json!({ "folder": folder, "access": access })),
+        )
+        .await
+    }
+
+    pub async fn compact(&self, id: Uuid) -> Result<Compacted, Error> {
+        self.json_with_timeout(
+            self.http
+                .post(self.endpoint(&format!("/api/conversations/{id}/compact"))),
+            Duration::from_secs(300),
+        )
+        .await
+    }
+
+    pub async fn undo(&self, id: Uuid, reply: Uuid) -> Result<Undone, Error> {
+        self.json(
+            self.http
+                .post(self.endpoint(&format!("/api/conversations/{id}/undo/{reply}"))),
+        )
+        .await
     }
 
     pub async fn delete(&self, id: Uuid) -> Result<(), Error> {
@@ -708,9 +759,16 @@ impl Bridge {
         .await
     }
 
-    pub async fn approve(&self, id: Uuid, key: Uuid, allow: bool) -> Result<(), Error> {
+    /// `remember` also allows the same request later in this Core chat.
+    pub async fn approve(
+        &self,
+        id: Uuid,
+        key: Uuid,
+        allow: bool,
+        remember: bool,
+    ) -> Result<(), Error> {
         let mut url = self.endpoint(&format!("/api/generations/{id}/approval/{key}"));
-        url.set_query(Some(&format!("allow={allow}")));
+        url.set_query(Some(&format!("allow={allow}&remember={remember}")));
         self.checked(self.http.post(url)).await?;
         Ok(())
     }
@@ -733,13 +791,13 @@ impl Bridge {
         self,
         conversation: Option<Uuid>,
         request: Generate,
-        project: Option<Uuid>,
+        new: NewChat,
     ) -> impl Stream<Item = Result<Change, Error>> + Send + 'static {
         try_stream! {
             let id = if let Some(id) = conversation {
                 id
             } else {
-                let history = self.create(project).await?;
+                let history = self.create(&new).await?;
                 let id = history.summary.id;
                 yield Change::Opened(history);
                 id
@@ -861,7 +919,7 @@ mod tests {
             .block_on(async {
                 let bridge = Bridge::new(&set("WORKBENCH_DESKTOP_URL")).unwrap();
                 let snapshot = bridge.open().await.unwrap();
-                let chat = bridge.create(None).await.unwrap().summary.id;
+                let chat = bridge.create(&NewChat::Thread(None)).await.unwrap().summary.id;
                 let name = path.rsplit(['/', '\\']).next().unwrap();
                 let bytes = std::fs::read(&path).unwrap();
                 let file = bridge.add_file(chat, name, false, bytes).await.unwrap();
@@ -872,8 +930,6 @@ mod tests {
                 assert_eq!(whole.chars().count(), sources[0].size);
                 let request = Generate {
                     files: vec![file.id],
-                    resume_run: None,
-                    resume_passing: false,
                     ask_execution: true,
                     allow_execution: false,
                     include_sources: true,
@@ -885,7 +941,7 @@ mod tests {
                     tools: vec![],
                     verification_tests: None,
                 };
-                let mut stream = Box::pin(bridge.clone().generate(Some(chat), request, None));
+                let mut stream = Box::pin(bridge.clone().generate(Some(chat), request, NewChat::Thread(None)));
                 while let Some(change) = stream.next().await {
                     if let Change::Finished(turn) = change.unwrap() {
                         println!("{}\n{:?}\n{:?}", turn.content, turn.readings, turn.checks);
@@ -931,6 +987,73 @@ mod tests {
             });
     }
 
+    /// Needs a running service and a model with tools: set WORKBENCH_DESKTOP_URL, CORE_SESSION and CORE_LIVE_FOLDER,
+    /// an empty folder. Allows every step.
+    #[test]
+    fn live_core_round_trip() {
+        let Ok(folder) = std::env::var("CORE_LIVE_FOLDER") else {
+            return;
+        };
+        let url = std::env::var("WORKBENCH_DESKTOP_URL").unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let bridge = Bridge::new(&url).unwrap();
+                let snapshot = bridge.open().await.unwrap();
+                assert!(snapshot.provider.models[0].capabilities.native_tools);
+                let request = Generate {
+                    files: Vec::new(),
+                    ask_execution: true,
+                    allow_execution: false,
+                    include_sources: true,
+                    action: GenerateAction::Send {
+                        content: "Create hello.py that prints hello, then run it with Python.".into(),
+                    },
+                    images: Vec::new(),
+                    settings: snapshot.settings,
+                    tools: Vec::new(),
+                    verification_tests: None,
+                };
+                let new = NewChat::Core(Some(folder.clone()), Access::Edit);
+                let mut stream = Box::pin(bridge.clone().generate(None, request, new));
+                let (mut chat, mut reply, mut asked, mut last) = (None, None, Vec::new(), None);
+                while let Some(change) = stream.next().await {
+                    match change.unwrap() {
+                        Change::Opened(history) => {
+                            assert_eq!(history.summary.kind, Space::Core);
+                            chat = Some(history.summary.id);
+                        }
+                        Change::Started { id, .. } => reply = Some(id),
+                        Change::Tools { runs, .. } => {
+                            for run in &runs {
+                                if let Some(key) = run.approval.filter(|key| !asked.contains(key)) {
+                                    asked.push(key);
+                                    println!("allowed {} {:?}", run.name, run.inputs);
+                                    bridge.approve(reply.unwrap(), key, true, false).await.unwrap();
+                                }
+                            }
+                        }
+                        Change::Finished(turn) => last = Some(turn),
+                        _ => {}
+                    }
+                }
+                let (chat, turn) = (chat.unwrap(), last.unwrap());
+                let work = crate::steps::Work::of(&turn);
+                println!("{:#?}\n{}", work.lines, turn.content);
+                assert!(turn.status == Status::Complete && turn.error.is_none());
+                assert!(!asked.is_empty(), "A command must ask in this mode");
+                let file = std::path::Path::new(&folder).join("hello.py");
+                assert!(file.is_file() && turn.has_changes && work.files.len() == 1);
+                assert!(turn.metrics.contains_key("core_context_tokens"));
+                assert!(bridge.undo(chat, turn.id).await.unwrap().restored.len() == 1 && !file.exists());
+                assert!(bridge.compact(chat).await.unwrap().before > 0.);
+                let changed = bridge.change_core(chat, None, Some(Access::Read)).await.unwrap();
+                assert_eq!(changed.access, Access::Read);
+            });
+    }
+
     /// Needs a running service and model: set WORKBENCH_DESKTOP_URL, CORE_SESSION and CORE_LIVE_IMAGE.
     #[test]
     fn live_picture_round_trip() {
@@ -959,8 +1082,6 @@ mod tests {
                 assert!(back.len() == size && crate::pictures::thumb(&back).is_some());
                 let request = Generate {
                     files: Vec::new(),
-                    resume_run: None,
-                    resume_passing: false,
                     ask_execution: true,
                     allow_execution: false,
                     include_sources: false,
@@ -972,7 +1093,7 @@ mod tests {
                     tools: vec![],
                     verification_tests: None,
                 };
-                let mut stream = Box::pin(bridge.generate(None, request, None));
+                let mut stream = Box::pin(bridge.generate(None, request, NewChat::Thread(None)));
                 let mut first = None;
                 while let Some(change) = stream.next().await {
                     match change.unwrap() {

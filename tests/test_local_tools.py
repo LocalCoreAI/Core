@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime
 
 import httpx
@@ -41,7 +42,7 @@ def test_complete_local_requests_skip_provider_and_persist(tmp_path, prompt, exp
         assert reply["metrics"]["inference_rounds"]["value"] == 0
         assert "output_tokens" not in reply["metrics"]
         if expected is None:
-            assert datetime.fromisoformat("2026-01-01T" + reply["content"]).utcoffset().total_seconds() == 0
+            assert re.fullmatch(r"It’s \*\*\d{1,2}:\d\d [AP]M UTC\*\* on \w+day, \w+ \d{1,2}, \d{4}\.", reply["content"])
         else:
             assert reply["content"] == expected
 

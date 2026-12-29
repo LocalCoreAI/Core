@@ -12,6 +12,7 @@ import sys
 import httpx
 
 from . import vision
+from .engine_profiles import tuned
 
 
 class Engine:
@@ -43,9 +44,12 @@ class Engine:
         if Path(profile["exe"]).resolve()!=binary or profile.get("before_load") or profile.get("mcp_servers"):
             raise RuntimeError("Unexpected engine profile.")
         selected = self.profile.name
+        started = tuned(profile)
         if section := vision.section(profile):
-            # The installed profile stays as it is. Core starts the engine from a copy that adds the image reader.
-            raw = json.dumps({**profile,"vision":section},ensure_ascii=False,indent=1).encode()
+            started = {**started,"vision":section}
+        if started != profile:
+            # The installed profile stays as it is. Core starts the engine from a copy that adds the image reader and is set for speed.
+            raw = json.dumps(started,ensure_ascii=False,indent=1).encode()
             copy = self.folder/"engine"/self.profile.name
             copy.parent.mkdir(exist_ok=True)
             copy.write_bytes(raw)

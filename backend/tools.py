@@ -8,7 +8,6 @@ from .builtin_tools import CALCULATOR, CLOCK, CONVERTER, JSON_VALIDATOR, PALETTE
 from .contracts import Contract
 from .documents import FILE_TOOLS
 from .memory import RECALL, REMEMBER
-from .artifacts import WORKSPACE
 from .python_tool import PYTHON
 from .web_tools import WEB
 from .tool_registry import Tool, ToolContext, ToolFailure, ToolLimits, ToolName, ToolRegistry
@@ -60,5 +59,5 @@ REVIEW = Tool("review_excerpt", "Independent review",
               limits=ToolLimits(timeout=45, argument_bytes=12000, result_bytes=6000))
 
 
-REGISTRY = ToolRegistry((CALCULATOR, CONVERTER, CLOCK, JSON_VALIDATOR, PALETTE, PYTHON, WORKSPACE, *FILE_TOOLS, *WEB, REMEMBER, RECALL, REVIEW, DISCOVER))
+REGISTRY = ToolRegistry((CALCULATOR, CONVERTER, CLOCK, JSON_VALIDATOR, PALETTE, PYTHON, *FILE_TOOLS, *WEB, REMEMBER, RECALL, REVIEW, DISCOVER))
 

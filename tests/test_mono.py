@@ -1,25 +1,20 @@
 import asyncio
-import pytest
 from fastapi.testclient import TestClient
 from backend.app import create_app
 from backend.contracts import Settings
 from backend.tool_routing import select_tools
-from backend.planning import task_steps
 from test_workbench import Fake
 from test_tasks import wait_state
 
 
-@pytest.mark.parametrize("mode", ["local", "auto"])
-def test_math_does_not_request_files(mode):
+def test_math_does_not_request_files():
     prompt = "Can you run Python to calculate 13 * 19?"
     def route(text):
-        selection = asyncio.run(select_tools(text, "simple", Settings(verification=mode), (), True))
+        selection = asyncio.run(select_tools(text, "simple", Settings(verification="auto"), (), True))
         return {tool.name for tool in selection.offered}
     tools = route(prompt)
-    assert "workspace" not in tools and not task_steps(prompt, tools)
-    if mode == "local":
-        assert "python" in tools
-        assert "workspace" in route("Create files in the workspace")
+    assert "python" in tools and "workspace" not in tools
+    assert "workspace" not in route("Create files in the workspace")
 
 
 def test_thread_archive_task(tmp_path):
@@ -58,7 +53,7 @@ def test_core_math_executes_in_guest_without_file_plan(tmp_path):
         assert "247" in answer["tool_runs"][0]["output"] and answer["tool_runs"][0]["ok"]
         assert not answer.get("verification_report")
         system = json.dumps(requests[0])
-        assert "Start with write" not in system and "independent passing checks" in system
+        assert "Start with write" not in system
 
 
 def test_offline_calculator(tmp_path):

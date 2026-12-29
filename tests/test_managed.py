@@ -58,6 +58,17 @@ def test_failed_switch_rolls_back_and_crash_retries_once(tmp_path,monkeypatch):
     asyncio.run(run())
 
 
+def test_the_engine_starts_from_a_faster_copy():
+    from backend.engine_profiles import tuned
+    def args(tokens, *more):
+        return {"args": ["--max-context", str(tokens), "--vram-reserve-mib", "1024", "--kv", "q8_0", *more], "env": {"STRATA_WDDM_MARGIN_MIB": "1024"}, "backend": "hip"}
+    slow = args(262144, "--kv-block-cache")
+    assert tuned(slow) == args(262144, "--vram-pool") and tuned(tuned(slow)) == tuned(slow) and "--kv-block-cache" in slow["args"]
+    # Very large sizes, settings made by hand and other profiles stay as they are.
+    for profile in (args(409600, "--kv-block-cache"), args(131072, "--kv-block-cache", "1024"), args(131072, "--kv-block-cache", "--kv-block-stage-above", "0"), args(32768, "--kv-whole"), args(65536) | {"backend": "cuda"}, {}, {"args": None}):
+        assert tuned(profile) is profile
+
+
 def test_existing_provider_untouched(tmp_path):
     store=Store(tmp_path/"test.db")
     store.initialize(ProviderConfig(kind="openai"))

@@ -107,6 +107,8 @@ class Tool:
     resolve: Callable[[BaseModel, ToolContext], BaseModel] | None = None
     # With web_approval "auto", calls that fail this check still ask.
     trusted: Callable[[BaseModel, ToolContext], bool] | None = None
+    # Replaces the usual rule for when a person has to approve a call.
+    needs_approval: Callable[[BaseModel, ToolContext], bool] | None = None
     accepts_attached_tests: bool = False
     answer_check: Callable[[str], dict | None] | None = None
     answer_precheck: Callable[[dict, ToolContext], VerificationReport | None] | None = None
@@ -125,6 +127,8 @@ class Tool:
         )
 
     def asks(self, args: BaseModel, context: ToolContext) -> bool:
+        if self.needs_approval:
+            return self.needs_approval(args, context)
         if self.permission == "mcp":
             return True
         return self.permission in WEB_PERMISSIONS and not (
@@ -206,10 +210,6 @@ async def execute(
         if tool is None or not tool.permitted(context.settings):
             raise ToolFailure("unavailable", "This tool is unavailable for the request.")
         run.timeout_seconds = tool.limits.timeout
-        if tool.name == "workspace":
-            from .tool_routing import excludes_files
-            if excludes_files(context.request):
-                raise ToolFailure("chat_only", "Task files are disabled for this chat-only request.")
         try:
             args = tool.parse(call.arguments)
         except (ValueError, RecursionError, UnicodeError) as error:
@@ -248,8 +248,6 @@ async def execute(
                         run.inputs["attached_tests"] = context.trusted_tests
                     elif call.name == "python" and not args.tests and context.state.get("model_tests"):
                         run.inputs["prior_model_tests"] = context.state["model_tests"]
-                    if call.name == "workspace" and context.state.get("workspace"):
-                        run.inputs["current_virtual_files"] = context.state["workspace"].files.copy()
                     if call.name == "python" and context.state.get("python_files"):
                         run.inputs["prior_virtual_files"] = context.state["python_files"]
                 allowed_once = approve is not None and await approve(run)

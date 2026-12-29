@@ -10,7 +10,9 @@ mod math;
 mod ocr;
 mod pictures;
 mod sources;
+mod space;
 mod sse;
+mod steps;
 mod update;
 mod view;
 

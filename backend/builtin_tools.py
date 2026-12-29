@@ -12,6 +12,7 @@ from typing import Annotated, Literal
 
 from pydantic import StringConstraints
 
+from .identity import clock_question, day_text, time_text
 from .contracts import Contract
 from .tool_registry import Tool, ToolFailure, ToolLimits
 
@@ -302,11 +303,12 @@ def read_clock(arguments: ClockArguments) -> str:
     current = datetime.now(UTC)
     if arguments.zone == "local":
         current = current.astimezone()
+    day, zone = day_text(current.date()), " UTC" if arguments.zone == "utc" else ""
     if arguments.part == "date":
-        return f"{current.date().isoformat()} ({current.tzname()})"
+        return f"It’s **{day}**{zone and ' in UTC'}."
     if arguments.part == "time":
-        return current.timetz().isoformat(timespec="seconds")
-    return current.isoformat(sep=" ", timespec="seconds")
+        return f"It’s **{time_text(current)}{zone}** on {day}."
+    return f"It’s **{day}**, {time_text(current)}{zone}."
 
 
 class JsonArguments(Contract):
@@ -344,11 +346,6 @@ CONVERT = re.compile(
     rf"^(?:please )?(?:convert|/convert) (?P<amount>[+−-]?{DECIMAL_LITERAL})\s*"
     r"(?P<source>[\w°]+)\s+(?:to|in|into)\s+(?P<target>[\w°]+)[?!.]?$", re.I,
 )
-CLOCK_REQUESTS = {
-    "what time is it": "time", "current time": "time", "/time": "time",
-    "what is today's date": "date", "what's today's date": "date", "today's date": "date",
-    "current date": "date", "/date": "date", "current date and time": "datetime",
-}
 JSON_REQUEST = re.compile(r"^(?:/json\s+|(?:please )?validate (?:(?:this|the|my) )?json\s*:\s*)(.+)$", re.I | re.S)
 JSON_FENCE = re.compile(r"^(\x60{3}|~~~)(?:json)?[ \t]*\r?\n(.*?)\r?\n\1$", re.I | re.S)
 
@@ -373,16 +370,9 @@ def match_conversion(text: str):
 
 
 def match_clock(text: str):
-    clock = " ".join(text.casefold().replace("’","'").rstrip("?.!").split())
-    clock = re.sub(r"^what's\b", "what is", clock)
-    clock = re.sub(r"^what is (?:the )?(?=(?:current |today's |time$|time in ))", "", clock)
-    zone = "utc" if re.search(r"\b(?:utc|gmt)\b",clock) else "local"
-    clock = re.sub(r"(?<=current )(?:utc|gmt) ", "", clock)
-    clock = re.sub(r"(?: in)? (?:utc|gmt|local)$", "", clock)
-    part = CLOCK_REQUESTS.get(clock) or {"today's date and time":"datetime","time":"time"}.get(clock)
-    if part and (clock != "time" or text.casefold().startswith("what")):
-        return {"part":part, "zone":zone}, False
-    return None
+    plain = re.sub(r"\s*\b(?:in )?(?:utc|gmt)\b", "", text, flags=re.I)
+    part = clock_question(re.sub(r"\blocal\b", "", plain, flags=re.I))
+    return ({"part": part, "zone": "local" if plain == text else "utc"}, False) if part else None
 
 
 def ungroup(text):

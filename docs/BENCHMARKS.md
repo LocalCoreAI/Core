@@ -6,6 +6,27 @@
 
 All eight live trials passed on the installed Swift server using an isolated test database. The first 4K retrieval test took 3.19 seconds and the repeat took 0.13 seconds. Cache reuse is a possible explanation. Two samples are insufficient to predict typical latency. [Trial timings](data/core-lab.csv)
 
+## Core as an agent
+
+`benchmarks/core_agent.py` compares two versions of Core on fifteen tasks: building, extending and refactoring projects, finding bugs, a security review, implementing a documented interface, recovering from a broken setup, long context, exact instructions and a simple question. Three tasks were kept out of the development of the prompts. Hidden checks are written to disk only after the agent has stopped. `validate` proves without a model that each set of checks passes a good solution and fails a flawed one.
+
+The first version of the Core space against the runtime that keeps a record of its work, on eight tasks with four repeats each. Same model, engine and PC, December 29, 2026. Two of the eight were kept out of development.
+
+| 32 runs each | First version | With the record |
+| --- | ---: | ---: |
+| Hidden checks passed | 471 of 512 | 472 of 512 |
+| of these, tasks kept out of development | 126 of 140 | 125 of 140 |
+| Runs with every check passed | 11 | 10 |
+| Median time | 64 s | 117 s |
+| Total time | 2,978 s | 4,083 s |
+| Generated tokens | 257,181 | 347,979 |
+| Requests to the model | 339 | 577 |
+
+- **It does not solve more, and it was slower.** Generation speed was the same, about 85 tokens per second. The time went into more and smaller steps. One of the 32 runs ended without a reply.
+- The thinking limit for each step had been halved. In a comparison that was stopped after five tasks, the old limit took 288 s instead of 393 s, with 61 and 62 of 64 checks passed. The old limit is back. That is a small sample, and the full comparison was not repeated with the final code.
+- The second reading once ran on all larger work. Graded right before and right after it in the same 32 runs, it repaired five checks and broke two (480 and then 483 of 512), for 39% more tokens and about 50 seconds per run. It now runs only on request.
+- An earlier version passed every check in 14 of 18 runs, and nearly the same code passed 8 of 18 later. Differences of that size are noise here.
+
 ## Answers before and after the harness overhaul
 
 27 tasks, three repeats each, on the same model, engine, settings and PC. Only Core changed. The questions and the automatic grading (`benchmarks/assistant_cases.py`) were fixed before the first change. A run passes only if every check passes.

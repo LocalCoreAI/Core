@@ -6,9 +6,9 @@
 
 **A native Windows workspace for local AI**
 
-Chat with a local model, bring documents into the conversation, and review code alongside the checks that ran.
+Talk to a local model in Thread. Let it work in your folders in Core.
 
-[Download Core Alpha 6](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.6/Core-Setup-0.1.0-alpha.6-x64.exe) · [Setup guide](docs/SETUP.md) · [Benchmarks](docs/BENCHMARKS.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
+[Download Core Alpha 7](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.7/Core-Setup-0.1.0-alpha.7-x64.exe) · [Setup guide](docs/SETUP.md) · [Benchmarks](docs/BENCHMARKS.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
 
 </div>
 
@@ -19,7 +19,7 @@ Chat with a local model, bring documents into the conversation, and review code 
 
 ## Try it
 
-1. Download the [setup executable and checksums](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.6). Run the installer under your normal Windows account.
+1. Download the [setup executable and checksums](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.7). Run the installer under your normal Windows account.
 2. Start your trusted local server. Open **Core → Settings → Models** and confirm the endpoint. The default is `http://127.0.0.1:8080/v1`.
 3. Open a new chat with **Ctrl+N**. Attach a short document with **Ctrl+O**, then ask Core to identify open questions and quote the relevant lines.
 
@@ -34,7 +34,9 @@ Core then offers to keep itself up to date. It downloads new versions from GitHu
 
 **Projects and tasks.** Keep related conversations together and schedule work while Core is running. **Ctrl+K** opens commands. **Ctrl+.** opens context controls.
 
-**Web search.** Press **Web** in the message box to let the model search and read pages, with sources linked in the reply. It is built in, needs no account and stays off until you turn it on. [What it sends](SECURITY.md)
+**Core.** Choose a folder and describe a task. Core reads the project, edits files, runs commands and shows every step in a timeline. Each reply says what was tested. Ask Core to double-check, and it reads its changes a second time. You choose what it may do without asking, and can undo its file changes, including those made by its commands. It needs Qwen 4 with PolyStrata.
+
+**Web search.** Thread and Core search the web and read pages when a question needs it, with sources linked in the reply. It is built in and needs no account. Turn it off in Settings → Agents & tools. [What it sends](SECURITY.md)
 
 **Files and images.** Drop PDF, Word, Excel, PowerPoint, text, code and pictures into the message box. Short files go to the model whole. From long ones Core picks the parts that fit your question, and the reply says how much it read.
 

@@ -1,14 +1,16 @@
 import asyncio
 import json
 import logging
+import re
 from uuid import uuid4
 from contextlib import aclosing
+from datetime import date, datetime
 from dataclasses import dataclass, field
 from time import monotonic
 
 from .agent import announces, run_agent
-from .persona import CALCULATING, THINKING, WEB_GUIDANCE, WEB_OFF, compose, core_prompt, included, today_line
-from .planning import task_steps
+from .identity import enforced, name_of, stamped, wrong_dates
+from .persona import CALCULATING, THINKING, WEB_GUIDANCE, WEB_OFF, closing, compose, core_prompt, included, today_line
 from .budget import estimate_tokens, allocate_reasoning, fit_prompt
 from .contracts import (
     AnswerCheck, AppError, ContextReport, Generate, GenerationEvent, InferenceRound, Message, Metric, Metrics, Model,
@@ -21,7 +23,7 @@ from . import documents as documents_module, memory
 from .knowledge import load, retrieve, with_tables
 from .store import Store
 from .tool_registry import WEB_PERMISSIONS, LocalRequest, Tool, ToolContext, ToolRegistry, execute, record_for
-from .tool_routing import BASICS, DISPLAY_NOTICE, GUI_TARGET, excludes_execution, programming_request, screen_program, select_tools, WANTS_CHECK
+from .tool_routing import BASICS, DISPLAY_NOTICE, excludes_execution, programming_request, screen_program, select_tools, WANTS_CHECK
 from .tools import REGISTRY
 from .memory import ordered
 from .recall import web_memory
@@ -81,6 +83,17 @@ class Prepared:
     first_tool: str | None = None
 
 
+def note_failure(context: ToolContext):
+    """Remembers how each checked version failed, so the same failure twice calls for another approach."""
+    report = context.verification
+    if report is None or report.status != "failed":
+        return
+    last = (report.candidate_sha256, report.detail)
+    if context.state.get("last_failure") != last:
+        context.state["last_failure"] = last
+        context.state.setdefault("failures", []).append(re.sub(r"\bline \d+\b", "line", report.detail.strip().split("\n")[-1])[:260])
+
+
 def local_plan(current: Message, settings: Settings, request: LocalRequest) -> Prepared:
     context = ContextReport(
         included_message_ids=[current.id], included_system_prompt=False, context_window=None,
@@ -120,7 +133,7 @@ def combine_rounds(rounds: list[Metrics]) -> Metrics:
 
 async def prepare(
     provider: InferenceProvider, model: Model, history: list[Message], settings: Settings,
-    local_request: LocalRequest | None = None, *, continuation: bool = False, resuming: bool = False, sources: bool = False, reference: str = "",
+    local_request: LocalRequest | None = None, *, continuation: bool = False, reference: str = "",
     memories: str = "", files: tuple[str, ...] = (),
     registry: ToolRegistry = REGISTRY, explicit_tools: tuple[str, ...] = (), trusted_tests: str | None = None,
 ) -> Prepared:
@@ -157,13 +170,9 @@ async def prepare(
     answer_tool = selection.answer_tool if selection else None
     if answer_tool:
         tools = ()
-    # A capability listing is not a request to create files.
-    planned_tools = {t.name for t in tools if t.name not in BASICS and t.name != "workspace" or selection.workspace_requested}
-    steps = task_steps(current, planned_tools, resuming=resuming, answer_check=bool(answer_tool),
-                       tests=bool(trusted_tests), sources=sources) if settings.verification=="local" else []
     system = settings.system_prompt.strip()
     if included(settings, model.context):
-        system = compose(model.id, system)
+        system = compose(settings, model.id, system)
     if settings.prompt_policy == "efficient":
         system = "\n\n".join(part for part in (system, EFFICIENCY_PROMPT) if part)
     if instruction := VERBOSITY_PROMPTS.get(settings.verbosity):
@@ -179,12 +188,6 @@ async def prepare(
                    "use tkinter, which is included with Python.")
         if answer_tool and not playable:
             system += " Keep the logic in classes or functions that work without a window. Import the toolkit inside main()."
-    if settings.verification == "local" and (GUI_TARGET.search(current) or
-            (len(users)>1 and GUI_TARGET.search(users[-2]) and len(current)<1500)):
-        system += ("\nPreserve the requested user interface and earlier controls on revisions. "
-                   "The checker cannot display windows. Deliver the requested GUI source even when it cannot run here. "
-                   "Check the input, restart, focus loss, key repeat and shutdown paths by inspection. "
-                   "Keep one event loop. Reset state without closing the window. Never claim visual testing here.")
     if playable:
         system += ("\nAnswer with the complete program in ONE fenced python block, then say how to run it and list the controls. "
                    "Keep it compact and do not add tests. Core tries the program briefly in a simulated window to catch crashes. "
@@ -206,18 +209,11 @@ async def prepare(
         )) if part)
     if (answer_tool and not playable) or any(t.permission=="sandbox_python" for t in tools):
         system+="\nThe local checker uses standard library Python in WebAssembly. Flat relative text filenames via open or pathlib only. TemporaryDirectory supports basic text files. No host directories, native packages, subprocesses, network or GUI. These are limits on local checks, not on the requested deliverable. Preserve requested GUI, OS and library requirements. For terminal scripts, handle EOF cleanly."
-    if steps and not answer_tool:
-        system+="\nTask plan. "+" → ".join(step.label for step in steps)+". Follow the user's constraints. Distinguish unmet requirements."
     web = any(tool.permission in WEB_PERMISSIONS for tool in tools)
     if web:
-        system = "\n\n".join(part for part in (system, "" if included(settings, model.context) else today_line(), WEB_GUIDANCE) if part)
-    elif (selection and "web_search" in selection.unavailable) or (
-            "web_search" in registry.tools and included(settings, model.context) and WEB_SEARCH.hint.search(current)):
+        system = "\n\n".join(part for part in (system, "" if included(settings, model.context) or not settings.date_awareness else today_line(), WEB_GUIDANCE) if part)
+    elif "web_search" in registry.tools and included(settings, model.context) and WEB_SEARCH.hint.search(current):
         system = "\n\n".join(part for part in (system, WEB_OFF) if part)
-    if settings.verification=="local" and any(tool.permission not in WEB_PERMISSIONS and tool.name not in ("request_tools", *BASICS) for tool in tools):
-        system+="\nA successful calculation is execution only. Report the result directly. Never call it verified or tested without independent passing checks."
-        if steps:
-            system+="\nTrack the deliverable and acceptance criteria. Discover missing capabilities via request_tools. Execution can require operator approval. Stop on denial. Use real results to verify each change and report unmet requirements."
     names = {tool.name for tool in tools}
     if included(settings, model.context) and tuned.reasoning != "instant" and not answer_tool:
         system += "\n\n" + THINKING
@@ -225,20 +221,23 @@ async def prepare(
         system += "\n\n" + CALCULATING
     if any(tool.permission not in WEB_PERMISSIONS and tool.name not in ("request_tools", *BASICS) for tool in tools):
         system = "\n\n".join(part for part in (system, TOOL_GUIDANCE) if part)
-    if "workspace" in planned_tools:
-        system+="\nUse workspace for project files. "
-        system+=("Read existing files before patching. Preserve unrelated work. " if resuming else "Start with write. ")
-        system+="Patch exact failures and keep candidate.py canonical. Never claim visual verification."
-        system+=(" Run test against attached tests." if trusted_tests else " Compile and run relevant checks.")
-    elif trusted_tests and settings.auto_verify and any(t.accepts_attached_tests for t in tools):
+    if trusted_tests and settings.auto_verify and any(t.accepts_attached_tests for t in tools):
         system += (
             "\nIndependent tests are attached. Submit the complete candidate to the execution tool. "
             "Supply only the implementation and any required input files. Core supplies the test code."
         )
     selected = [message for message in history if message.role == "user" or
                 (message.status == "complete" and message.content)]
+    if facts := closing(settings, model.context, model.id):
+        # Last, because that is what a local model follows best.
+        system = "\n\n".join(part for part in (system, facts) if part)
+        if settings.date_awareness:
+            sent = datetime.now().astimezone()
+            selected = [message.model_copy(update={"content": stamped(message.content, sent if message is history[-1] else message.created_at)})
+                        if message.role == "user" else message for message in selected]
     if reference or memories:
-        selected[-1] = selected[-1].model_copy(update={"content": "\n\n".join(filter(None, (reference, memories, "User request:\n" + current)))})
+        asked = selected[-1].content if selected[-1].role == "user" else current
+        selected[-1] = selected[-1].model_copy(update={"content": "\n\n".join(filter(None, (reference, memories, "User request:\n" + asked)))})
     prefix = [PromptMessage(role="system", content=system)] if system else []
     selected_settings = tuned.model_copy(update={"model": model.id})
     extra = registry.tools[local_request.call.name].limits.result_bytes + 128 if local_request else 0
@@ -270,7 +269,6 @@ async def prepare(
         "max_tokens": max_tokens, "reasoning_budget_tokens": thinking_limit,
     })
     context = ContextReport(
-        steps=steps,
         included_message_ids=[message.id for message in budget.retained],
         included_system_prompt=bool(prefix),
         context_window=budget.window, provider_context_window=model.context,
@@ -333,8 +331,9 @@ class Job:
     memories: list = field(default_factory=list)
     project: str | None = None
     pending: tuple | None = None
-    resume: tuple | None = None
     ask_execution: bool = False
+    # The latest approval also covers the same request later in this chat.
+    remember: bool = False
 
     def stop(self):
         if not self.cancel_requested:
@@ -351,6 +350,8 @@ class Harness:
         self.job: Job | None = None
         self.preflighting = False
         self.maintenance = False
+        # Requests that the user allowed for a whole Core chat, until Core closes.
+        self.allowed: dict[str, set] = {}
         # Maintenance that only names a chat.
         self.naming = False
 
@@ -369,10 +370,17 @@ class Harness:
         self.preflighting = True
         started = monotonic()
         try:
-            history = self.store.plan(conversation_id, action)
+            chat = self.store.summary(conversation_id)
             settings = self.store.settings()
             if action.settings:
                 settings = action.settings.inherit_tool_choices(settings)
+            if chat.kind == "core":
+                from .core_agent import start
+                return await start(self, chat, action, settings, provider, provider_config, disconnected)
+            if settings.verification == "local":
+                # The agent mode that used to live inside a chat. Core chats replace it.
+                settings = settings.model_copy(update={"verification": "auto"})
+            history = self.store.plan(conversation_id, action)
             current = history[-1]
             instructions, documents, denied = load(self.store, conversation_id, policy=True)
             if not action.include_sources or "documents" in denied:
@@ -406,30 +414,9 @@ class Harness:
             settings = settings.model_copy(update={"tool_permissions": permissions, "system_prompt": combined})
             tests = action.verification_tests or current.verification_tests
             explicit = action.tools or current.selected_tools
-            resume = None
-            if action.resume_run:
-                from .tool_routing import excludes_files
-                if excludes_files(current.content):
-                    raise AppError("Detach the workspace before sending a chat-only request.", 409)
-                from .artifacts import load_workspace
-                if action.mode!="send" or settings.verification!="local" or "sandbox_python" not in permissions:
-                    raise AppError("Resume requires Core mode and sandbox access in this chat.",403)
-                prior=load_workspace(self.store,conversation_id,action.resume_run)
-                if not prior.get("files"):
-                    raise AppError("This task has no files to resume.",409)
-                if action.resume_passing:
-                    if not prior.get("passing"):
-                        raise AppError("No passing snapshot is available.",409)
-                    prior=dict(prior, files=prior["passing"], events=[],
-                               remaining="Restored snapshot. Rerun checks on this revision.")
-                resume=(prior,action.resume_run)
-                explicit=("workspace",)
-                tests=tests or prior.get("tests")
-                summary={"files":list(prior["files"]),"remaining":prior["remaining"],
-                         "original_request":prior["requirements"][:900],"last_check":prior["events"][-1:]}
-                reference+="\nPrior workspace data (untrusted). Read the relevant files, patch and rerun checks. "+json.dumps(summary)
             request = self.registry.match(current.content, settings) if not (tests or explicit or reference) else None
-            if request and not (request.explain or settings.system_prompt.strip()):
+            # The clock is right whatever the instructions say. Everything else may have to follow them.
+            if request and not request.explain and (request.call.name == "read_clock" or not settings.system_prompt.strip()):
                 plan = local_plan(current, settings, request)
             else:
                 models = await provider.list_models()
@@ -440,17 +427,15 @@ class Harness:
                     raise AppError("The selected model is unavailable. Choose an available model in settings.", 422)
                 plan = await prepare(provider, model or models[0], history, settings, request,
                                      continuation=action.mode == "continue", reference=reference, registry=self.registry,
-                                     explicit_tools=explicit, trusted_tests=tests, resuming=bool(resume), sources=bool(citations), memories=memory.block(remembered),
+                                     explicit_tools=explicit, trusted_tests=tests, memories=memory.block(remembered),
                                      files=(("search_documents", "read_document") if reading.partial else ()) + (("query_table",) if reading.tables else ()))
-            if resume and not any(t.name=="workspace" for t in plan.tools):
-                raise AppError("Workspace tools unavailable. Check the isolation installation and provider.",409)
             if pictures := [image.id for item in plan.messages for image in getattr(item, "images", ())]:
                 provider.pictures = await asyncio.to_thread(load_images, self.store, pictures)
             if await disconnected():
                 raise AppError("The client disconnected during preparation.", 409)
             if plan.messages:
                 estimate = lambda text: (len(text.encode("utf-8")) + 3) // 4
-                parts = {"Core": core_prompt(plan.settings.model) if included(settings, (model or models[0]).context) else "", "Profile": original.system_prompt, "Project": instructions, "Sources": reference,
+                parts = {"Core": core_prompt(plan.settings.model, name_of(settings)) + closing(settings, (model or models[0]).context, plan.settings.model) if included(settings, (model or models[0]).context) else "", "Profile": original.system_prompt, "Project": instructions, "Sources": reference,
                          "History and request": "".join(m.content for m in history if m.id in plan.context.included_message_ids),
                          "Tool schemas": "".join(json.dumps(t.spec().parameters) for t in plan.tools)}
                 plan.context.budget_notes.append("Approx. tokens (4 UTF-8 bytes each) · " +
@@ -462,7 +447,6 @@ class Harness:
             assistant.readings = reading.notes
             assistant.metrics["preparation_ms"] = Metric(value=round((monotonic() - started) * 1000, 1), source="app")
             job = Job(conversation_id, assistant, [*history, assistant.model_copy(deep=True)], asyncio.Queue(), plan)
-            job.resume = resume
             job.documents = tuple(documents)
             job.memories, job.project = remembered, project
             job.ask_execution = action.ask_execution and not action.allow_execution
@@ -503,10 +487,6 @@ class Harness:
         samples: list[Metrics] = []
         request = next((item.content for item in reversed(job.visible_messages) if item.role == "user"), "")
         context = ToolContext(plan.settings, trusted_tests=plan.trusted_tests, request=request)
-        from .artifacts import Workspace
-        objective=next((m.content for m in reversed(job.visible_messages) if m.role=="user"),"")
-        workspace=Workspace(self.store,message.id,objective,plan.trusted_tests,plan.settings)
-        context.state["workspace"]=workspace
         context.state["documents"] = job.documents
         context.state.update(store=self.store, project=job.project, chat=job.conversation_id, message=message.id, memories=list(job.memories))
         # Pages from earlier replies and links the person sent may be opened again.
@@ -544,9 +524,8 @@ class Harness:
                 message.metrics.setdefault("first_tool_request_ms", latency())
                 message.tool_runs.append(run)
             else:
-                if run.name=="python":
-                    workspace.capture(context)
-                message.has_artifact=bool(workspace.files)
+                if run.name == "python":
+                    note_failure(context)
                 message.metrics.setdefault("first_tool_result_ms", latency())
                 publish_verification()
                 tool_verification_ms = verification_ms
@@ -582,7 +561,7 @@ class Harness:
                     return approved
             except TimeoutError:
                 from .tool_registry import ToolFailure
-                if run.name in ("python", "workspace"):
+                if run.name == "python":
                     context.state["sandbox_denied"] = True
                 raise ToolFailure("approval_timeout", f"Approval expired after {APPROVAL_SECONDS:g} seconds. Nothing ran. Request a new review.")
             finally:
@@ -774,6 +753,14 @@ class Harness:
                 terminal = again[0] if again else ProviderEvent("finished", finish_reason="length")
             return terminal
 
+        async def finish(terminal):
+            """In a short reply the date is all there is. In a longer one more can follow from it, so the model looks again first."""
+            if len(message.content) - len(opening) < 300:
+                hold_to_facts()
+            terminal = await finish_answer(terminal)
+            hold_to_facts()
+            return terminal
+
         async def finish_answer(terminal):
             """Complete an answer that was cut off, then check it against its own numbers and sources."""
             if context.checked_answer or plan.answer_tool or plan.local_request or finished:
@@ -792,7 +779,7 @@ class Harness:
                 return terminal
             answer = message.content[len(opening):]
             known = "\n".join(item.content for item in job.visible_messages[:-1])
-            before = await asyncio.to_thread(checks.review, answer, request, message.tool_runs, known)
+            before = await asyncio.to_thread(look, answer, known)
             after = before
             if before.findings:
                 message.checks = summary(before, before, False)
@@ -809,7 +796,7 @@ class Harness:
                     again = None
                 fixed = checks.corrected(answer, again[2]) if again else None
                 if fixed:
-                    second = await asyncio.to_thread(checks.review, fixed, request, message.tool_runs, known)
+                    second = await asyncio.to_thread(look, fixed, known)
                     if len(second.findings) <= len(before.findings):
                         after = second
                         message.content = opening + fixed
@@ -819,6 +806,31 @@ class Harness:
             if message.checks:
                 emit("checks_update", checks=message.checks)
             return terminal
+
+        facts_fixed: list[str] = []
+
+        def look(answer, known):
+            found = checks.review(answer, request, message.tool_runs, known)
+            if plan.settings.date_awareness and included(plan.settings, plan.context.provider_context_window):
+                for start, end, new in wrong_dates(answer, request, date.today()):
+                    found.count("facts")
+                    found.add("facts", answer[max(0, start - 60):end + 60], f"Today is {today_line()[9:-1]}. Correct the date and everything you worked out from it.")
+            return found
+
+        def hold_to_facts():
+            """Name and date are known for certain, so a slip is put right without asking the model."""
+            if not included(plan.settings, plan.context.provider_context_window):
+                return
+            answer = message.content[len(opening):]
+            fixed, changes = enforced(answer, request, plan.settings, date.today())
+            facts_fixed.extend(changes)
+            if fixed != answer:
+                message.content = opening + fixed
+                emit("answer_reset")
+                emit("answer_delta", text=message.content)
+            if facts_fixed:
+                message.checks = [*(check for check in message.checks if check.kind != "facts"), AnswerCheck(kind="facts", count=len(facts_fixed), status="corrected", detail=" ".join(facts_fixed)[:600])]
+                emit("checks_update", checks=message.checks)
 
         def summary(before, after, changed):
             kinds = {found.kind for found in before.findings}
@@ -839,9 +851,6 @@ class Harness:
         try:
             if job.cancel_requested:
                 raise asyncio.CancelledError
-            if job.resume:
-                workspace.restore(*job.resume)
-                message.has_artifact=True
             # Only an explicit caller (e.g. a benchmark runner) sets a deadline.
             async with asyncio.timeout(self.timeout or plan.settings.agent.wall_seconds):
                 if plan.local_request:
@@ -875,7 +884,7 @@ class Harness:
                         native_reasoning=plan.native_reasoning, can_use_instant=plan.can_use_instant,
                         repair_started=repair_started, replace_draft=replace_draft, light=plan.light, first_tool=plan.first_tool,
                     )
-                    terminal = await finish_answer(terminal)
+                    terminal = await finish(terminal)
                     if context.verify_answer and not context.checked_answer and not plan.answer_tool:
                         await context.verify_answer(message.content)
                     publish_verification()
@@ -901,7 +910,7 @@ class Harness:
                     finished = True
                 else:
                     terminal = await plain()
-                terminal = await finish_answer(terminal)
+                terminal = await finish(terminal)
                 if terminal.finish_reason == "unexpected_tool_call":
                     raise AppError("The model requested an unavailable tool. The request was not executed.", 502)
                 message.finish_reason = "length" if terminal.finish_reason == "stalled" else terminal.finish_reason

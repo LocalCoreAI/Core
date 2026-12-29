@@ -51,7 +51,12 @@ class Settings(Contract):
     output: Literal["auto", "fixed"] = "auto"
     context_window: Annotated[int, Field(ge=256, le=1048576)] | None = None
     system_prompt: Annotated[str, StringConstraints(max_length=16000)] = ""
+    # Core's own system prompt. Off means none of the four below reach the model either.
     core_prompt: bool = True
+    assistant_name: Annotated[str, StringConstraints(max_length=40, pattern=r"^[^\r\n\[\]{}<>]*$")] = ""     # Empty is Core.
+    user_name: Annotated[str, StringConstraints(max_length=40)] = ""
+    date_awareness: bool = True
+    personality: Literal["default", "friendly", "professional", "direct", "playful"] = "default"
     reasoning: ReasoningMode = "default"
     prompt_policy: Literal["default", "efficient"] = "default"
     verbosity: Literal["auto", "concise", "balanced", "detailed"] = "auto"
@@ -61,9 +66,11 @@ class Settings(Contract):
     speed_disabled: tuple[SpeedComponent, ...] = Field(default=(), max_length=5)
     verification: Verification = "auto"
     agent: AgentLimits = Field(default_factory=AgentLimits)
-    tool_permissions: tuple[Annotated[str, StringConstraints(pattern=r"^[a-z0-9_]{1,40}$")], ...] = Field(default=("sandbox_python",), max_length=12)
+    tool_permissions: tuple[Annotated[str, StringConstraints(pattern=r"^[a-z0-9_]{1,40}$")], ...] = Field(default=("sandbox_python", "web_search", "web_read"), max_length=12)
     # "auto" lets searches and their results open without a question. Other addresses still ask.
-    web_approval: Literal["ask", "auto"] = "ask"
+    web_approval: Literal["ask", "auto"] = "auto"
+    # Tokens a Core chat may hold before it is summarized. None picks a size from the loaded context.
+    core_context: Annotated[int, Field(ge=8192, le=1048576)] | None = None
     # "auto" lets Core save lasting facts by itself, "ask" saves only what the user asks it to, "off" uses no memories.
     memory: Literal["auto", "ask", "off"] = "auto"
     auto_verify: bool = True
@@ -89,7 +96,8 @@ class Settings(Contract):
         # Older clients and one-turn sampler overrides can omit permission fields.
         return self.model_copy(update={
             key: getattr(saved, key)
-            for key in ("verification", "auto_verify", "tool_permissions", "web_approval", "agent")
+            for key in ("verification", "auto_verify", "tool_permissions", "web_approval", "agent", "core_context",
+                        "assistant_name", "user_name", "date_awareness", "personality")
             if key not in self.model_fields_set
         })
 
@@ -229,8 +237,6 @@ class ConversationTitle(Contract):
 
 
 class Generate(Contract):
-    resume_passing: bool = False
-    resume_run: UUID | None = None
     ask_execution: bool = False
     allow_execution: bool = False
     include_sources: bool = True
@@ -247,8 +253,6 @@ class Generate(Contract):
     def validate_action(self):
         if self.verification_tests is not None and not self.verification_tests.strip():
             raise ValueError("Supply test source or omit the checks.")
-        if self.resume_passing and not self.resume_run:
-            raise ValueError("Choose a task to restore.")
         if (self.images or self.files) and self.mode not in ("send", "edit"):
             raise ValueError("Attachments belong to a new or edited message.")
         if self.mode in ("regenerate", "continue"):
@@ -286,7 +290,7 @@ class VerificationReport(Contract):
 
 class AnswerCheck(Contract):
     """One kind of automatic check on a finished answer. Present only when it really ran."""
-    kind: Literal["arithmetic", "conclusions", "sources", "setup"]
+    kind: Literal["arithmetic", "conclusions", "sources", "setup", "facts"]
     status: Literal["passed", "corrected", "open"]
     count: int
     detail: str = ""
@@ -313,6 +317,30 @@ class ToolRun(Contract):
     error_code: str | None = None
     presentation: str | None = None
     activity: str | None = None
+
+
+class TestCount(Contract):
+    """The latest test run of a Core request. `stale` means that code changed afterwards."""
+    __test__ = False
+    command: str
+    passed: int | None = None
+    failed: int | None = None
+    ok: bool
+    stale: bool = False
+
+
+class WorkReport(Contract):
+    """How far a Core request is and what supports its result. Everything here comes from steps that ran."""
+    objective: str = ""
+    stage: Literal["working", "checking", "fixing", "done"] = "working"
+    # none: nothing to check. unchecked: code changed after the last check. ran: it ran. own_tests: tests by the author passed.
+    # reviewed: that, and a second reading found nothing. failed: tests fail or a file cannot be used.
+    verification: Literal["none", "unchecked", "ran", "own_tests", "reviewed", "failed"] = "none"
+    detail: str = ""
+    tests: TestCount | None = None
+    points: list[str] = Field(default_factory=list)     # what the second reading suspected
+    recovered: int = 0
+    limits: list[str] = Field(default_factory=list)
 
 
 class PolicyReport(Contract):
@@ -368,6 +396,8 @@ class ContextReport(Contract):
 
 class Message(Contract):
     has_artifact: bool = False
+    # A Core reply changed files, and their originals are kept for a while.
+    has_changes: bool = False
     id: str
     role: Literal["user", "assistant"]
     content: str
@@ -389,10 +419,30 @@ class Message(Contract):
     verification_report: VerificationReport | None = None
     checks: list[AnswerCheck] = Field(default_factory=list)
     updates: list[ProgressNote] = Field(default_factory=list)
+    work: WorkReport | None = None
     inference_rounds: list[InferenceRound] = Field(default_factory=list)
 
 
+Space = Literal["thread", "core"]
+# "ask" confirms every change, "edit" allows file changes inside the folder, "full" does not ask, "read" changes nothing.
+Access = Literal["read", "ask", "edit", "full"]
+
+
+class NewConversation(Contract):
+    kind: Space = "thread"
+    folder: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
+    access: Access = "edit"
+
+
+class CoreChange(Contract):
+    folder: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)] | None = None
+    access: Access | None = None
+
+
 class Conversation(Contract):
+    kind: Space = "thread"
+    folder: str | None = None
+    access: Access = "edit"
     project_id: str | None = None
     archived: bool = False
     id: str
@@ -409,7 +459,7 @@ class GenerationEvent(Contract):
     version: Literal[2] = 2
     type: Literal[
         "generation_started", "reasoning_delta", "answer_delta", "answer_reset", "metrics_update",
-        "tool_update", "verification_update", "progress", "checks_update", "generation_finished", "generation_cancelled", "generation_error",
+        "tool_update", "verification_update", "progress", "checks_update", "work_update", "generation_finished", "generation_cancelled", "generation_error",
     ]
     generation_id: str
     text: str | None = None
@@ -421,6 +471,7 @@ class GenerationEvent(Contract):
     verification_report: VerificationReport | None = None
     checks: list[AnswerCheck] | None = None
     updates: list[ProgressNote] | None = None
+    work: WorkReport | None = None
 
 
 class AppError(Exception):

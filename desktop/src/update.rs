@@ -369,7 +369,8 @@ pub fn launch_pending() {
     let mut target = std::ffi::OsString::from("/DIR=");
     target.push(home);
     let _ = std::process::Command::new(setup)
-        .args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1"])
+        // Plain /SILENT still shows a progress window.
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RELAUNCH=1"])
         .arg(target)
         .current_dir(std::env::temp_dir())
         .spawn();

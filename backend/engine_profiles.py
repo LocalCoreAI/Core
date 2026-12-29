@@ -37,9 +37,34 @@ def storage_flags(tokens: int) -> list[str]:
     return ["--basinkv", "--basinkv-index", "sphere", "--basinkv-kv-quant", "wht_int4"]
 
 
+def tuned(profile: dict) -> dict:
+    """The profile with settings that keep the engine fast in long tasks. Installed files stay as they are, Core starts from a copy.
+
+    Two things made it write 40 instead of 100 to 140 tokens per second on a 16 GB Radeon under Windows. The block cache
+    slows every token from about 3,000 tokens of prompt on. And as a chat grows, Windows moves about 2 GB of the engine to
+    system RAM and never brings it back. With the pool the engine claims its memory once, with the same reserve, and
+    divides it itself. Neither changes stored values. Settings made by hand and sizes above 256K are left alone.
+    """
+    args = profile.get("args")
+    try:
+        tokens = int(args[args.index("--max-context") + 1])
+        extra = [str(arg) for arg in args]
+        custom = tokens > 256 * 1024 or profile.get("backend") != "hip" or any(
+            arg in ("--kv-whole", "--basinkv", "--kv-resident", "--layer-split") or (arg.startswith("--kv-block-") and arg != "--kv-block-cache") for arg in extra)
+        if "--kv-block-cache" in extra:
+            after = extra[extra.index("--kv-block-cache") + 1:][:1]
+            custom |= bool(after) and not after[0].startswith("--")
+    except (AttributeError, TypeError, ValueError, IndexError):
+        return profile
+    if custom:
+        return profile
+    changed = [arg for arg in args if arg not in ("--kv-block-cache", "--vram-pool")] + ["--vram-pool"]
+    return profile if changed == args else {**profile, "args": changed}
+
+
 def ram_mib(args: list[str], tokens: int) -> int | None:
     """System RAM reserved for the cache, from measured 400K loads on Windows HIP."""
-    if "--kv-block-cache" in args and "q8_0" in args:
+    if "q8_0" in args and tokens > FALLBACK_CONTEXT:
         return round(tokens * 11.7 / 1024)
     if "--basinkv" in args and "wht_int4" in args:
         return round(tokens * 5.8 / 1024)

@@ -14,7 +14,7 @@ use crate::{
     app::{CoreApp, Message, SETTINGS_BODY, TokenLimit},
     assist::{DEFAULT_DEVICE, Dictation, Remember},
     domain::{
-        ContextPolicy, Effort, EngineContext, MemoryMode, Optimization, Settings, Verbosity,
+        ContextPolicy, Effort, EngineContext, MemoryMode, Optimization, Personality, Settings, Verbosity,
         Verification,
     },
     update::State,
@@ -37,7 +37,7 @@ const SECTIONS: [(&str, &str, &str, &str); 10] = [
         "Profile",
         "\u{e77b}",
         "Your name, how Core talks to you, and what you have used.",
-        "personalization core personality system prompt custom instructions display name neutral greeting verbosity length",
+        "personalization core personality assistant name date time tone system prompt custom instructions display name neutral greeting verbosity length",
     ),
     (
         "Models",
@@ -49,7 +49,7 @@ const SECTIONS: [(&str, &str, &str, &str); 10] = [
         "Agents & tools",
         "\u{e90f}",
         "What Core may do on its own, and what needs your approval.",
-        "python permissions verification mcp web search specialist",
+        "python permissions verification mcp web search specialist core access folder context commands files",
     ),
     (
         "Projects & memory",
@@ -752,6 +752,59 @@ fn profile<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a
     .spacing(8)
     .align_y(Alignment::Center);
     let count = app.instructions_editor.text().chars().count();
+    let on = settings.core_prompt;
+    let mut facts = vec![kit.switch(
+        "Core system prompt",
+        "Tells the model who it is, how to answer and what it can do here. Off sends only your own instructions.",
+        on,
+        kit.live.then_some(Message::ToggleCorePrompt),
+    )];
+    if on {
+        let changed = app
+            .assistant_name
+            .as_ref()
+            .is_some_and(|name| name.trim() != settings.assistant_name);
+        let save = (kit.live && changed).then_some(Message::SaveAssistantName);
+        let called = row![
+            input(
+                skin,
+                "Core",
+                app.assistant_name
+                    .as_deref()
+                    .unwrap_or(&settings.assistant_name)
+            )
+            .on_input(Message::AssistantName)
+            .on_submit_maybe(save.clone())
+            .size(14)
+            .width(if kit.roomy { 210.into() } else { Fill }),
+            kit.button(
+                "Save name",
+                save,
+                if changed { Tone::Strong } else { Tone::Soft }
+            )
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        facts.extend([
+            kit.wide("Assistant name", "What it calls itself.", called),
+            kit.below(
+                "Personality",
+                settings.personality.about(),
+                kit.track(
+                    &Personality::ALL,
+                    settings.personality,
+                    kit.live,
+                    Message::PickPersonality,
+                ),
+            ),
+            kit.switch(
+                "Date and time",
+                "Gives the model today’s date and the time of each message, and corrects a reply that names another day as today.",
+                settings.date_awareness,
+                kit.live.then_some(Message::ToggleDate),
+            ),
+        ]);
+    }
     vec![
         kit.group(
             "Usage",
@@ -789,18 +842,12 @@ fn profile<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a
         kit.group(
             "Personalization",
             [
-                kit.wide("Name", "Shown in greetings and on this page.", name),
+                kit.wide("Name", "Shown in greetings. With the system prompt on, the model knows it too.", name),
                 kit.switch(
                     "Neutral greeting",
                     "Leave your name and the time of day out of the greeting.",
                     app.neutral(),
                     Some(Message::Neutral),
-                ),
-                kit.switch(
-                    "Core personality",
-                    "Tells the model it is Core, how to answer, what it can do here and today’s date. Your instructions come after it.",
-                    settings.core_prompt,
-                    kit.live.then_some(Message::ToggleCorePrompt),
                 ),
                 kit.wide(
                     "Answer length",
@@ -809,6 +856,7 @@ fn profile<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a
                 ),
             ],
         ),
+        kit.group("System prompt", facts),
         kit.group(
             "Custom instructions",
             [padded(
@@ -1072,30 +1120,51 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
 fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
     let skin = kit.skin;
     let tools = settings.verification != Verification::Off;
-    let mode = column![
+    let mode = kit.switch(
+        "Tools in Thread",
+        "Thread looks things up, calculates and tests code when a question needs it. It never changes your files. Without tools it only talks.",
+        tools,
+        kit.live.then_some(Message::PickVerification(if tools {
+            Verification::Off
+        } else {
+            Verification::Auto
+        })),
+    );
+    let access = app.access();
+    let core = column![
         kit.wide(
-            "Chat mode",
-            "The same switch as Thread and Core in the message box. It decides which tools Qwen gets.",
+            "What Core may do",
+            if app.in_core() && app.selected.is_some() {
+                "For the Core chat that is open now."
+            } else {
+                "For new Core chats. Each chat keeps its own choice."
+            },
             kit.track(
-                &Verification::ALL,
-                settings.verification,
-                kit.live,
-                Message::PickVerification
+                &crate::domain::Access::ALL,
+                access,
+                kit.live && (app.in_core() || app.selected.is_none()),
+                |access| Message::Core(crate::space::Act::Access(access))
             )
         ),
-        under(kit.swap(
-            settings.verification,
-            match settings.verification {
-                Verification::Auto => "Thread: Qwen gets only the tools that fit each message. Ordinary chat gets none, except Web while it is on.",
-                Verification::Local => "Core: Qwen plans the task, can ask for any tool allowed below, and reports what its checks found.",
-                Verification::Off => "Direct: Qwen gets no tools, whatever is allowed below.",
-            }
-        ))
+        under(kit.swap(access, access.about())),
+        kit.row(
+            "Context size",
+            "When a Core chat grows past this, old results are cleared and earlier work becomes a summary.",
+            pick_list(
+                crate::space::Budget::choices(app.model().and_then(|m| m.context).unwrap_or(32768)),
+                Some(crate::space::Budget(settings.core_context)),
+                |budget| Message::Core(crate::space::Act::Budget(budget))
+            )
+            .text_size(14)
+            .padding(8)
+            .style(super::field_style)
+            .menu_style(super::menu_surface)
+        ),
     ];
     let checks = column![
         kit.switch(
             "Automatic code checks",
-            "Run the code Core writes and repair what fails.",
+            "Run the code in a Thread reply and repair what fails.",
             settings.auto_verify,
             kit.live.then_some(Message::ToggleAutoVerify),
         ),
@@ -1220,12 +1289,11 @@ fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
             if app.web_blocked() {
                 "This project blocks web access."
             } else {
-                "Let Qwen search and open pages when a question needs it. The same switch as Web in the message box."
+                "Thread and Core search the web when a question needs it. The search words go to DuckDuckGo, and pages load from your connection."
             },
             on,
             (kit.live && !app.web_blocked()).then_some(Message::Web),
         ),
-        kit.fold(app.web_ask && !on, under(super::web_question(app, skin))),
         kit.fold(
             on,
             column![
@@ -1243,13 +1311,14 @@ fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
         )
     ];
     vec![
-        kit.card([mode.into()]),
         kit.group("Web", [web.into()]),
+        kit.group("Core", [core.into()]),
+        kit.group("Thread", [mode]),
         kit.fold(
             tools,
             column![
                 kit.group("Code", [checks.into()]),
-                (!rows.is_empty()).then(|| kit.group("Tools allowed in Thread and Core", rows))
+                (!rows.is_empty()).then(|| kit.group("Tools allowed in Thread", rows))
             ]
             .spacing(26),
         ),

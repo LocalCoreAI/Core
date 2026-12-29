@@ -9,8 +9,11 @@ use iced::{
     },
 };
 
+mod answer;
 mod assist;
 mod controls;
+mod core;
+mod details;
 mod pictures;
 mod settings;
 use crate::update::State;
@@ -443,7 +446,7 @@ pub fn render(app: &CoreApp) -> Element<'_, Message> {
                 ]
                 .align_y(Alignment::Center),
                 text(run.display_name.as_deref().unwrap_or(&run.name)).font(semibold()),
-                subtitle(approval_scope(run), skin),
+                subtitle(approval_scope(app, run), skin),
                 scrollable(
                     container(
                         text(
@@ -520,9 +523,9 @@ pub fn render(app: &CoreApp) -> Element<'_, Message> {
                 app.title()
             } else {
                 if app.network_live == "offline" {
-                    "Local workspace · Offline"
+                    "Offline"
                 } else {
-                    "Local workspace"
+                    if app.in_core() { "Core" } else { "Thread" }
                 }
             },
             skin
@@ -757,18 +760,33 @@ fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column
     };
     let mut any = false;
     let today = crate::day::today();
+    // Core lists chats by folder, because that is where the work is.
+    let mut folders: Vec<&str> = Vec::new();
+    for chat in app.conversations.iter().filter(|c| app.in_core() && app.listed(c)) {
+        let folder = chat.folder.as_deref().unwrap_or_default();
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
     for pinned in [true, false] {
         let mut group = String::new();
-        for item in app.conversations.iter().filter(|c| {
+        let mut rows: Vec<_> = app.conversations.iter().filter(|c| {
             c.archived == (dialog && app.archived)
-                && c.project_id == app.project.as_ref().map(|p| p.id)
+                && app.listed(c)
                 && app.is_favorite(c.id) == pinned
                 && (query.is_empty()
                     || c.title.to_lowercase().contains(&query)
                     || app.hits.contains_key(&c.id))
-        }) {
+        })
+        .collect();
+        if app.in_core() && !pinned {
+            rows.sort_by_key(|c| folders.iter().position(|f| *f == c.folder.as_deref().unwrap_or_default()));
+        }
+        for item in rows {
             let date = if pinned {
                 "Pinned".into()
+            } else if app.in_core() {
+                item.folder.as_deref().map_or("No folder", core::folder_name).to_owned()
             } else {
                 crate::day::heading(&item.updated_at, today).unwrap_or_else(|| "Recents".into())
             };
@@ -839,6 +857,8 @@ fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column
                     if app.connected() {
                         if dialog && app.archived {
                             "No archived chats"
+                        } else if app.in_core() {
+                            "No Core chats yet"
                         } else {
                             "No chats yet"
                         }
@@ -1053,8 +1073,33 @@ fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let available = app.connected() && !app.busy() && !app.switching();
     let history = history_list(app, skin, false);
     let top = row![
-        container(text("Chats").size(18).font(semibold())).padding([0, 11]),
-        Space::new().width(Fill),
+        container(
+            Choice::track(
+                crate::domain::Space::ALL
+                    .iter()
+                    .map(|space| {
+                        let (code, about) = match space {
+                            crate::domain::Space::Thread => ("\u{e8bd}", "Talk, ask and search the web  ·  Ctrl+1"),
+                            crate::domain::Space::Core => ("\u{e756}", "Work on files and run commands  ·  Ctrl+2"),
+                        };
+                        hint(
+                            row![icon(code, 14.), text(space.to_string()).size(14.5)]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                            about,
+                        )
+                    })
+                    .collect(),
+                Some(app.in_core().into()),
+                skin,
+                app.reduced(),
+            )
+            .height(34.)
+            .on_pick(available && !app.saving, |i| {
+                Message::Core(crate::space::Act::Go(crate::domain::Space::ALL[i]))
+            })
+        )
+        .width(Fill),
         control(
             "\u{e700}",
             "Close sidebar  ·  Ctrl+B",
@@ -1136,6 +1181,9 @@ fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             Some(Message::Palette),
             false
         ),
+    ]
+    .spacing(3);
+    let thread = column![
         container(subtitle("Workspace", skin).font(semibold())).padding([8, 12]),
         nav(
             skin,
@@ -1165,10 +1213,12 @@ fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             app.projects_open
         ),
         projects,
-        Space::new().height(5),
-        history,
     ]
     .spacing(3);
+    let links = links
+        .push((!app.in_core()).then_some(thread))
+        .push(Space::new().height(5))
+        .push(history);
     container(
         column![
             top,
@@ -1951,17 +2001,11 @@ fn core_mark(skin: Skin, scale: f32, progress: f32) -> Element<'static, Message>
 }
 
 fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
-    let agent = app
-        .settings
-        .as_ref()
-        .is_some_and(|s| s.verification == Verification::Local);
     let has_file = app.include_sources && app.sources.iter().any(|d| d.kind == "file");
     let intro = text(if app.busy() {
         "Preparing your request…".to_string()
     } else if has_file {
         "What would you like to find?".to_owned()
-    } else if agent {
-        "What should we build?".to_owned()
     } else if app.neutral() {
         "How can I help?".to_owned()
     } else if let Some(project) = &app.project {
@@ -2017,17 +2061,6 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 "Compare the attached files and highlight differences in ",
             ),
         ]
-    } else if agent && app.suggestions == 0 {
-        [
-            ("", "Build", "Build a Python script that "),
-            ("", "Test", "Run tests in the workspace for "),
-            (
-                "",
-                "Review",
-                "Review this design for risks and trade-offs:\n",
-            ),
-            ("", "Plan", "Make a step-by-step implementation plan for "),
-        ]
     } else {
         PROMPTS[app.suggestions]
     };
@@ -2066,14 +2099,21 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     } else {
         app.entrance.interpolate(0., 1., app.now)
     };
+    let agent = app.in_core() && !app.busy();
     let stage = column![
-        (!compact).then(|| container(core_mark(skin, 1.12, progress))
+        (!compact && !agent).then(|| container(core_mark(skin, 1.12, progress))
             .center_x(Fill)
             .center_y(42)),
-        (!expanded).then(|| container(intro).padding([0, 20])),
+        (!expanded).then(|| if agent {
+            container(core::welcome(app, compact, progress, skin)).padding([0, 20])
+        } else {
+            container(intro).padding([0, 20])
+        }),
         composer(app, skin, false),
         (!compact).then(|| {
-            if empty {
+            if agent && (empty || app.folder().is_none()) {
+                container(core::ideas(app, skin))
+            } else if empty {
                 container(suggestions.wrap())
                     .center_x(Fill)
                     .padding([0, 12])
@@ -2161,7 +2201,8 @@ fn transcript(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         .skip(start)
         .take(if found.is_some() { 12 } else { usize::MAX })
     {
-        timeline = timeline.push(turn(
+        let draw = if app.in_core() { core::turn } else { turn };
+        timeline = timeline.push(draw(
             app,
             entry,
             index + 1 == app.transcript.len(),
@@ -2247,272 +2288,44 @@ fn turn<'a>(
     }
     let running = answer.status == Status::Running;
     let looked_up = answer.tool_runs.iter().any(web_run);
-    let only_web = looked_up && answer.tool_runs.iter().all(web_run);
-    let mut content = column![].spacing(10).width(Fill);
-    if let Some(ctx) = answer.context.as_ref().filter(|ctx| !ctx.steps.is_empty()) {
-        let open = app.plans.contains(&answer.id);
-        let toggle = action(
-            if open {
-                "Hide plan".to_string()
-            } else {
-                format!("Task plan   ·   {} steps", ctx.steps.len())
-            },
-            Some(Message::Plan(answer.id)),
-            skin,
-            ButtonLook::Quiet,
-        );
-        let mut plan = column![toggle].spacing(6);
-        if open {
-            for (i, step) in ctx.steps.iter().enumerate() {
-                let ran = |ops: &[&str]| {
-                    answer.tool_runs.iter().any(|run| {
-                        run.name == "workspace"
-                            && run.ok
-                            && run
-                                .inputs
-                                .as_ref()
-                                .and_then(|v| v.get("operation")?.as_str())
-                                .is_some_and(|op| ops.contains(&op))
-                    })
-                };
-                let observed = match step.kind.as_str() {
-                    "source" => "Included",
-                    "inspect" if ran(&["read", "search"]) => "Read",
-                    "edit" if ran(&["write", "patch"]) => "Changed",
-                    "draft"
-                        if answer.tool_runs.iter().any(|r| {
-                            r.name == "python"
-                                && r.inputs.as_ref().and_then(|v| v.get("code")).is_some()
-                        }) =>
-                    {
-                        "Code proposed"
-                    }
-                    "draft"
-                        if answer
-                            .verification_report
-                            .as_ref()
-                            .is_some_and(|v| v.candidate.is_some()) =>
-                    {
-                        "Captured"
-                    }
-                    "check" => match answer.verification_report.as_ref() {
-                        Some(v) if v.status == "verified" => "Tests passed",
-                        Some(v) if v.status == "failed" => "Failed",
-                        Some(v) if v.status == "partially_verified" => "Partial",
-                        _ if answer.tool_runs.iter().any(|r| r.approval.is_some()) => {
-                            "Awaiting approval"
-                        }
-                        _ if answer
-                            .tool_runs
-                            .last()
-                            .is_some_and(|r| r.error_code.as_deref() == Some("denied")) =>
-                        {
-                            "Declined"
-                        }
-                        Some(v) if matches!(v.method.as_str(), "compile" | "lint") => "Syntax only",
-                        _ if running => "Pending",
-                        _ => "Unchecked",
-                    },
-                    "answer"
-                        if answer.status == Status::Complete
-                            && !answer.content.is_empty()
-                            && answer.finish_reason.as_deref() != Some("length") =>
-                    {
-                        "Answered"
-                    }
-                    _ if running => "Pending",
-                    _ => "Unconfirmed",
-                };
-                plan = plan.push(
-                    row![
-                        text(format!("{}.  {}", i + 1, step.label))
-                            .size(14)
-                            .width(Fill),
-                        text(observed).size(14).color(match observed {
-                            "Tests passed" => skin.good,
-                            "Failed" => skin.bad,
-                            _ => skin.muted,
-                        })
-                    ]
-                    .spacing(10),
-                );
-            }
-        }
-        content = content.push(if open {
-            container(plan)
-                .width(Fill)
-                .padding(12)
-                .style(move |_| panel(skin, skin.panel, 10.))
-        } else {
-            container(plan)
-        });
-    }
+    let mut content = column![].spacing(12).width(Fill);
     if running {
-        content = content.push(
-            row![
-                dots(app, skin),
-                subtitle(
-                    if answer.tool_runs.iter().any(|t| t.approval.is_some()) {
-                        "Waiting for your approval".to_owned()
-                    } else if let Some(doing) = web_status(&answer.tool_runs) {
-                        doing
-                    } else if !answer.content.is_empty() {
-                        "Responding".to_owned()
-                    } else if answer.reasoning.is_empty()
-                        && app.latest_prompt().is_some_and(|p| !p.images.is_empty())
-                    {
-                        "Looking at the image".to_owned()
-                    } else if answer.reasoning.is_empty() {
-                        "Starting".to_owned()
-                    } else {
-                        "Thinking".to_owned()
-                    },
-                    skin
-                )
-            ]
-            .spacing(9)
-            .align_y(Alignment::Center),
-        );
-    }
-    if !running && !answer.reasoning.is_empty() {
-        let open = app.reasoning_open.contains(&answer.id);
-        let toggle = action(
-            if open {
-                "Hide reasoning"
-            } else {
-                "Show reasoning"
-            },
-            Some(Message::ToggleReasoning(answer.id)),
-            skin,
-            ButtonLook::Line,
-        )
-        .padding([3, 8]);
-        if open {
-            let mut sections = column![toggle].spacing(4).width(Fill);
-            let reason = render_text(app, entry, true, skin);
-            sections = sections.push(container(reason).padding([2, 10]).width(Fill));
-            if !running {
-                sections = sections.push(
-                    row![
-                        action(
-                            "Copy reasoning",
-                            Some(Message::Copy(answer.id, true)),
-                            skin,
-                            ButtonLook::Quiet
-                        ),
-                        action(
-                            "Select reasoning",
-                            Some(Message::Select(answer.id, true)),
-                            skin,
-                            ButtonLook::Quiet
-                        ),
-                    ]
-                    .spacing(3),
-                );
-            }
-            content = content.push(
-                container(sections)
-                    .padding(5)
-                    .width(Fill)
-                    .style(move |_| panel(skin, skin.surface, 8.0)),
-            );
-        } else {
-            content = content.push(toggle);
+        content = content.push(working(app, answer, skin));
+        if answer.content.is_empty()
+            && let Some(notes) = assist::updates(answer, skin)
+        {
+            content = content.push(notes);
         }
-    }
-    if let Some(notes) = assist::updates(answer, skin) {
-        content = content.push(notes);
     }
     if !answer.content.is_empty() {
         content = content.push(render_text(app, entry, false, skin));
-    } else if running && looked_up {
-        // The status line above already says what is happening.
-    } else if running && answer.metrics.contains_key("tool_calls") {
-        content = content.push(subtitle("Preparing the answer with the tool result…", skin));
     } else if answer.status == Status::Complete && answer.finish_reason.as_deref() != Some("length")
     {
         content = content.push(subtitle("The model returned no visible answer.", skin));
     }
-    if !running && looked_up {
-        let links = cited(&answer.content);
-        if !links.is_empty() {
-            let mut chips = row![subtitle("Sources", skin)]
-                .spacing(8)
-                .align_y(Alignment::Center);
-            for link in links {
-                chips = chips.push(hint(
-                    Press::new(
-                        text(site(link)).size(14),
-                        Some(Message::OpenLink(link.to_owned())),
-                        Tone::Soft,
-                        skin,
-                        app.reduced(),
-                    )
-                    .padding(5., 10.),
-                    link,
-                ));
-            }
-            content = content.push(chips.wrap());
-        }
-    }
-    if !running && let Some(lines) = assist::evidence(answer, skin) {
-        content = content.push(lines);
-    }
-    if let Some(ctx) = answer
-        .context
-        .as_ref()
-        .filter(|_| answer.readings.is_empty())
-    {
-        for note in &ctx.budget_notes {
-            if let Some(refs) = note.strip_prefix("Reference excerpts: ") {
-                content = content.push(subtitle(format!("Sources  ·  {refs}"), skin));
-            }
-        }
-    }
-    if let Some(error) = &answer.error {
-        content = content.push(text(error.as_str()).size(13).color(skin.bad));
-    }
-    if answer.status == Status::Cancelled {
-        content = content.push(subtitle("Generation stopped.", skin));
-    }
-    if answer.finish_reason.as_deref() == Some("length") {
-        let reason = if answer.content.is_empty() && !answer.reasoning.is_empty() {
-            "The output limit was reached during reasoning."
-        } else if answer.content.is_empty() {
-            "The output limit was reached before a visible answer."
-        } else {
-            "The output limit was reached. The reply may be incomplete."
-        };
-        content = content.push(text(reason).size(13).color(skin.accent));
-        if latest {
-            content = content.push(action(
-                "Continue answer",
-                app.may_generate().then_some(Message::Continue),
+    if !running {
+        content = content.push(sources_row(app, answer, looked_up, skin));
+        // Only a file that was cut short changes how far the answer can be trusted.
+        for note in answer.readings.iter().filter(|note| !note.whole).take(4) {
+            content = content.push(subtitle(
+                format!("{}  ·  {}", ellipsize(&note.name, 40), note.detail),
                 skin,
-                ButtonLook::Line,
             ));
         }
     }
-    let verification = answer.verification_report.as_ref();
+    content = ending(app, answer, latest, skin, content);
     if !running && answer.has_artifact {
-        content = content.push(subtitle("Virtual files saved in this chat’s local database. Export makes a separate ZIP. Attaching switches to Core mode and loads a snapshot. Describe the change or add independent tests, then send.",skin)).push(
+        content = content.push(
             row![
                 action(
-                    "View workspace",
+                    "View task files",
                     app.settings_editable()
                         .then_some(Message::InspectTask(answer.id)),
                     skin,
-                    ButtonLook::Primary
+                    ButtonLook::Line
                 ),
                 action(
-                    "Attach to Core draft",
-                    (app.settings_editable() && app.edit.is_none())
-                        .then_some(Message::Resume(Some(answer.id), false)),
-                    skin,
-                    ButtonLook::Selected
-                ),
-                action(
-                    "Export code and checks (.zip)",
+                    "Export as ZIP",
                     app.settings_editable()
                         .then_some(Message::ExportArtifact(answer.id)),
                     skin,
@@ -2523,320 +2336,219 @@ fn turn<'a>(
             .wrap(),
         );
     }
-    let latest_run = answer.tool_runs.last();
-    if (latest_run.is_some()
-        && !(running && only_web && answer.tool_runs.iter().all(|r| r.approval.is_none())))
-        || verification.is_some()
-    {
-        let web_label = web_summary(&answer.tool_runs);
-        let active = latest_run.filter(|run| {
-            running
-                && (run.status.as_deref() == Some("running")
-                    || run.activity.as_deref() == Some("Correcting the implementation"))
-        });
-        let label = if let Some(run) = active {
-            run.activity
-                .as_deref()
-                .or(run.display_name.as_deref())
-                .unwrap_or(&run.name)
-        } else {
-            match verification.map(|report| report.status.as_str()) {
-                None if only_web => web_label.as_str(),
-                Some("verified") => "Supplied suite passed · see checks for scope",
-                Some("partially_verified")
-                    if verification.is_some_and(|r| r.method == "window_simulation") =>
-                {
-                    "Ran in a simulated window · looks not checked"
-                }
-                Some("partially_verified")
-                    if verification.and_then(|report| report.provenance.as_deref())
-                        == Some("none") =>
-                {
-                    "Python ran · no independent tests"
-                }
-                Some("partially_verified")
-                    if verification.and_then(|report| report.provenance.as_deref())
-                        == Some("model") =>
-                {
-                    "Generated tests passed · partial check"
-                }
-                Some("partially_verified") => "Only the earlier version was checked",
-                Some("failed") => "Verification failed",
-                Some("untested") if verification.is_some_and(|r| r.method == "compile") => {
-                    "Syntax checked only"
-                }
-                Some("untested") if verification.is_some_and(|r| r.method == "lint") => {
-                    "Syntax and bare-except check only"
-                }
-                Some("untested") if verification.is_some_and(|r| r.method == "edit") => {
-                    "Changed · checks needed"
-                }
-                Some("untested") if verification.is_some_and(|r| r.method == "unavailable") => {
-                    "Not run here · try it on this PC"
-                }
-                Some("untested") => "Unverified",
-                _ if latest_run.is_some_and(|run| run.name == "python" && run.ok) => {
-                    "Python completed · no independent tests"
-                }
-                _ if latest_run.is_some_and(|run| run.name == "python" && !run.ok) => {
-                    "Python tool failed"
-                }
-                _ if answer.tool_runs.len() == 1 => latest_run
-                    .map(|run| run.display_name.as_deref().unwrap_or(&run.name))
-                    .unwrap_or("Tool activity"),
-                _ => "Tool activity",
-            }
-        };
-        if !running
-            && let Some(last) = latest_run
-            && !last.ok
-            // A page that refuses is normal on the web. The reply says what it could not find.
-            && !(web_run(last) && last.error_code.as_deref() != Some("denied"))
-        {
-            let advice = match last.error_code.as_deref() {
-                Some("denied") => {
-                    "Declined. No permission granted. Ask for a non-executing answer or submit a new request for review."
-                }
-                Some("approval_timeout") => {
-                    "Approval expired. This operation did not run. Submit a new request to review it again."
-                }
-                Some("timeout") => {
-                    "Tool timed out. Inspect the partial output and narrow the workload before trying again."
-                }
-                Some("cancelled") => "Cancelled. Review the last saved state before restarting.",
-                _ => {
-                    "Open tool details for the recorded output. Correct the failing input or attach a failing test before retrying."
-                }
-            };
-            content = content.push(text(advice).size(14).color(skin.bad));
-        }
-        if running
-            && let Some(run) = answer.tool_runs.iter().find(|r| r.approval.is_some())
-            && let Some(key) = run.approval
-        {
-            content = content.push(
-                container(
-                    column![
-                        text(match run.name.as_str() {
-                            "web_search" => "Search the web for this?",
-                            "read_page" => "Open this page?",
-                            _ => "Approve this operation once?",
-                        })
-                        .size(16)
-                        .font(semibold()),
-                        subtitle(run.display_name.as_deref().unwrap_or("MCP"), skin),
-                        subtitle(approval_scope(run), skin),
-                        action(
-                            "Review full request",
-                            Some(Message::ReviewPayload(Some(key))),
-                            skin,
-                            ButtonLook::Line
-                        ),
-                        container(scrollable(
-                            text(run.inputs.as_ref().map(tool_fields).unwrap_or_default())
-                                .size(14)
-                                .font(iced::Font::MONOSPACE)
-                                .wrapping(text::Wrapping::WordOrGlyph)
-                        ))
-                        .max_height((app.height * 0.32).clamp(120., 380.))
-                        .width(Fill),
-                        row![
-                            action(
-                                "Deny",
-                                Some(Message::Approve(answer.id, key, false)),
-                                skin,
-                                ButtonLook::Line
-                            ),
-                            action(
-                                "Allow once",
-                                Some(Message::Approve(answer.id, key, true)),
-                                skin,
-                                ButtonLook::Primary
-                            )
-                        ]
-                        .spacing(10)
-                    ]
-                    .spacing(8),
-                )
-                .padding(14)
-                .style(move |_| panel(skin, skin.surface, 12.0)),
-            );
-        }
-        let count = answer.tool_runs.len();
-        content = content.push(action(
-            format!(
-                "{}  {label}{}",
-                if app.tool_details.contains(&answer.id) {
-                    "⌄"
-                } else {
-                    "›"
-                },
-                if count > 1 && !only_web {
-                    format!(" · {count} operations")
-                } else {
-                    String::new()
-                }
-            ),
-            Some(Message::ToggleToolDetails(answer.id)),
-            skin,
-            if app.tool_details.contains(&answer.id) {
-                ButtonLook::Selected
-            } else {
-                ButtonLook::Line
-            },
-        ));
-        if !running
-            && verification.is_none()
-            && answer.tool_runs.iter().any(|r| r.name == "python" && r.ok)
-            && answer
-                .content
-                .split(|c: char| !c.is_alphabetic())
-                .any(|word| word.eq_ignore_ascii_case("verified"))
-        {
-            content=content.push(subtitle("The reply mentions verification. Core recorded Python execution only. No independent test result is available.",skin));
-        }
-        if app.tool_details.contains(&answer.id) {
-            let raw = app.raw_tools.contains(&answer.id);
-            if !running && !answer.tool_runs.is_empty() {
-                content = content.push(action(
-                    if raw {
-                        "Formatted results"
-                    } else {
-                        "Raw recorded output"
-                    },
-                    Some(Message::ToggleRawTools(answer.id)),
-                    skin,
-                    ButtonLook::Quiet,
-                ));
-            }
-            for run in &answer.tool_runs {
-                let name = run.display_name.as_deref().unwrap_or(&run.name);
-                let status =
-                    run.status
-                        .as_deref()
-                        .unwrap_or(if run.ok { "succeeded" } else { "failed" });
-                content = content.push(subtitle(
-                    if status == "running" {
-                        format!("{name} · {status}")
-                    } else {
-                        format!(
-                            "{name} · {status} · {:.0} ms total{}{}",
-                            run.duration_ms,
-                            run.approval_ms
-                                .map(|v| format!(" · {v:.0} ms waiting for approval"))
-                                .unwrap_or_default(),
-                            run.error_code
-                                .as_ref()
-                                .map(|e| format!(" · {e}"))
-                                .unwrap_or_default()
-                        )
-                    },
-                    skin,
-                ));
-                if let Some(inputs) = &run.inputs {
-                    content = content.push(subtitle(tool_fields(inputs), skin));
-                }
-                if !run.output.is_empty() {
-                    if raw {
-                        content = content.push(
-                            text(run.output.as_str())
-                                .font(iced::Font::MONOSPACE)
-                                .size(14)
-                                .wrapping(text::Wrapping::WordOrGlyph),
-                        );
-                        continue;
-                    }
-                    let output = serde_json::from_str(&run.output)
-                        .map(|value| {
-                            if web_run(run) {
-                                web_results(&value)
-                            } else {
-                                tool_fields(&value)
-                            }
-                        })
-                        .unwrap_or_else(|_| run.output.clone());
-                    content = content.push(subtitle(output, skin));
-                }
-            }
-            if let Some(report) = verification {
-                content = content.push(subtitle(report.detail.as_str(), skin));
-                if report.provenance.as_deref() == Some("user") {
-                    let supplied = app
-                        .transcript
-                        .iter()
-                        .take_while(|t| t.turn.id != answer.id)
-                        .filter(|t| t.turn.role == Role::User)
-                        .last()
-                        .and_then(|t| t.turn.verification_tests.as_ref());
-                    if let Some(tests) = supplied {
-                        content = content
-                            .push(
-                                text("Attached checks · compare with the claims in the reply")
-                                    .font(semibold())
-                                    .size(14),
-                            )
-                            .push(
-                                text(tests.as_str())
-                                    .font(iced::Font::MONOSPACE)
-                                    .size(14)
-                                    .wrapping(text::Wrapping::WordOrGlyph),
-                            );
-                    }
-                }
-                if let Some(attempt) = report.attempt.filter(|count| *count > 0) {
-                    let source = match report.provenance.as_deref() {
-                        Some("user") => " · User-supplied tests",
-                        Some("model") => " · Model-written tests",
-                        _ => "",
-                    };
-                    content = content.push(subtitle(format!("Check {attempt}{source}"), skin));
-                }
-                if let Some(candidate) = &report.candidate {
-                    content = content.push(action(
-                        "Copy candidate code",
-                        Some(Message::CopyCode(candidate.clone())),
-                        skin,
-                        ButtonLook::Line,
-                    ));
-                }
-            }
-        } else if let Some(report) =
-            verification.filter(|report| matches!(report.status.as_str(), "untested" | "failed"))
-        {
-            content = content.push(subtitle(report.detail.as_str(), skin));
-        }
+    if running {
+        content = content.push(approval_card(app, answer, skin));
+        return content.into();
     }
-    if !running {
-        let mut actions = row![].spacing(4);
-        if !answer.content.is_empty() {
-            actions = actions
-                .push(control(
-                    "\u{e8c8}",
-                    "Copy answer",
-                    Some(Message::Copy(answer.id, false)),
-                    skin,
-                ))
-                .push(control(
-                    "\u{e8b3}",
-                    "Select text",
-                    Some(Message::Select(answer.id, false)),
-                    skin,
-                ));
-        }
-        if latest {
-            actions = actions.push(control(
-                "\u{e72c}",
-                "Regenerate",
-                app.may_generate().then_some(Message::Regenerate),
+    if let Some(body) = details::body(app, entry, skin) {
+        content = content.push(body);
+    }
+    let mut actions = row![].spacing(4).align_y(Alignment::Center);
+    if !answer.content.is_empty() {
+        actions = actions
+            .push(control(
+                "\u{e8c8}",
+                "Copy answer",
+                Some(Message::Copy(answer.id, false)),
+                skin,
+            ))
+            .push(control(
+                "\u{e8b3}",
+                "Select text",
+                Some(Message::Select(answer.id, false)),
                 skin,
             ));
-        }
-        return iced::widget::hover(
-            content.push(Space::new().height(33)),
-            container(actions).align_bottom(Fill),
-        );
     }
-    content.into()
+    if latest {
+        actions = actions.push(control(
+            "\u{e72c}",
+            "Regenerate",
+            app.may_generate().then_some(Message::Regenerate),
+            skin,
+        ));
+    }
+    actions = actions.push(details::toggle(app, answer, skin));
+    content.push(actions).into()
+}
+
+/// The line that says what is happening right now.
+fn working<'a>(
+    app: &'a CoreApp,
+    answer: &'a crate::domain::Turn,
+    skin: Skin,
+) -> Element<'a, Message> {
+    let active = answer.tool_runs.last().filter(|run| {
+        run.status.as_deref() == Some("running")
+            || run.activity.as_deref() == Some("Correcting the implementation")
+    });
+    let label = if answer.tool_runs.iter().any(|t| t.approval.is_some()) {
+        "Waiting for your approval".to_owned()
+    } else if let Some(doing) = web_status(&answer.tool_runs) {
+        doing
+    } else if let Some(run) = active {
+        run.activity
+            .as_deref()
+            .or(run.display_name.as_deref())
+            .unwrap_or(&run.name)
+            .to_owned()
+    } else if !answer.content.is_empty() {
+        "Responding".to_owned()
+    } else if answer.reasoning.is_empty()
+        && app.latest_prompt().is_some_and(|p| !p.images.is_empty())
+    {
+        "Looking at the image".to_owned()
+    } else if answer.reasoning.is_empty() {
+        "Starting".to_owned()
+    } else {
+        "Thinking".to_owned()
+    };
+    row![dots(app, skin), subtitle(label, skin)]
+        .spacing(9)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn sources_row<'a>(
+    app: &'a CoreApp,
+    answer: &'a crate::domain::Turn,
+    looked_up: bool,
+    skin: Skin,
+) -> Option<Element<'a, Message>> {
+    if looked_up {
+        let links = cited(&answer.content);
+        if links.is_empty() {
+            return None;
+        }
+        let mut chips = row![subtitle("Sources", skin)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        for link in links {
+            chips = chips.push(hint(
+                Press::new(
+                    text(site(link)).size(14),
+                    Some(Message::OpenLink(link.to_owned())),
+                    Tone::Soft,
+                    skin,
+                    app.reduced(),
+                )
+                .padding(5., 10.),
+                link,
+            ));
+        }
+        return Some(chips.wrap().into());
+    }
+    let refs = answer
+        .context
+        .as_ref()
+        .filter(|_| answer.readings.is_empty())?
+        .budget_notes
+        .iter()
+        .find_map(|note| note.strip_prefix("Reference excerpts: "))?;
+    Some(subtitle(format!("Sources  ·  {refs}"), skin).into())
+}
+
+/// Why a reply ended early, when it did.
+fn ending<'a>(
+    app: &'a CoreApp,
+    answer: &'a crate::domain::Turn,
+    latest: bool,
+    skin: Skin,
+    mut content: iced::widget::Column<'a, Message>,
+) -> iced::widget::Column<'a, Message> {
+    if let Some(error) = &answer.error {
+        content = content.push(text(error.as_str()).size(14).color(skin.bad));
+    }
+    if answer.status == Status::Cancelled {
+        content = content.push(subtitle("Stopped.", skin));
+    }
+    if answer.finish_reason.as_deref() == Some("length") {
+        let reason = if answer.content.is_empty() && !answer.reasoning.is_empty() {
+            "The output limit was reached while thinking."
+        } else if answer.content.is_empty() {
+            "The output limit was reached before a visible answer."
+        } else {
+            "The output limit was reached. The reply may be incomplete."
+        };
+        content = content.push(text(reason).size(14).color(skin.accent));
+        if latest {
+            content = content.push(action(
+                "Continue answer",
+                app.may_generate().then_some(Message::Continue),
+                skin,
+                ButtonLook::Line,
+            ));
+        }
+    }
+    let last = answer.tool_runs.last();
+    if answer.status != Status::Running
+        && !app.in_core()
+        && let Some(advice) = match last.and_then(|run| run.error_code.as_deref()) {
+            Some("denied") => Some("You declined this step, so nothing ran."),
+            Some("approval_timeout") => Some("The approval expired, so nothing ran. Send the message again to review it."),
+            _ => None,
+        }
+    {
+        content = content.push(subtitle(advice, skin));
+    }
+    content
+}
+
+/// A step that waits for the person.
+fn approval_card<'a>(
+    app: &'a CoreApp,
+    answer: &'a crate::domain::Turn,
+    skin: Skin,
+) -> Option<Element<'a, Message>> {
+    let run = answer.tool_runs.iter().find(|r| r.approval.is_some())?;
+    let key = run.approval?;
+    Some(
+        container(
+            column![
+                text(match run.name.as_str() {
+                    "web_search" => "Search the web for this?",
+                    "read_page" => "Open this page?",
+                    _ => "Approve this operation once?",
+                })
+                .size(16)
+                .font(semibold()),
+                subtitle(run.display_name.as_deref().unwrap_or("MCP"), skin),
+                subtitle(approval_scope(app, run), skin),
+                action(
+                    "Review full request",
+                    Some(Message::ReviewPayload(Some(key))),
+                    skin,
+                    ButtonLook::Line
+                ),
+                container(scrollable(
+                    text(run.inputs.as_ref().map(tool_fields).unwrap_or_default())
+                        .size(14)
+                        .font(iced::Font::MONOSPACE)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                ))
+                .max_height((app.height * 0.32).clamp(120., 380.))
+                .width(Fill),
+                row![
+                    action(
+                        "Deny",
+                        Some(Message::Approve(answer.id, key, false)),
+                        skin,
+                        ButtonLook::Line
+                    ),
+                    action(
+                        "Allow once",
+                        Some(Message::Approve(answer.id, key, true)),
+                        skin,
+                        ButtonLook::Primary
+                    )
+                ]
+                .spacing(10)
+            ]
+            .spacing(8),
+        )
+        .padding(14)
+        .style(move |_| panel(skin, skin.surface, 12.0))
+        .into(),
+    )
 }
 
 fn render_text<'a>(
@@ -2874,8 +2586,8 @@ fn render_text<'a>(
     } else {
         markdown::view_with(
             items.items(),
-            markdown::Settings::with_text_size(if reasoning { 14 } else { 16 }, app.theme()),
-            &MarkdownViewer(skin),
+            answer::settings(if reasoning { 14. } else { 16. }, app.theme(), skin),
+            &answer::Reader(skin),
         )
     }
 }
@@ -2904,92 +2616,6 @@ fn preserves_result_rows_without_flattening_rich_answers() {
     assert!(!plain_rows("**title**\n- item"));
     assert!(!plain_rows("# Title\nhello"));
     assert!(!plain_rows("1. One\n2. Two"));
-}
-
-struct MarkdownViewer(Skin);
-
-impl<'a> markdown::Viewer<'a, Message> for MarkdownViewer {
-    fn on_link_click(url: markdown::Uri) -> Message {
-        Message::OpenLink(url)
-    }
-
-    fn paragraph(
-        &self,
-        settings: markdown::Settings,
-        body: &markdown::Text,
-    ) -> Element<'a, Message> {
-        let mut style = settings.style;
-        style.link_color = self.0.muted;
-        let skin = self.0;
-        // Sources sit in a small bubble. Everything else keeps its own look.
-        let spans: Vec<_> = body
-            .spans(style)
-            .iter()
-            .cloned()
-            .map(|span| {
-                if span
-                    .link
-                    .as_deref()
-                    .is_none_or(|link| crate::sources::links(link).is_none())
-                {
-                    return span;
-                }
-                span.size(12.5)
-                    .color(skin.ink.scale_alpha(0.8))
-                    .background(skin.ink.scale_alpha(0.11))
-                    .border(border::rounded(10))
-                    .padding(iced::Padding {
-                        top: -1.,
-                        bottom: 1.,
-                        left: 7.,
-                        right: 7.,
-                    })
-            })
-            .collect();
-        rich_text(spans)
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .size(settings.text_size)
-            .line_height(text::LineHeight::Relative(1.5))
-            .on_link_click(Self::on_link_click)
-            .into()
-    }
-
-    fn code_block(
-        &self,
-        settings: markdown::Settings,
-        language: Option<&'a str>,
-        code: &'a str,
-        lines: &'a [markdown::Text],
-    ) -> Element<'a, Message> {
-        let skin = self.0;
-        let mut settings = settings;
-        settings.code_size = iced::Pixels(15.);
-        container(
-            column![
-                row![
-                    text(language.unwrap_or("Code"))
-                        .size(14)
-                        .font(semibold())
-                        .color(skin.ink)
-                        .width(Fill),
-                    action(
-                        "Copy code",
-                        Some(Message::CopyCode(code.to_owned())),
-                        self.0,
-                        ButtonLook::Line
-                    ),
-                ]
-                .padding([0, 10])
-                .align_y(Alignment::Center),
-                markdown::code_block(settings, lines, Self::on_link_click),
-            ]
-            .spacing(9),
-        )
-        .padding(12)
-        .style(move |_| panel(skin, skin.panel, 18.))
-        .width(Fill)
-        .into()
-    }
 }
 
 fn context_estimate(chars: usize, limit: usize) -> (usize, f32) {
@@ -3179,6 +2805,13 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
         && let Some(last) = app.transcript.last()
     {
         if !app.stopping()
+            && app.in_core()
+            && let Some(run) = last.turn.tool_runs.iter().find(|r| r.approval.is_some())
+            && let Some(card) = core::approval(app, &last.turn, run, skin)
+        {
+            return card;
+        }
+        if !app.stopping()
             && let Some(key) = last.turn.tool_runs.iter().find_map(|r| r.approval)
         {
             return container(
@@ -3211,10 +2844,8 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             .into();
         }
     }
-    if app.web_ask {
-        content = content
-            .push(container(web_question(app, skin)).padding([8, 8]))
-            .push(divider(skin));
+    if let Some(folders) = core::folder_list(app, skin).filter(|_| app.in_core()) {
+        content = content.push(folders).push(divider(skin));
     }
     if app.edit.is_some() {
         content = content.push(
@@ -3253,7 +2884,10 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             ("Thinking", SetupTab::Mode),
             ("Task", SetupTab::Task),
             ("Project", SetupTab::Project),
-        ] {
+        ]
+        .into_iter()
+        .filter(|(_, tab)| !app.in_core() || matches!(tab, SetupTab::Context | SetupTab::Mode))
+        {
             tabs = tabs.push(
                 action(
                     name,
@@ -3274,14 +2908,6 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
                 if editable {
                     controls = controls.push(
                         row![
-                            subtitle("Mode", skin),
-                            pick_list(
-                                Verification::ALL,
-                                Some(s.verification),
-                                Message::PickVerification
-                            )
-                            .style(field_style)
-                            .menu_style(menu_surface),
                             subtitle("Thinking", skin),
                             pick_list(
                                 provider
@@ -3312,17 +2938,8 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
                             .padding(8),
                     );
                 }
-                controls = controls.push(subtitle(
-                    match s.verification {
-                        Verification::Auto => "Qwen gets only the tools that fit each message.",
-                        Verification::Local => {
-                            "Qwen plans the task and can ask for any tool you allow."
-                        }
-                        Verification::Off => "Qwen gets no tools.",
-                    },
-                    skin,
-                ));
             }
+            _ if app.in_core() => controls = controls.push(core::context(app, skin)),
             SetupTab::Context => {
                 if let Some(max) = app.model().and_then(|m| m.context) {
                     let cap = s.context_window.unwrap_or(max).min(max);
@@ -3436,16 +3053,6 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
                 }
             }
             SetupTab::Task => {
-                if s.verification == Verification::Local {
-                    controls = controls
-                        .push(subtitle("Add structure to the current draft", skin))
-                        .push(action(
-                            "Insert goal, constraints and acceptance criteria",
-                            editable.then_some(Message::TaskTemplate),
-                            skin,
-                            ButtonLook::Line,
-                        ));
-                }
                 if s.auto_verify && s.verification != Verification::Off {
                     controls = controls.push(action(
                         if app.test_options {
@@ -3471,14 +3078,6 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
                             .on_action(Message::EditVerificationTests),
                     );
                     }
-                }
-                if s.verification != Verification::Local {
-                    controls = controls.push(action(
-                        "Switch to Core for task planning",
-                        editable.then_some(Message::PickVerification(Verification::Local)),
-                        skin,
-                        ButtonLook::Line,
-                    ));
                 }
                 if !s.auto_verify && s.verification != Verification::Off {
                     controls = controls.push(subtitle(
@@ -3523,7 +3122,7 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
                 78.
             } else {
                 0.
-            } + if app.edit.is_some() || app.resume_run.is_some() {
+            } + if app.edit.is_some() {
                 42.
             } else {
                 0.
@@ -3548,32 +3147,6 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
         content = content
             .push(container(sheet).height((extent + 52.) * open).clip(true))
             .push(divider(skin));
-    }
-    if let Some(id) = app.resume_run {
-        content = content.push(
-            row![
-                subtitle(
-                    format!(
-                        "Attached {} · {} · describe the change, then send",
-                        &id.to_string()[..8],
-                        if app.resume_passing {
-                            "passing snapshot"
-                        } else {
-                            "latest files"
-                        }
-                    ),
-                    skin
-                )
-                .width(Fill),
-                action(
-                    "Detach",
-                    Some(Message::Resume(None, false)),
-                    skin,
-                    ButtonLook::Quiet
-                )
-            ]
-            .align_y(Alignment::Center),
-        );
     }
     if app.allow_execution {
         content = content.push(subtitle("Sandbox Python authorized for this turn", skin));
@@ -3677,15 +3250,15 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
         .placeholder(if app.edit.is_some() {
             "Edit your message…"
         } else {
-            if app
-                .settings
-                .as_ref()
-                .is_some_and(|s| s.verification == Verification::Local)
-            {
-                "Describe the task and what success looks like…"
+            if app.in_core() {
+                if show_hint {
+                    "Ask for a follow-up"
+                } else {
+                    "Describe a task. Core does the work in this folder."
+                }
             } else {
                 if show_hint {
-                    "Reply to Core"
+                    "Reply"
                 } else {
                     "Ask anything"
                 }
@@ -3744,54 +3317,11 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
         .id("attach-anchor"),
     );
     if let Some(s) = &app.settings {
-        const MODES: [(Verification, &str, &str); 2] = [
-            (
-                Verification::Auto,
-                "Thread",
-                "Conversation with relevant tools",
-            ),
-            (
-                Verification::Local,
-                "Core",
-                "Plan tasks and report available checks",
-            ),
-        ];
-        bar = bar.push(
-            Choice::track(
-                MODES
-                    .iter()
-                    .map(|(_, label, about)| hint(text(*label).size(14), about))
-                    .collect(),
-                MODES.iter().position(|mode| mode.0 == s.verification),
-                skin,
-                still,
-            )
-            .height(30.)
-            .on_pick(editable, |i| Message::PickVerification(MODES[i].0)),
-        );
-        let web = app.web_on();
-        let mut globe = row![icon("\u{e774}", 16.)]
-            .spacing(7)
-            .align_y(Alignment::Center);
-        if room > 560. {
-            globe = globe.push(text("Web").size(14));
+        if app.in_core() {
+            bar = bar.push(core::folder_chip(app, room, skin));
+            bar = bar.push((room > 470.).then(|| core::access_pick(app, skin)));
         }
-        bar = bar.push(hint(
-            Press::new(
-                globe,
-                editable.then_some(Message::Web),
-                if web { Tone::Soft } else { Tone::Bare },
-                skin,
-                still,
-            )
-            .padding(8., 11.),
-            if web {
-                "Web search is on. Press to turn it off."
-            } else {
-                "Let Core search the web"
-            },
-        ));
-        if s.verification == Verification::Off && room > 640. {
+        if !app.in_core() && s.verification == Verification::Off && room > 640. {
             bar = bar.push(subtitle("Direct", skin));
         }
         if app.quick_setup {
@@ -3813,18 +3343,17 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
                     None
                 }
             });
+            let note = if app.in_core() { core::context_note(app) } else { note };
             let open = editable.then_some(Message::QuickSetup);
-            let about = "Context, thinking, task and project  ·  Ctrl+.";
+            let about = if app.in_core() {
+                "Context in use and where it is tidied up  ·  Ctrl+."
+            } else {
+                "Context, thinking, task and project  ·  Ctrl+."
+            };
             bar = bar.push(match note.filter(|_| room > 480.) {
                 Some(note) => hint(quiet(note, open), about),
                 None => round("\u{e9e9}", about, open),
             });
-        }
-        if s.verification == Verification::Local && room > 740. && !app.quick_setup {
-            bar = bar.push(quiet(
-                "Tests".into(),
-                editable.then_some(Message::SetupTab(SetupTab::Task)),
-            ));
         }
     }
     bar = bar.push(Space::new().width(Fill));
@@ -3843,16 +3372,15 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
     if let (Some(model), Some(settings)) = (app.model(), &app.settings) {
         if room > 960.
             && app.project.is_none()
-            && settings.verification == Verification::Auto
+            && !app.in_core()
+            && settings.verification != Verification::Off
             && settings.auto_verify
             && !app.verification_tests.text().trim().is_empty()
         {
             bar = bar.push(subtitle("Tests attached", skin));
         }
         if room > 600.
-            && !(app.project.is_some()
-                && settings.verification == Verification::Local
-                && room < 860.)
+            && !(app.in_core() && room < 760.)
             && !app.quick_setup
             && model.capabilities.reasoning.len() > 1
         {
@@ -4186,6 +3714,11 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             "output_tokens",
             "reasoning_tokens",
             "cached_tokens",
+            "uncached_tokens",
+            "verification_tokens",
+            "commands_nonzero",
+            "commands_expected_nonzero",
+            "inference_ms",
             "inference_rounds",
             "tools_failed",
             "tools_succeeded",
@@ -4246,6 +3779,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     for (key, name, unit) in [
         ("input_tokens", "Input tokens", ""),
         ("cached_tokens", "Cached input", ""),
+        ("uncached_tokens", "Uncached input", ""),
         ("output_tokens", "Output tokens", ""),
         ("reasoning_tokens", "Reasoning tokens", ""),
         ("answer_tokens", "Final-answer tokens", ""),
@@ -4292,8 +3826,11 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             },
             "ms",
         ),
-        ("verification_ms", "Verification time", "ms"),
+        ("verification_ms", "Verification, with its own model time", "ms"),
         ("tools_succeeded", "Successful tool executions", ""),
+        ("verification_tokens", "Tokens written for verification", ""),
+        ("commands_nonzero", "Commands that ended with another code than 0", ""),
+        ("commands_expected_nonzero", "Other exit codes that were expected", ""),
         ("tools_failed", "Failed calls", ""),
         ("tool_call_tokens", "Tool-call tokens", ""),
     ] {
@@ -4490,7 +4027,7 @@ fn web_summary(runs: &[crate::domain::ToolRun]) -> String {
 }
 
 /// Results as a short list. The full text stays under the raw output.
-fn web_results(value: &serde_json::Value) -> String {
+pub fn web_results(value: &serde_json::Value) -> String {
     let mut lines: Vec<String> = value["note"]
         .as_str()
         .map(str::to_owned)
@@ -4529,43 +4066,6 @@ fn cited(content: &str) -> Vec<&str> {
         }
     }
     links
-}
-
-/// Asked once, before Core first contacts a search engine.
-fn web_question<'a>(app: &CoreApp, skin: Skin) -> Element<'a, Message> {
-    use crate::domain::WebApproval;
-    let still = app.reduced();
-    let live = app.settings_editable();
-    let choice = |label: &'static str, message: Message, tone: Tone| {
-        Press::new(
-            text(label).size(14),
-            live.then_some(message),
-            tone,
-            skin,
-            still,
-        )
-        .padding(8., 14.)
-    };
-    column![
-        text("Let Core use the web?").size(16).font(semibold()),
-        subtitle(
-            "Qwen still runs on this PC. Its search words go to DuckDuckGo and can include details from your message. Pages it opens load from your internet connection.",
-            skin
-        ),
-        row![
-            choice("Search freely", Message::WebAllow(WebApproval::Auto), Tone::Strong),
-            choice("Ask each time", Message::WebAllow(WebApproval::Ask), Tone::Soft),
-            choice("Not now", Message::WebLater, Tone::Bare)
-        ]
-        .spacing(8)
-        .wrap(),
-        subtitle(
-            "Pages that did not come from you or a search always ask first.",
-            skin
-        )
-    ]
-    .spacing(10)
-    .into()
 }
 
 #[test]
@@ -4617,18 +4117,22 @@ fn web_activity_reads_naturally_and_links_are_safe() {
     }
 }
 
-fn approval_scope(run: &crate::domain::ToolRun) -> String {
+fn approval_scope(app: &CoreApp, run: &crate::domain::ToolRun) -> String {
     let scope = match run.name.as_str() {
         "workspace" => "Use stored virtual files in this chat. Code runs inside local WASI",
         "python" => {
             "Run code and applicable tests in local WASI with virtual files, no network and 128 MiB guest memory"
         }
+        "run_command" => "Run this PowerShell command on this PC with your rights",
+        "write_file" | "edit_file" => "Change this file. Core keeps the original so you can undo it",
+        "read_file" | "list_files" | "find_files" | "search_text" => "Read this place. It can hold passwords or keys",
         "web_search" => "Send these words to the search engine",
         "read_page" => "Load the shown address from this PC",
         _ => "Send the shown arguments to the named service",
     };
     format!(
-        "{scope}. One request only. Approval expires after 90 seconds.{}",
+        "{scope}. One request only. Approval expires after {}.{}",
+        if app.in_core() { "15 minutes" } else { "90 seconds" },
         run.timeout_seconds
             .map(|s| format!(" Tool limit {s} s."))
             .unwrap_or_default()
@@ -4706,7 +4210,6 @@ fn task_workspace<'a>(
     skin: Skin,
 ) -> Element<'a, Message> {
     let ready = app.settings_editable();
-    let resume = ready && app.edit.is_none();
     let tab = app.workspace_tab;
     let quantity = |n: usize, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
     let short = |id: &str| id.chars().take(8).collect::<String>();
@@ -4893,7 +4396,7 @@ fn task_workspace<'a>(
                 ));
             }
             if tab == "Passing" {
-                body=body.push(subtitle("Last snapshot that passed supplied checks. Resume it in a new turn to run fresh checks.",skin));
+                body=body.push(subtitle("The last version that passed the supplied checks.",skin));
             }
             if let Some((name, source)) = files.iter().nth(app.file_index) {
                 if files.len() > 1 {
@@ -4978,18 +4481,6 @@ fn task_workspace<'a>(
         }
     }
     let footer = row![
-        action(
-            "Attach latest to Core draft",
-            resume.then_some(Message::Resume(Some(run), false)),
-            skin,
-            ButtonLook::Primary
-        ),
-        (!data.changes.is_empty()).then(|| action(
-            "Attach passing to Core draft",
-            resume.then_some(Message::Resume(Some(run), true)),
-            skin,
-            ButtonLook::Line
-        )),
         action(
             "Export ZIP",
             ready.then_some(Message::ExportArtifact(run)),

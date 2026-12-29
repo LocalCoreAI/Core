@@ -35,15 +35,6 @@ ASKS_WEB = re.compile(
     r"(?:on|from|check) the (?:web|internet))\b|https?://", re.I)
 
 
-def excludes_files(text: str) -> bool:
-    """A chat-only turn may still request ephemeral sandbox execution."""
-    return bool(re.search(
-        r"\b(?:chat[ -]only|only in (?:the )?chat|no[ -](?:new |output |workspace )?(?:files?|artifacts?)"
-        r"|without (?:creating |saving |writing )?(?:any |a )?files?"
-        r"|(?:do not|don['’]t|never)\s+(?:write|save|create|modify|make|touch|generate)"
-        r"\s+(?:to )?(?:any |a |new |the )*(?:disk|files?|artifacts?))\b", text, re.I))
-
-
 def excludes_execution(text):
     return bool(NO_TOOLS.search(text) or NO_EXECUTION.search(text) or re.search(r"\bno python\b", text, re.I))
 
@@ -91,7 +82,6 @@ BASICS = ("calculate", "remember", "recall")
 @dataclass
 class Selection:
     offered: tuple[Tool, ...] = ()
-    workspace_requested: bool = False
     reasons: dict[str, str] = field(default_factory=dict)
     unavailable: dict[str, str] = field(default_factory=dict)
     answer_tool: Tool | None = None
@@ -131,27 +121,14 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
             no_execution = True
             result.check_notice = DISPLAY_NOTICE
     selected = []
-    workspace_task = bool(re.search(r"\b(workspace|task files?|patch (?:a |the )?file|multiple files|multi-file|list files|create files?)\b", head, re.I))
-    capability_question = bool(re.search(r"\b(tools?|capabilities|available|access|can you run|can you execute)\b",head,re.I))
-    catalog_question = bool(re.search(r"\b(?:what|which|list|show)\b.{0,50}\b(?:tools?|capabilities)\b|\btools? (?:are )?available\b", head, re.I))
-    if excludes_files(text):
-        workspace_task = False
-    result.workspace_requested = workspace_task or ("workspace" in explicit and not excludes_files(text))
-    agent = settings.verification == "local"
+    capability_question = bool(re.search(r"\bcan you (?:run|execute)\b|\b(?:what|which|list|show)\b.{0,50}\b(?:tools?|capabilities)\b|\btools? (?:are )?available\b", head, re.I))
     for name in explicit:
         if name not in registry.tools:
             result.unavailable[name] = "Unknown tool."
     for tool in registry.tools.values():
-        if tool.name == "workspace" and excludes_files(text):
-            result.unavailable[tool.name] = "Chat only. No task files will be saved."
-            continue
         if no_execution and tool.permission == "sandbox_python":
             if tool.name in explicit or independent_tests:
                 result.unavailable[tool.name] = "The request excludes execution."
-            continue
-        if tool.answer_check and ("workspace" in explicit or (not explicit and workspace_task)):
-            continue
-        if tool.name=="workspace" and tool.name not in explicit and (no_execution or not (workspace_task or (agent and catalog_question))):
             continue
         if tool.name == DISCOVER.name:
             continue
@@ -166,11 +143,8 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
         reason = (
             "Selected for this message" if tool.name in explicit else
             "Web access is on" if web and tool.permitted(settings) else
-            "Requested task files" if tool.name=="workspace" and workspace_task else
-            "Agent capability check" if tool.name=="workspace" else
             "Check the proposed implementation" if automatic else
-            "Agent capability check" if agent and capability_question and tool.name=="python" else
-            "Python requested" if agent and tool.name=="python" and PYTHON_LANGUAGE.search(head) else
+            "Asked about running code" if capability_question and tool.name=="python" else
             "Attached tests" if independent_tests and tool.accepts_attached_tests else
             "Requested computation" if tool.answer_check and (
                 (not EXPLAIN_ONLY.match(head) and EXECUTION.search(head)) or route == "constrained_optimization"
@@ -198,7 +172,7 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
         # Verification runs after streaming the actual answer, even in always-offer mode.
         result.reasons = {result.answer_tool.name: "Check the proposed implementation"} if result.answer_tool else {}
         return result
-    if native_tools and (agent or DISCOVER.name in explicit or ((explicit or any(tool.name not in (*BASICS, *files) for tool in selected)) and (
+    if native_tools and (DISCOVER.name in explicit or ((explicit or any(tool.name not in (*BASICS, *files) for tool in selected)) and (
         explicit or route in {"structured_reasoning", "research", "complex_code", "constrained_optimization"}
     ))):
         if any(tool.name != DISCOVER.name and tool not in selected and tool.permitted(settings) and not (no_execution and tool.permission=="sandbox_python")

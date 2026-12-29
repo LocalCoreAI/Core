@@ -5,6 +5,7 @@ from pathlib import Path
 
 from backend.contracts import Capabilities, Message, Model, Settings
 from backend.harness import prepare
+from backend.identity import day_text
 from backend.persona import core_prompt
 from backend.store import now
 
@@ -25,10 +26,11 @@ def system(**settings):
 
 
 def test_identity_date_and_model():
-    text = core_prompt("local-model", date(2026, 12, 7))
+    text = core_prompt("local-model")
     assert text.startswith("You are Core") and "local-model" in text
-    assert text.endswith("Today is Monday, December 7, 2026.")
-    assert len(text) < 1600
+    whole = system()
+    assert whole.startswith("You are Core") and day_text(date.today()) in whole[-1200:]
+    assert len(text) < 2800 and len(whole) < 4600
 
 
 def test_user_instructions_follow_and_win():
@@ -57,3 +59,11 @@ def test_core_mentions_web_only_when_it_could_help():
             plan = asyncio.run(prepare(Provider(), Model(id="m", context=32768, capabilities=Capabilities()), history, Settings(verification=mode)))
             joined = "".join(item.content for item in plan.messages)
             assert (WEB_OFF in joined) is expected, (text, mode)
+
+
+def test_charts_are_asked_for_and_not_mistaken_for_a_stuck_reply():
+    from backend.reasoning import stuck
+    text = core_prompt("m")
+    assert "bar chart" in text and "```text" in text
+    chart = "Totals.\n\n```text\n" + "".join(f"Month {n:2}   {'█' * 20} 100\n" for n in range(1, 13)) + "```"
+    assert all(stuck(chart[:end]) is None for end in range(1, len(chart) + 1))

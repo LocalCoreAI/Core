@@ -225,7 +225,7 @@ def test_when_the_model_is_given_web_tools(text, offered):
         assert ({"web_search", "read_page"} <= names) is offered, (mode, names)
     off = asyncio.run(select_tools(text, None, Settings(verification="off", tool_permissions=GRANTED), (), True))
     assert not off.offered
-    without = asyncio.run(select_tools(text, None, Settings(), (), True))
+    without = asyncio.run(select_tools(text, None, Settings(tool_permissions=("sandbox_python",)), (), True))
     assert not {"web_search", "read_page"} & {tool.name for tool in without.offered}
 
 

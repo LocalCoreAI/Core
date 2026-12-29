@@ -225,7 +225,7 @@ def test_defaults_fill_only_missing_saved_preferences(tmp_path):
     store = Store(path)
     store.initialize(ProviderConfig())
     assert store.settings().verification == "auto"
-    assert store.settings().tool_permissions == ("sandbox_python",)
+    assert store.settings().tool_permissions == ("sandbox_python", "web_search", "web_read")
     assert store.settings().auto_verify
     with sqlite3.connect(path) as db:
         db.execute("UPDATE preferences SET document = ? WHERE name = 'settings'",
@@ -241,7 +241,7 @@ def test_defaults_fill_only_missing_saved_preferences(tmp_path):
     saved = store.settings()
     assert saved.temperature == 0.3
     assert saved.verification == "auto" and saved.auto_verify
-    assert saved.tool_permissions == ("sandbox_python",)
+    assert saved.tool_permissions == ("sandbox_python", "web_search", "web_read")
 
 
 def test_conceptual_and_no_execution_requests_do_not_probe_python(monkeypatch):
@@ -254,7 +254,7 @@ def test_conceptual_and_no_execution_requests_do_not_probe_python(monkeypatch):
                             for tool in REGISTRY.tools.values())
     for text in ("Hello!", "Explain how Python decorators work.", "Write Python code, but don't run it.",
                  "What is a hash table?", "Write a poem about a python."):
-        selection = asyncio.run(select_tools(text, "default", Settings(), (), True, registry=registry))
+        selection = asyncio.run(select_tools(text, "default", Settings(tool_permissions=("sandbox_python",)), (), True, registry=registry))
         assert not selection.offered and selection.answer_tool is None
 
 
@@ -648,7 +648,7 @@ def test_independent_checks_clarify_failure_in_wasi(tmp_path):
         return completed(answer=chr(96)*3+"python\n"+code+"\n"+chr(96)*3)
     msg=run_fixture(tmp_path,model,content=prompt,verification_tests=checks,settings={"verification":"auto"})
     assert msg["verification_report"]["status"]=="verified",msg.get("verification_report")
-    assert msg["has_artifact"] and len(calls)==2
+    assert not msg["has_artifact"] and len(calls)==2
     assert "sorted(blocked)" in msg["content"] and "return []" not in msg["content"]
 
 

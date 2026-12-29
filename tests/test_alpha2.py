@@ -11,14 +11,6 @@ from backend.contracts import Settings
 from backend.python_tool import PYTHON
 from backend.sandbox import wasi_installed
 from backend.tool_registry import ToolCall, ToolContext, execute, record_for
-from backend.tool_routing import excludes_files
-
-
-@pytest.mark.parametrize("request_text", ["Chat-only", "No files please", "don't write any files",
-                                          "without saving a file", "do not create files"])
-def test_chat_only(request_text):
-    assert excludes_files(request_text)
-    assert not excludes_files("Write files in this workspace")
 
 
 def test_changed_final_code_needs_fresh_consent(monkeypatch):

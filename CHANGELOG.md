@@ -1,5 +1,79 @@
 # Release notes
 
+## 0.1.0-alpha.7 · December 29, 2026
+
+### New
+
+**Core is its own space**
+
+- Thread and Core are now two separate places at the top of the sidebar, each with its own chats, screens, tools and instructions. **Ctrl+1** opens Thread and **Ctrl+2** opens Core.
+- Core works in a folder you choose. It can list, find, search and read files, create and edit them, run PowerShell commands and search the web. Its chats are grouped by folder.
+- A timeline shows each step while it happens: files read, the lines changed in a file, commands with their live output, searches, and a plan for longer work. When Core is done, the timeline folds into one line above the answer.
+- Four access levels: Read only, Ask first, Edit files and Full access. New chats start with Edit files. Core then changes files in the folder by itself, and asks before it runs a command or changes anything outside.
+- A request can be allowed once or always in that chat. Files that usually hold keys or passwords always ask first, also when Core only wants to read them.
+- Each finished reply lists the files it changed. Undo puts them back, and leaves alone any file that changed again since. This includes files in the chat's folder that a command changed, created, moved or deleted, also when you stopped the command.
+- Core keeps its context small. It clears old tool results first, then replaces earlier work with a summary and an exact list of your requests, changed files and commands. The message box shows how much is in use. You can set the limit or tidy up yourself.
+- Core needs a model with tool support, which is Qwen 4 with PolyStrata.
+
+**Core checks its own work**
+
+- Mention security or ask Core to double-check, and it reads its code changes a second time before it says it is done. The reader has its own context: your request, the documents it names, the researched facts and the finished code, but not what the author thought. It lists what looks wrong. The author then has to test each point before it changes anything, because the reader can be wrong too. This needs no extra permission. Other work skips it: in our tests it took about 50 seconds more per task and repaired little. If this step fails or takes too long, you still get the finished reply.
+- A line under the reply says what supports the result: checked by a second reading, its own tests pass, it only ran, not checked after the last change, or known problems remain. This comes from what ran, not from the model.
+- Core does not accept "done" while tests fail, code changed after the last check, or the plan has open steps. It sends the work back once. A plan step cannot be ticked off when nothing was done.
+- Syntax mistakes in Python, JSON and TOML show up the moment a file is written. When the same failure comes back three times, Core is told to question its assumption and gets more room to think.
+- Facts found by research are kept for the whole task and handed to the second reading.
+- In an existing project, Core starts with how it is built, its scripts, the Git branch and your uncommitted changes, which it is told to keep.
+- Details and Copy log show the state of the work, uncached input, verification time and commands that ended with another exit code, apart from tools that failed.
+
+**A system prompt that holds**
+
+- Settings → Profile → System prompt sets the assistant's name, one of five personalities, and whether the model gets the date and time. Your profile name is passed on too. One switch turns all of it off, and then only your own instructions are sent.
+- These facts now come last in the system prompt, where a local model follows them best, and each message carries the time it was sent. Before, the date was one line in the middle of a long prompt, and Qwen often named another day instead.
+- Plain questions about today's date, weekday, month, year or the time are answered by the PC's clock without the model, in many more wordings and also when you have custom instructions. The answer is a readable sentence instead of a raw time stamp.
+- When a finished reply still names another day as today, or answers "who are you" with another assistant's name, Core puts it right. In Thread, Details says so. Dates in stories, quotes, code, conditions and other time zones are left alone.
+
+**Updates without an installer window**
+
+- **Restart and update** closes Core, updates it out of sight and opens it again. Before, Setup showed its progress window. If an update cannot be installed, Core opens again too and says so in Settings → About.
+
+**Answers you can skim**
+
+- The model puts the answer first and uses tables, bar charts, arrows and trees made of text where they say more than sentences. Short questions still get a short answer.
+- Checks, corrections, tool calls and timings are no longer next to the answer. Press **Details** under a reply to see them, or Copy log to take everything along.
+
+### Changed
+
+- Core uses the same colors as Thread.
+- Full access also asks before a command stops a program that the same command did not start. In a test, Core ended its own service while it cleaned up.
+- When a command runs into its time limit, Core is told that everything it started was stopped and how to find the part that hangs.
+- Full access still asks before commands that publish, delete outside the folder, throw away uncommitted work, change Windows, run code straight from the web or touch files with keys.
+- Core covers passwords and keys in command output, and marks text in files and pages that gives orders to an AI.
+- Thread only answers. It no longer creates or edits files. It can still search the web, calculate, read your attachments and test code.
+- Web search is built into Thread and Core, without a button in the message box. It is on for new profiles. Switch it in Settings → Agents & tools. A profile where the web was off stays off.
+- The Thread and Core switch in the message box is gone. Chats from earlier versions are in Thread.
+- Your profile gains fields for Core chats. Core copies the database before it upgrades. Alpha 6 cannot open the upgraded profile.
+
+### Faster
+
+- Core starts the Qwen 4 profiles up to 256K with different memory settings on AMD cards. Before, long tasks dropped from more than 100 to about 40 tokens per second and stayed there. The profile files of PolyStrata stay as they are, Core uses its own copy. The safety margin for video memory is unchanged, and so are the stored values and the model.
+
+### Fixed
+
+- The answer check no longer reports a wrong calculation when a root has a sign in front of it.
+- Code inside a sentence is readable in light mode.
+- **Carry on** works after a Core task was stopped, failed or was cut off by a crash, and goes on from its saved steps.
+- Lines that Core already has and that did not change are not read again. Edits no longer fail because of invisible spaces at line ends.
+
+### Known limits
+
+- Commands run with your Windows account and are not isolated. Read a command before you allow it.
+- The second reading uses the same model as the author, so both can miss the same thing.
+- In our tests this version solves coding tasks as well as the first version of the Core space, not better, and it took longer on larger ones. See the benchmarks.
+- Undo after a command covers files in the chat's folder. It leaves out generated folders such as `.git`, `node_modules`, `build` and `bin`, folders that were empty, and anything outside, such as installed programs or databases on a server. When the chat's folder is a whole drive or user profile, commands are not tracked.
+- Files over 10 MB and files that may hold secrets are listed after a command, but marked "no undo". The same goes for files that Core could not copy in time in a very large folder.
+- A file that you or another program saves while a command runs counts as changed by that command.
+- Files that a command changes do not start a check of the work.
+
 ## 0.1.0-alpha.6 · December 28, 2026
 
 ### New

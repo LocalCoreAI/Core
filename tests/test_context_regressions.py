@@ -42,7 +42,7 @@ def test_8192_context_exhaustion_leaves_room_for_proof_and_answer():
             context.reasoning_transition_tokens <= context.effective_max_tokens)
     assert context.provider_parameters["max_output_tokens"] == context.effective_max_tokens
     assert context.provider_parameters["reasoning_budget_tokens"] == context.effective_reasoning_budget
-    assert prepared.messages[-1].content == task.content
+    assert prepared.messages[-1].content.endswith("]\n" + task.content)
 
 
 def test_recent_history_preserves_opening_instructions_latest_exchange_and_request():

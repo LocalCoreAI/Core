@@ -274,3 +274,9 @@ def test_a_long_answer_before_the_repetition_is_kept(tmp_path):
     with api:
         message = ask(api, "Explain in detail why bridges have expansion joints, step by step.")
     assert message["content"].startswith(good) and message["content"].endswith("And that is all.") and "sanitised" not in message["content"]
+
+
+@pytest.mark.parametrize("line", ["√(112.9/7) = 4.016", "SE = √(0.36 × 0.64 / 200) = 0.0339", "√ (16) = 4", "∛(8 + 19) = 3"])
+def test_roots_are_not_read_as_plain_fractions(line):
+    """A real chat showed three warnings that were all wrong, because the root sign was skipped."""
+    assert not checks.review(line, "", [], "").findings

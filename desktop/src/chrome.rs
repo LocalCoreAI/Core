@@ -238,3 +238,69 @@ pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
 pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
     None
 }
+
+/// The standard Windows folder picker.
+#[cfg(windows)]
+pub fn choose_folder() -> Option<std::path::PathBuf> {
+    use std::{ffi::c_void, os::windows::ffi::OsStringExt, ptr};
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    const DIALOG: Guid = Guid(0xdc1c5a9c, 0xe88a, 0x4dde, [0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7]);
+    const OPEN: Guid = Guid(0xd57c7288, 0xd4ad, 0x4768, [0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60]);
+    type Object = *mut *const *const c_void;
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, mode: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(class: *const Guid, outer: *const c_void, context: u32, id: *const Guid, out: *mut Object) -> i32;
+        fn CoTaskMemFree(memory: *const c_void);
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> usize;
+        fn GetWindowThreadProcessId(window: usize, process: *mut u32) -> u32;
+    }
+    // Positions in the interface tables: Release 2, Show 3, SetOptions 9, GetOptions 10, GetResult 20, GetDisplayName 5.
+    unsafe {
+        let started = CoInitializeEx(ptr::null(), 2) >= 0;
+        let mut found = None;
+        let mut dialog: Object = ptr::null_mut();
+        if CoCreateInstance(&DIALOG, ptr::null(), 1, &OPEN, &mut dialog) >= 0 && !dialog.is_null() {
+            let call = |object: Object, index: usize| *(*object).add(index);
+            let get: extern "system" fn(Object, *mut u32) -> i32 = std::mem::transmute(call(dialog, 10));
+            let set: extern "system" fn(Object, u32) -> i32 = std::mem::transmute(call(dialog, 9));
+            let show: extern "system" fn(Object, usize) -> i32 = std::mem::transmute(call(dialog, 3));
+            let result: extern "system" fn(Object, *mut Object) -> i32 = std::mem::transmute(call(dialog, 20));
+            let mut options = 0;
+            get(dialog, &mut options);
+            // Folders only, on a real drive, that exist, without changing the working directory.
+            set(dialog, options | 0x20 | 0x40 | 0x800 | 0x8);
+            // The picker belongs to Core's window, unless another program came to the front.
+            let (front, mut process) = (GetForegroundWindow(), 0);
+            GetWindowThreadProcessId(front, &mut process);
+            let owner = if process == std::process::id() { front } else { 0 };
+            let mut item: Object = ptr::null_mut();
+            if show(dialog, owner) >= 0 && result(dialog, &mut item) >= 0 && !item.is_null() {
+                let name: extern "system" fn(Object, u32, *mut *mut u16) -> i32 = std::mem::transmute(call(item, 5));
+                let mut path: *mut u16 = ptr::null_mut();
+                if name(item, 0x80058000, &mut path) >= 0 && !path.is_null() {
+                    let length = (0..32768).take_while(|i| *path.add(*i) != 0).count();
+                    found = Some(std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, length)).into());
+                    CoTaskMemFree(path.cast());
+                }
+                let release: extern "system" fn(Object) -> u32 = std::mem::transmute(call(item, 2));
+                release(item);
+            }
+            let release: extern "system" fn(Object) -> u32 = std::mem::transmute(call(dialog, 2));
+            release(dialog);
+        }
+        if started {
+            CoUninitialize();
+        }
+        found
+    }
+}
+#[cfg(not(windows))]
+pub fn choose_folder() -> Option<std::path::PathBuf> {
+    None
+}

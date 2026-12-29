@@ -1,6 +1,6 @@
 # Set up Core
 
-Download **Core-Setup-0.1.0-alpha.6-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.6). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
+Download **Core-Setup-0.1.0-alpha.7-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.7). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
 
 Close any running copy of Core. Back up the entire `%LOCALAPPDATA%\Core` profile before upgrading. Run Setup under your regular Windows account. The application installs separately in `%LOCALAPPDATA%\Programs\Core`.
 
@@ -27,7 +27,7 @@ Alpha 1 and Alpha 2 have no updater, so install this version once by hand. After
 
 - Core asks once on Home. Nothing is contacted before you choose **Turn on**. Change it later in **Settings → About**.
 - When on, Core checks this repository's releases when it opens and every six hours. New versions download in the background to `%LOCALAPPDATA%\Core\updates`. This also runs in Offline mode.
-- **Restart and update** closes Core, runs Setup and reopens Core. Drafts are kept. The button waits while a reply, task or lab run is active. The same commands are in **Ctrl+K**.
+- **Restart and update** closes Core, runs Setup without a window and reopens Core. Drafts are kept. The button waits while a reply, task or lab run is active. The same commands are in **Ctrl+K**.
 - **Check now** works with automatic updates off. It downloads a new version if there is one.
 - A file that does not match the checksum published by GitHub is deleted and never run.
 - Only copies installed with Setup can update. Unpacked builds cannot.

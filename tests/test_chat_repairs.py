@@ -52,7 +52,7 @@ def test_no_ambiguous_shortcuts(text):
         "Write Python. "+"a "*2500+"Do not execute."])
 def test_exclusions_survive_explicit_and_discovery(text):
     assert excludes_execution(text)
-    selection=asyncio.run(select_tools(text,None,Settings(verification="local"),("python","workspace"),True))
+    selection=asyncio.run(select_tools(text,None,Settings(verification="local"),("python",),True))
     assert not selection.answer_tool
     assert not any(t.permission=="sandbox_python" for t in selection.offered)
 

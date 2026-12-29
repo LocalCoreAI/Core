@@ -114,6 +114,9 @@ def equations(text: str, review: Review):
             begins = match.start() + len(match[0]) - len(match[0].lstrip())
             if begins and (line[begins - 1] == "," or (line[begins] == "(" and line[begins - 1].isalnum())):
                 continue
+            # The match starts inside a root, so the numbers alone are not the calculation that was written.
+            if re.search(r"[√∛∜]\s*[(\s]*$", line[:begins]):
+                continue
             # Part of a longer calculation, a formula with names in it, or a result with more to come.
             if before and (before[-1] in "+*/×÷^)(" or before[-1].isdigit() or (before[-1] in "-–" and before.strip(" -–"))):
                 continue

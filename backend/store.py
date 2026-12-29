@@ -58,6 +58,11 @@ MIGRATIONS = (
     CREATE TABLE memories(id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL,
         text TEXT NOT NULL, previous TEXT, origin TEXT NOT NULL, chat TEXT REFERENCES conversations(id) ON DELETE SET NULL,
         message TEXT, created TEXT NOT NULL, updated TEXT NOT NULL);""",
+    """ALTER TABLE conversations ADD COLUMN kind TEXT NOT NULL DEFAULT 'thread';
+    ALTER TABLE conversations ADD COLUMN folder TEXT;
+    ALTER TABLE conversations ADD COLUMN access TEXT NOT NULL DEFAULT 'edit';
+    CREATE TABLE core_context(chat TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        after TEXT NOT NULL, document TEXT NOT NULL);""",
 )
 
 
@@ -239,18 +244,41 @@ class Store:
                 **self._conversation(row).model_dump(), messages=self._messages(db, conversation_id)
             )
 
-    def create(self, project_id: str | None = None) -> ConversationDetail:
+    def create(self, project_id: str | None = None, *, kind: str = "thread", folder: str | None = None,
+               access: str = "edit") -> ConversationDetail:
         created = now()
-        conversation = ConversationDetail(project_id=project_id, id=str(uuid4()), title="New conversation", created_at=created, updated_at=created,
+        conversation = ConversationDetail(kind=kind, folder=folder, access=access, project_id=project_id, id=str(uuid4()), title="New conversation", created_at=created, updated_at=created,
                                           messages=[])
         with self.connection() as db:
             if project_id and not db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone():
                 raise AppError("Project not found.", 404)
             db.execute(
-                "INSERT INTO conversations(id,title,created_at,updated_at,project_id) VALUES (?,?,?,?,?)",
-                (conversation.id, conversation.title, created, created, project_id),
+                "INSERT INTO conversations(id,title,created_at,updated_at,project_id,kind,folder,access) VALUES (?,?,?,?,?,?,?,?)",
+                (conversation.id, conversation.title, created, created, project_id, kind, folder, access),
             )
         return conversation
+
+    def summary(self, conversation_id: str) -> Conversation:
+        with self.connection() as db:
+            return self._conversation(self._row(db, conversation_id))
+
+    def change_core(self, conversation_id: str, folder: str | None, access: str | None) -> Conversation:
+        with self.connection() as db:
+            if self._row(db, conversation_id)["kind"] != "core":
+                raise AppError("Only Core chats have a folder and access level.", 409)
+            db.execute("UPDATE conversations SET folder = coalesce(?, folder), access = coalesce(?, access) WHERE id = ?",
+                       (folder, access, conversation_id))
+            return self._conversation(self._row(db, conversation_id))
+
+    def core_context(self, conversation_id: str) -> tuple[str, str] | None:
+        """What the model still remembers of a Core chat, and the reply it goes up to."""
+        with self.connection() as db:
+            row = db.execute("SELECT after, document FROM core_context WHERE chat = ?", (conversation_id,)).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def save_core_context(self, conversation_id: str, after: str, document: str):
+        with self.connection() as db:
+            db.execute("INSERT OR REPLACE INTO core_context VALUES (?,?,?)", (conversation_id, after, document))
 
     def rename(self, conversation_id: str, title: str) -> Conversation:
         with self.connection() as db:
@@ -269,7 +297,11 @@ class Store:
             sweep(db)
 
     def plan(self, conversation_id: str, action: Generate) -> list[Message]:
-        messages = self.conversation(conversation_id).messages
+        chat = self.conversation(conversation_id)
+        messages = chat.messages
+        if action.mode == "continue" and chat.kind == "core" and messages and messages[-1].role == "assistant" and messages[-1].status != "complete":
+            # A stopped task goes on from its saved steps, whatever stopped it.
+            return [*messages, Message(id=str(uuid4()), role="user", content="Carry on.", created_at=now())]
         if action.mode == "continue":
             if not messages or messages[-1].role != "assistant" or messages[-1].finish_reason != "length":
                 raise AppError("Continue is available on the latest reply that reached its token limit.", 409)
@@ -319,8 +351,8 @@ class Store:
                 common += 1
             if common < len(current):
                 branch = str(uuid4())
-                db.execute("INSERT INTO conversations(id,title,created_at,updated_at,automatic_title,project_id) VALUES(?,?,?,?,0,?)",
-                           (branch, ("Original · " + row["title"])[:120], now(), now(), row["project_id"]))
+                db.execute("INSERT INTO conversations(id,title,created_at,updated_at,automatic_title,project_id,kind,folder,access) VALUES(?,?,?,?,0,?,?,?,?)",
+                           (branch, ("Original · " + row["title"])[:120], now(), now(), row["project_id"], row["kind"], row["folder"], row["access"]))
                 for index, old in enumerate(current):
                     clone = old.model_copy(update={"id": str(uuid4())})
                     db.execute("INSERT INTO messages VALUES(?,?,?,?,?)",

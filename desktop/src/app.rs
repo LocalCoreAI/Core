@@ -14,8 +14,8 @@ use crate::{
     bridge::{Bridge, Change, DEFAULT_URL, Snapshot},
     domain::{
         AvailableTool, ContextChanged, ContextPolicy, Conversation, Effort, EngineContext,
-        Generate, GenerateAction, History, ImageRef, Model, Optimization, Project, ProviderStatus,
-        Role, Settings, Source, Status, Turn, Verbosity, Verification, Vision, WebApproval,
+        Generate, GenerateAction, History, ImageRef, Model, Optimization, Personality, Project, ProviderStatus,
+        Access, Role, Settings, Source, Space, Status, Turn, Verbosity, Verification, Vision, WebApproval,
     },
 };
 
@@ -50,6 +50,8 @@ pub struct Presented {
     pub turn: Turn,
     pub answer: markdown::Content,
     pub reasoning: markdown::Content,
+    /// What Core did, ready to draw.
+    pub work: crate::steps::Work,
     /// How much of the reply is on screen. A source number still arriving waits for its end.
     shown: usize,
 }
@@ -68,6 +70,7 @@ impl Presented {
         };
         Self {
             shown: turn.content.len(),
+            work: crate::steps::Work::of(&turn),
             turn,
             answer,
             reasoning,
@@ -127,9 +130,15 @@ pub(crate) struct Preferences {
     pub(crate) gpu: bool,
     #[serde(default)]
     network_mode: Option<String>,
-    /// Set once the person has said how Core may use the web.
+    /// The space that was open last, and what a new Core chat starts with.
     #[serde(default)]
-    web_ok: bool,
+    pub(crate) space: Space,
+    #[serde(default)]
+    pub(crate) core_folder: Option<String>,
+    #[serde(default)]
+    pub(crate) core_recent: Vec<String>,
+    #[serde(default)]
+    pub(crate) core_access: Access,
     #[serde(default)]
     pub(crate) appearance: u8,
     /// None until the person has answered. Nothing is contacted before that.
@@ -163,6 +172,10 @@ impl Preferences {
     }
 
     fn load(endpoint: &str) -> Self {
+        // Tests share one profile and run at the same time.
+        if cfg!(test) {
+            return Self::default();
+        }
         Self::path(endpoint)
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -229,7 +242,7 @@ pub struct CoreApp {
     pub effort_menu: Option<usize>,
     /// The network mode the running service uses now.
     pub network_live: String,
-    pub web_ask: bool,
+    pub core: crate::space::State,
     pub effort_focus: bool,
     pub speech: crate::assist::Speech,
     pub memories: crate::assist::Memories,
@@ -256,8 +269,6 @@ pub struct CoreApp {
     pub workspace: Option<(Uuid, crate::domain::Artifact)>,
     pub workspace_tab: &'static str,
     pub file_index: usize,
-    pub resume_passing: bool,
-    pub resume_run: Option<Uuid>,
     pub allow_execution: bool,
     draft_due: Option<Instant>,
     pub memory: String,
@@ -268,6 +279,8 @@ pub struct CoreApp {
     pub inference: Option<crate::domain::Endpoint>,
     pub adapter: &'static str,
     pub personal_instructions: Option<String>,
+    /// The assistant's name while it is being changed.
+    pub assistant_name: Option<String>,
     pub conversations: Vec<Conversation>,
     pub palette: Option<String>,
     pub command_index: usize,
@@ -300,7 +313,6 @@ pub struct CoreApp {
     pub send_motion: Animation<bool>,
     pub pulse: f32,
     notice_until: Option<Instant>,
-    pub plans: HashSet<Uuid>,
     pub tool_details: HashSet<Uuid>,
     pub raw_tools: HashSet<Uuid>,
     pub test_options: bool,
@@ -480,7 +492,6 @@ pub enum Message {
     PickOptimization(Optimization),
     PickVerification(Verification),
     ToolCatalog(Result<Vec<AvailableTool>, String>),
-    Plan(Uuid),
     ToggleToolDetails(Uuid),
     ToggleRawTools(Uuid),
     ToggleTestOptions,
@@ -521,6 +532,10 @@ pub enum Message {
     PersonalInstructions(text_editor::Action),
     SaveInstructions,
     ToggleCorePrompt,
+    ToggleDate,
+    PickPersonality(Personality),
+    AssistantName(String),
+    SaveAssistantName,
     SaveProfile,
     ToggleMore,
     TogglePin,
@@ -536,9 +551,8 @@ pub enum Message {
     Flash(&'static str),
     NetworkMode(&'static str),
     NetworkChanged(Result<String, String>),
+    Core(crate::space::Act),
     Web,
-    WebAllow(WebApproval),
-    WebLater,
     PickWebApproval(WebApproval),
     WebSaved(Result<(Option<String>, Settings), String>),
     OpenLink(String),
@@ -547,7 +561,6 @@ pub enum Message {
     TaskTab(&'static str, usize),
     ReviewItem(usize, bool),
     Reviewed(Uuid, Result<Vec<usize>, String>),
-    Resume(Option<Uuid>, bool),
     ExportArtifact(Uuid),
     Exported(Result<crate::domain::Export, String>),
     Import(bool),
@@ -628,6 +641,7 @@ impl CoreApp {
         let preferences = Preferences::load(&endpoint);
         let now = Instant::now();
         let visible = preferences.sidebar_visible;
+        let space = preferences.space;
         let mut state = Self {
             update: Default::default(),
             updatable: !cfg!(test) && update::installed(),
@@ -677,7 +691,10 @@ impl CoreApp {
             instructions: text_editor::Content::new(),
             effort_menu: None,
             network_live: std::env::var("CORE_NETWORK").unwrap_or_else(|_| "offline".into()),
-            web_ask: false,
+            core: crate::space::State {
+                space,
+                ..Default::default()
+            },
             effort_focus: false,
             speech: Default::default(),
             memories: Default::default(),
@@ -703,8 +720,6 @@ impl CoreApp {
             workspace: None,
             workspace_tab: "Files",
             file_index: 0,
-            resume_passing: false,
-            resume_run: None,
             allow_execution: false,
             draft_due: None,
             memory: String::new(),
@@ -715,6 +730,7 @@ impl CoreApp {
             inference: None,
             adapter: "polystrata",
             personal_instructions: None,
+            assistant_name: None,
             conversations: Vec::new(),
             palette: None,
             command_index: 0,
@@ -755,7 +771,6 @@ impl CoreApp {
             send_motion: Animation::new(false),
             pulse: 0.0,
             notice_until: None,
-            plans: HashSet::new(),
             tool_details: HashSet::new(),
             raw_tools: HashSet::new(),
             test_options: false,
@@ -920,6 +935,12 @@ impl CoreApp {
                         Key::Character(".") if modifiers.command() => Some(Message::QuickSetup),
                         Key::Character("o") if modifiers.command() => Some(Message::Browse),
                         Key::Character("d") if modifiers.command() => Some(Message::Dictate),
+                        Key::Character("1") if modifiers.command() => {
+                            Some(Message::Core(crate::space::Act::Go(Space::Thread)))
+                        }
+                        Key::Character("2") if modifiers.command() => {
+                            Some(Message::Core(crate::space::Act::Go(Space::Core)))
+                        }
                         Key::Character("n") if modifiers.command() => Some(Message::Create),
                         Key::Character("k") if modifiers.command() => Some(Message::Palette),
                         Key::Character("f") if modifiers.command() => Some(Message::SearchHistory),
@@ -1018,15 +1039,6 @@ impl CoreApp {
                 0..0,
                 [
                     ("New conversation     Ctrl+N", Create),
-                    (
-                        "Thread · everyday chat",
-                        PickVerification(Verification::Auto),
-                    ),
-                    ("Core · agent mode", PickVerification(Verification::Local)),
-                    (
-                        "Direct · disable tools",
-                        PickVerification(Verification::Off),
-                    ),
                     ("Files in this chat", Sources),
                     (
                         "Context and token usage",
@@ -1046,6 +1058,23 @@ impl CoreApp {
                     ("Performance lab", Lab("open")),
                 ],
             );
+        }
+        if self.settings_editable() {
+            use crate::space::Act;
+            list.insert(
+                1,
+                if self.in_core() {
+                    ("Go to Thread     Ctrl+1", Core(Act::Go(Space::Thread)))
+                } else {
+                    ("Go to Core     Ctrl+2", Core(Act::Go(Space::Core)))
+                },
+            );
+            if self.in_core() {
+                list.insert(2, ("Choose the folder Core works in", Core(Act::PickFolder)));
+                if self.selected.is_some() {
+                    list.insert(3, ("Tidy up the context", Core(Act::Compact)));
+                }
+            }
         }
         if self.selected.is_some() && self.settings_editable() {
             list.push(("Chat options", ToggleMore));
@@ -1100,7 +1129,7 @@ impl CoreApp {
             })
     }
     /// Turns web access on or off as one step: the network policy, then the tools.
-    fn save_web(&mut self, on: bool, approval: Option<WebApproval>) -> Task<Message> {
+    fn save_web(&mut self, on: bool) -> Task<Message> {
         let (Some(bridge), Some(mut settings)) = (self.bridge.clone(), self.settings.clone())
         else {
             return Task::none();
@@ -1116,16 +1145,12 @@ impl CoreApp {
                 settings.verification = Verification::Auto;
             }
         }
-        if let Some(approval) = approval {
-            settings.web_approval = approval;
-        }
         // Connected also serves configured services, so only the person changes that one.
         let mode = match (on, self.network_live.as_str()) {
             (true, "offline") => Some("local-first"),
             (false, "local-first") => Some("offline"),
             _ => None,
         };
-        self.web_ask = false;
         self.saving = true;
         Task::perform(
             async move {
@@ -1155,7 +1180,7 @@ impl CoreApp {
             .iter()
             .filter(|c| {
                 c.archived == self.archived
-                    && c.project_id == self.project.as_ref().map(|p| p.id)
+                    && self.listed(c)
                     && (query.is_empty()
                         || c.title.to_lowercase().contains(&query)
                         || self.hits.contains_key(&c.id))
@@ -1306,15 +1331,14 @@ impl CoreApp {
             && !self.task_rows.iter().any(|r| r.state == "running")
     }
 
-    fn save_preferences(&mut self) {
+    pub(crate) fn save_preferences(&mut self) {
         if self.preferences.store(&self.endpoint).is_err() {
             self.error = Some("Could not save desktop preferences for the next launch.".into());
         }
     }
 
     pub(crate) fn draft_key(&self) -> String {
-        self.selected
-            .or_else(|| self.project.as_ref().map(|p| p.id))
+        self.draft_slot()
             .map(|id| id.to_string())
             .unwrap_or_else(|| "personal".to_string())
     }
@@ -1340,7 +1364,7 @@ impl CoreApp {
         self.save_preferences();
     }
 
-    fn remember_draft(&mut self) {
+    pub(crate) fn remember_draft(&mut self) {
         if self.draft_due.is_some() {
             self.persist_prompt()
         }
@@ -1357,11 +1381,7 @@ impl CoreApp {
             || !draft.prompt.text().is_empty()
             || !draft.tests.text().is_empty()
         {
-            self.drafts.insert(
-                self.selected
-                    .or_else(|| self.project.as_ref().map(|p| p.id)),
-                draft,
-            );
+            self.drafts.insert(self.draft_slot(), draft);
         }
     }
 
@@ -1378,7 +1398,7 @@ impl CoreApp {
         self.test_options = false;
     }
 
-    fn clear_search(&mut self) {
+    pub(crate) fn clear_search(&mut self) {
         self.query_epoch += 1;
         self.hits.clear();
         self.history_query.clear();
@@ -1386,14 +1406,13 @@ impl CoreApp {
         self.found = None;
     }
 
-    fn switch_chat(&mut self, id: Option<Uuid>) {
+    pub(crate) fn switch_chat(&mut self, id: Option<Uuid>) {
         self.found = None;
         self.stop_voice();
         self.visible_turns = 48;
         self.preview_source = None;
         self.remember_draft();
         self.workspace = None;
-        self.resume_run = None;
         self.allow_execution = false;
         self.include_sources = true;
         self.share = false;
@@ -1409,7 +1428,7 @@ impl CoreApp {
         self.selected = id;
         let draft = self
             .drafts
-            .remove(&id.or_else(|| self.project.as_ref().map(|p| p.id)))
+            .remove(&self.draft_slot())
             .unwrap_or_default();
         self.composer = draft.prompt;
         self.pictures = draft.pictures;
@@ -1430,7 +1449,6 @@ impl CoreApp {
         self.test_options = false;
         self.selection = None;
         self.reasoning_open.clear();
-        self.plans.clear();
         self.tool_details.clear();
         self.raw_tools.clear();
         self.rename = None;
@@ -1975,25 +1993,13 @@ impl CoreApp {
             Message::Web if self.settings_editable() => {
                 if self.web_blocked() {
                     self.flash("This project blocks web access");
-                } else if self.web_on() {
-                    return self.save_web(false, None);
-                } else if self.preferences.web_ok {
-                    return self.save_web(true, None);
                 } else {
-                    self.web_ask = !self.web_ask;
-                    // In settings the question sits under the switch. Elsewhere it opens in the message box.
-                    self.quick_setup = false;
-                    self.source_panel = false;
+                    return self.save_web(!self.web_on());
                 }
             }
-            Message::WebAllow(approval) if self.settings_editable() => {
-                self.preferences.web_ok = true;
-                self.save_preferences();
-                return self.save_web(true, Some(approval));
-            }
-            Message::WebLater => self.web_ask = false,
-            Message::Escape if self.web_ask => {
-                self.web_ask = false;
+            Message::Core(act) => return self.core_act(act),
+            Message::Escape if self.core.folders => {
+                self.core.folders = false;
                 return focus_box();
             }
             Message::PickWebApproval(approval) if self.settings_editable() => {
@@ -2527,19 +2533,6 @@ impl CoreApp {
                     }
                 }
             }
-            Message::Resume(id, passing) if self.settings_editable() => {
-                self.workspace = None;
-                self.resume_passing = passing;
-                self.resume_run = id;
-                if id.is_some()
-                    && let Some(mut s) = self.settings.clone()
-                    && s.verification != Verification::Local
-                {
-                    s.verification = Verification::Local;
-                    return Task::batch([self.save_settings(s), focus_box()]);
-                }
-                return focus_box();
-            }
             Message::ExportArtifact(run) if self.settings_editable() => {
                 if let (Some(b), Some(chat)) = (self.bridge.clone(), self.selected) {
                     self.saving = true;
@@ -2683,6 +2676,11 @@ impl CoreApp {
                 self.saving = false;
                 if let Some(path) = path {
                     return self.handle(Message::DropText(path));
+                }
+            }
+            Message::DropText(path) if self.in_core() && path.is_dir() => {
+                if self.settings_editable() {
+                    return self.core_act(crate::space::Act::Folder(Some(path)));
                 }
             }
             Message::DropText(path) if crate::pictures::supported(&path) => {
@@ -3033,6 +3031,10 @@ impl CoreApp {
                     || self.more
                     || self.search_open
                     || self.palette.is_some() => {}
+            Message::Send if self.in_core() && self.folder().is_none() => {
+                self.core.folders = true;
+                self.flash("Choose a folder for Core first");
+            }
             Message::Compose(action) => {
                 if self.can_draft() || !action.is_edit() {
                     if action.is_edit() {
@@ -3090,7 +3092,6 @@ impl CoreApp {
             }
             Message::Edit(id) if !self.busy() => {
                 self.stop_voice();
-                self.resume_run = None;
                 if let Some(turn) = self.latest_prompt().filter(|turn| turn.id == id).cloned() {
                     if self.edit.is_none()
                         && let Some(chat) = self.selected
@@ -3125,7 +3126,7 @@ impl CoreApp {
                 self.review_key = None;
                 if let Some(b) = self.bridge.clone() {
                     return Task::perform(
-                        async move { b.approve(id, key, allow).await.map_err(|e| e.to_string()) },
+                        async move { b.approve(id, key, allow, false).await.map_err(|e| e.to_string()) },
                         Message::Approved,
                     );
                 }
@@ -3175,20 +3176,12 @@ impl CoreApp {
             }
             Message::PickVerification(verification) if self.settings_editable() => {
                 if let Some(mut settings) = self.settings.clone() {
-                    if verification != Verification::Local {
-                        self.resume_run = None;
-                    }
                     settings.verification = verification;
                     return self.save_settings(settings);
                 }
             }
             Message::ToolCatalog(Ok(tools)) => self.tool_catalog = tools,
             Message::ToolCatalog(Err(error)) => self.error = Some(error),
-            Message::Plan(id) => {
-                if !self.plans.remove(&id) {
-                    self.plans.insert(id);
-                }
-            }
             Message::ToggleRawTools(id) => {
                 if !self.raw_tools.remove(&id) {
                     self.raw_tools.insert(id);
@@ -3280,6 +3273,32 @@ impl CoreApp {
                     return self.save_settings(settings);
                 }
             }
+            Message::ToggleDate if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    settings.date_awareness = !settings.date_awareness;
+                    return self.save_settings(settings);
+                }
+            }
+            Message::PickPersonality(personality) if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    settings.personality = personality;
+                    return self.save_settings(settings);
+                }
+            }
+            Message::AssistantName(value) => {
+                // The same characters the service refuses.
+                let name = value.chars().filter(|c| !c.is_control() && !"[]{}<>".contains(*c));
+                self.assistant_name = Some(name.take(40).collect());
+            }
+            Message::SaveAssistantName if self.settings_editable() => {
+                if let (Some(mut settings), Some(name)) =
+                    (self.settings.clone(), self.assistant_name.clone())
+                {
+                    settings.assistant_name = name.trim().into();
+                    self.assistant_name = Some(settings.assistant_name.clone());
+                    return self.save_settings(settings);
+                }
+            }
             Message::ToggleAutoVerify if self.settings_editable() => {
                 if let Some(mut settings) = self.settings.clone() {
                     settings.auto_verify = !settings.auto_verify;
@@ -3356,6 +3375,9 @@ impl CoreApp {
                 match result {
                     Ok(settings) => {
                         self.settings_note();
+                        if self.assistant_name.as_ref() == Some(&settings.assistant_name) {
+                            self.assistant_name = None;
+                        }
                         if self.personal_instructions.as_ref() == Some(&settings.system_prompt) {
                             self.personal_instructions = None;
                             self.flash("Instructions saved");
@@ -3744,6 +3766,7 @@ impl CoreApp {
 
     fn apply_history(&mut self, history: History) {
         self.switch_chat(Some(history.summary.id));
+        self.enter(history.summary.kind);
         self.project = self
             .projects
             .iter()
@@ -3769,7 +3792,7 @@ impl CoreApp {
         };
         self.source_epoch += 1;
         self.saving = true;
-        let project = self.project.as_ref().map(|p| p.id);
+        let new = self.new_chat();
         if let Some(id) = self.selected {
             Task::perform(
                 async move {
@@ -3782,7 +3805,7 @@ impl CoreApp {
         } else {
             Task::perform(
                 async move {
-                    let h = b.create(project).await.map_err(|e| e.to_string())?;
+                    let h = b.create(&new).await.map_err(|e| e.to_string())?;
                     let sources = b
                         .sources(h.summary.id, change, remove)
                         .await
@@ -3890,7 +3913,7 @@ impl CoreApp {
         }
     }
 
-    fn load(&mut self, id: Uuid) -> Task<Message> {
+    pub(crate) fn load(&mut self, id: Uuid) -> Task<Message> {
         let Some(bridge) = self.bridge.clone() else {
             return Task::none();
         };
@@ -3985,9 +4008,11 @@ impl CoreApp {
     }
 
     fn generate(&mut self, action: GenerateAction) -> Task<Message> {
-        let (Some(bridge), Some(settings)) = (self.bridge.clone(), self.settings.clone()) else {
+        let (Some(bridge), Some(mut settings)) = (self.bridge.clone(), self.settings.clone())
+        else {
             return Task::none();
         };
+        settings.user_name = self.preferences.name.trim().into();
         self.error = None;
         self.notice = None;
         self.pinned = true;
@@ -3999,19 +4024,10 @@ impl CoreApp {
         );
         self.quick_setup = false;
         self.source_panel = false;
-        self.web_ask = false;
         let tests = self.verification_tests.text();
         let attach = consumes_draft && settings.verification != Verification::Off;
         let include_tests = attach && settings.auto_verify && !tests.trim().is_empty();
         let request = Generate {
-            resume_passing: self.resume_passing
-                && self.resume_run.is_some()
-                && matches!(action, GenerateAction::Send { .. }),
-            resume_run: if matches!(action, GenerateAction::Send { .. }) {
-                self.resume_run
-            } else {
-                None
-            },
             ask_execution: true,
             allow_execution: std::mem::take(&mut self.allow_execution),
             include_sources: self.include_sources,
@@ -4035,7 +4051,7 @@ impl CoreApp {
             verification_tests: include_tests.then_some(tests),
         };
         let (task, handle) = Task::run(
-            bridge.generate(self.selected, request, self.project.as_ref().map(|p| p.id)),
+            bridge.generate(self.selected, request, self.new_chat()),
             move |change| Message::Stream(epoch, change.map_err(|e| e.to_string())),
         )
         .abortable();
@@ -4062,13 +4078,14 @@ impl CoreApp {
                 if let Some(job) = self.active.as_mut() {
                     job.id = Some(id);
                 }
+                self.core.since = Some(self.now);
+                self.core.tidied = None;
                 self.entrance = Animation::new(false)
                     .duration(Duration::from_millis(360))
                     .go(true, self.now);
                 self.found = None;
                 self.transcript = messages.into_iter().map(Presented::new).collect();
                 if self.active.as_ref().is_some_and(|job| job.consumes_draft) {
-                    self.resume_run = None;
                     self.fresh_files.clear();
                     self.finish_composing();
                     self.persist_prompt();
@@ -4128,6 +4145,7 @@ impl CoreApp {
                         self.review_key = None;
                     }
                     entry.turn.tool_runs = runs;
+                    entry.work = crate::steps::Work::of(&entry.turn);
                 }
             }
             Ok(Change::Progress { id, updates }) => {
@@ -4137,6 +4155,16 @@ impl CoreApp {
                     .filter(|entry| entry.turn.id == id)
                 {
                     entry.turn.updates = updates;
+                    entry.work = crate::steps::Work::of(&entry.turn);
+                }
+            }
+            Ok(Change::Work { id, work }) => {
+                if let Some(entry) = self
+                    .transcript
+                    .last_mut()
+                    .filter(|entry| entry.turn.id == id)
+                {
+                    entry.turn.work = Some(work);
                 }
             }
             Ok(Change::Checks { id, checks }) => {
@@ -4267,6 +4295,11 @@ fn bottom() -> Task<Message> {
 }
 
 #[cfg(test)]
+pub(crate) fn connected_for_test() -> CoreApp {
+    tests::ready()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4326,6 +4359,8 @@ mod tests {
             ("setup", 1440, 900, 1.),
             ("home", 980, 740, 1.5),
             ("profile", 1110, 780, 1.25),
+            ("profile", 1110, 1500, 1.),
+            ("profile", 560, 1700, 1.),
             ("project", 1180, 770, 1.),
             ("chat", 1230, 780, 1.),
             ("verified", 900, 700, 1.),
@@ -4348,8 +4383,6 @@ mod tests {
             ("picture-open", 1000, 700, 1.),
             ("long", 1000, 720, 1.),
             ("light-long", 520, 640, 1.),
-            ("web-ask", 1190, 770, 1.),
-            ("web-ask", 520, 600, 1.),
             ("web-run", 1100, 700, 1.),
             ("web-answer", 1100, 760, 1.),
             ("web-answer", 560, 640, 1.),
@@ -4362,8 +4395,33 @@ mod tests {
             ("assist-offer", 900, 640, 1.),
             ("assist-fetch", 620, 640, 1.),
             ("assist-read", 900, 640, 1.),
+            ("skim", 1150, 1180, 1.),
+            ("skim-light", 900, 1240, 1.),
+            ("skim-details", 760, 1500, 1.),
+            ("skim-short", 1000, 640, 1.),
+            ("core-home", 1190, 770, 1.),
+            ("core-start", 1000, 700, 1.),
+            ("core-folders", 1100, 760, 1.),
+            ("core-run", 1190, 1000, 1.),
+            ("core-run-small", 520, 700, 1.),
+            ("core-ask", 1100, 760, 1.),
+            ("core-ask-edit", 760, 700, 1.),
+            ("core-check", 1190, 900, 1.),
+            ("core-done", 1190, 860, 1.),
+            ("core-done-light", 1190, 860, 1.),
+            ("core-open", 1000, 1300, 1.),
+            ("core-context", 1100, 760, 1.),
+            ("core-settings", 1200, 1000, 1.),
         ] {
+            // CORE_SCENES=skim,home draws only scenes that start with one of these.
+            if std::env::var("CORE_SCENES")
+                .is_ok_and(|only| !only.split(',').any(|name| scene.starts_with(name)))
+            {
+                continue;
+            }
             let (mut app, _) = CoreApp::boot();
+            // Earlier tests may have saved another space.
+            app.enter(Space::Thread);
             app.chrome = true;
             app.entrance = Animation::new(true);
             app.checking = false;
@@ -4371,6 +4429,8 @@ mod tests {
             app.preferences.appearance = if matches!(
                 scene,
                 "light-bubbles"
+                    | "skim-light"
+                    | "core-done-light"
                     | "assist-files-light"
                     | "assist-listen-light"
                     | "light-pictures"
@@ -4386,7 +4446,6 @@ mod tests {
                 0
             };
             app.preferences.name = "Alex".into();
-            app.web_ask = scene == "web-ask";
             if matches!(
                 scene,
                 "web-run" | "web-answer" | "web-approve" | "web-settings"
@@ -4526,6 +4585,7 @@ size: 0,
                     | "web-answer"
                     | "web-approve"
             ) || scene.starts_with("assist")
+                || scene.starts_with("skim")
             {
                 let mut chat = history();
                 chat.messages[0].content = "How do I count the unique values in a list?".into();
@@ -4555,6 +4615,19 @@ size: 0,
                     if scene == "light-pictures" {
                         chat.messages[0].images = refs;
                     }
+                }
+                if scene.starts_with("skim") {
+                    chat.messages[0].content = "Does the regression line fit, and what does it predict for 2014?".into();
+                    let t = &mut chat.messages[1];
+                    t.content = if scene == "skim-short" {
+                        "Yes. The slope is positive, so sales grew each year.".into()
+                    } else {
+                        "Sales grew every year. The line predicts about **187 thousand** units for 2014.\n\n## Sales by year\n\n```text\n2008   ███████████████ 155\n2010   ████████████████ 166\n2012   █████████████████ 175\n2014   ██████████████████ 187  predicted\n```\n\n## How close the line is\n\n| Year | Actual | Predicted |\n|---|---|---|\n| 2010 | 166 | 165.9 |\n| 2012 | 175 | 176.5 |\n\n## On your calculator\n\n```text\nSTAT → Edit → L1 = years, L2 = sales\n                │\n                ▼\nSTAT → CALC → LinReg → store in Y1\n```\n\n2014 lies outside the data, so treat it as an estimate.".into()
+                    };
+                    t.reasoning = "The slope is 5.3.".into();
+                    t.checks = serde_json::from_value(serde_json::json!([
+                        {"kind":"arithmetic","status":"open","count":3,"detail":"The calculation gives 187.1."}])).unwrap();
+                    t.tool_runs = vec![serde_json::from_value(serde_json::json!({"name":"calculate","display_name":"Calculator","ok":true,"status":"succeeded","output":"{\"result\":\"187.1\"}","duration_ms":2,"inputs":{"expression":"112.9+5.3*14"}})).unwrap()];
                 }
                 if scene == "web-answer" {
                     chat.messages[0].content = "How much does an RX 9070 XT cost right now?".into();
@@ -4695,6 +4768,9 @@ size: 0,
                         project_id: None,
                         updated_at: String::new(),
                         archived: true,
+                        kind: Space::Thread,
+                        folder: None,
+                        access: Access::Edit,
                     });
                 }
                 if scene == "search" {
@@ -4710,7 +4786,7 @@ size: 0,
                 } else {
                     app.clear_search();
                 }
-                if scene == "verified" {
+                if matches!(scene, "verified" | "skim-details") {
                     app.tool_details.insert(Uuid::from_u128(2));
                 }
             }
@@ -4764,6 +4840,9 @@ size: 0,
                     app.lab.rows=serde_json::from_value(serde_json::json!([{"id":"1","created":"2026-12-19T16:00:00Z","suite":"direct","elapsed_ms":532.0,"success":false,"model":"Local model","reasoning":"default","failure":"Output reached the token limit."}])).unwrap();
                 }
                 _ => {}
+            }
+            if scene.starts_with("core") {
+                core_scene(&mut app, scene);
             }
             if scene == "options" {
                 // Reuse exactly the widget cache that the window reuses between frames.
@@ -5078,6 +5157,91 @@ size: 0,
         let _ = app.update(Message::Traverse(false));
         assert!(!app.effort_focus);
         assert_eq!(app.composer.text(), "keep me");
+    }
+    /// A made-up job with every kind of step.
+    fn core_scene(app: &mut CoreApp, scene: &str) {
+        let folder = "C:\\Users\\Alex\\Projects\\shop-api";
+        app.preferences.core_folder = (scene != "core-start").then(|| folder.into());
+        app.preferences.core_recent = vec![folder.into(), "C:\\Users\\Alex\\Projects\\website".into()];
+        app.enter(Space::Core);
+        for model in &mut app.provider.as_mut().unwrap().models {
+            model.capabilities.native_tools = true;
+        }
+        app.conversations = serde_json::from_value(serde_json::json!([
+            {"id":Uuid::nil(),"title":"Totals are wrong with a discount","kind":"core","folder":folder,"access":"edit"},
+            {"id":Uuid::from_u128(5),"title":"Add a health check","kind":"core","folder":folder},
+            {"id":Uuid::from_u128(6),"title":"Fix the menu on phones","kind":"core","folder":"C:\\Users\\Alex\\Projects\\website"},
+            {"id":Uuid::from_u128(7),"title":"A Thread chat","kind":"thread"}])).unwrap();
+        app.core.folders = scene == "core-folders";
+        if matches!(scene, "core-home" | "core-start" | "core-folders") {
+            return;
+        }
+        if scene == "core-settings" {
+            app.inspector_open = true;
+            app.inspector_settings = true;
+            app.settings_section = "Agents & tools";
+            app.panel_motion = Animation::new(true);
+        }
+        let file = format!("{folder}\\shop\\cart.py");
+        let ok = |name: &str, ms: u32, inputs: serde_json::Value, output: serde_json::Value| serde_json::json!({"name":name,"ok":true,"status":"succeeded","duration_ms":ms,"inputs":inputs,"output":output.to_string()});
+        let mut runs = vec![
+            ok("update_plan", 1, serde_json::json!({}), serde_json::json!({"steps":[
+                {"text":"Find where totals are calculated","status":"done"},
+                {"text":"Fix the discount","status":if scene.starts_with("core-run") {"doing"} else {"done"}},
+                {"text":"Run the tests","status":if scene.starts_with("core-run") {"todo"} else {"done"}}]})),
+            ok("search_text", 40, serde_json::json!({"text":"discount","path":folder}), serde_json::json!({"text":"shop/cart.py:12: discount","count":4})),
+            ok("read_file", 4, serde_json::json!({"path":file}), serde_json::json!({"path":file,"text":"def total(items):","start":1,"end":60,"total":60})),
+            ok("read_file", 4, serde_json::json!({"path":format!("{folder}\\tests\\test_cart.py")}), serde_json::json!({"path":"","text":"","start":1,"end":60,"total":60})),
+            serde_json::json!({"name":"run_command","ok":false,"status":"failed","error_code":"unsuccessful_result","duration_ms":2900,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"exit_code\":1,\"output\":\"F..                                      [100%]\\nE   assert 92.0 == 90.0\\n1 failed, 2 passed in 0.31s\",\"timed_out\":false}"}),
+            ok("edit_file", 6, serde_json::json!({"path":file}), serde_json::json!({"path":file,"added":2,"removed":1,"created":false,"diff":"@@ -10,5 +10,6 @@\n def total(items, discount=0):\n     subtotal = sum(i.price * i.count for i in items)\n-    return subtotal * (1 - discount) + shipping(items)\n+    # Shipping is part of the discount since version 2.\n+    return (subtotal + shipping(items)) * (1 - discount)\n"})),
+        ];
+        let mut turn = serde_json::json!({"id":Uuid::from_u128(2),"role":"assistant","status":"running","content":"","reasoning":"x",
+            "updates":[{"text":"I’ll look at how totals are calculated first.","tools":1},{"text":"The discount leaves out shipping. A test shows it, so I’m fixing that line.","tools":5}],
+            "metrics":{"core_context_tokens":{"value":11840,"source":"estimate"},"core_context_budget":{"value":22937,"source":"app"},"total_ms":{"value":74000,"source":"app"}}});
+        match scene {
+            "core-check" => {
+                turn["updates"].as_array_mut().unwrap().push(serde_json::json!({"text":"The work is ready. Now a second reading, by someone who only knows your request and the result.","tools":6}));
+                turn["work"] = serde_json::json!({"stage":"checking","verification":"own_tests","tests":{"command":"pytest","passed":3,"failed":0,"ok":true}});
+            }
+            "core-run" | "core-run-small" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"output\":\"collected 3 items\\n..\"}"})),
+            "core-ask" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","approval":Uuid::nil(),"duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder,"seconds":120},"output":""})),
+            "core-ask-edit" => runs.push(serde_json::json!({"name":"edit_file","ok":false,"status":"running","approval":Uuid::nil(),"duration_ms":0,"inputs":{"path":file,"old":"def shipping(items):\n    return 5","new":"def shipping(items):\n    return 0 if len(items) > 3 else 5","all":false},"output":""})),
+            _ => {
+                runs.push(ok("run_command", 3100, serde_json::json!({"command":"python -m pytest -q","folder":folder}), serde_json::json!({"exit_code":0,"output":"3 passed in 0.28s","timed_out":false,"files":[
+                    {"path":format!("{folder}\\shop\\old_cart.py"),"state":"deleted","added":0,"removed":48,"kept":true},
+                    {"path":format!("{folder}\\prices.db"),"state":"changed","added":0,"removed":0,"kept":false}]})));
+                runs.push(ok("compact", 5200, serde_json::json!({}), serde_json::json!({"kind":"summarized","before":23100,"after":6400,"notes":"Goal: correct totals"})));
+                turn["status"] = "complete".into();
+                turn["has_changes"] = true.into();
+                turn["work"] = serde_json::json!({"stage":"done","verification":"own_tests","detail":"A second reading raised 1 point","tests":{"command":"pytest","passed":3,"failed":0,"ok":true},
+                    "points":["A discount of 100 % makes the total negative."],"limits":[]});
+                turn["content"] = "Totals now apply the discount to shipping too, and all 3 tests pass.\n\n## What changed\n\n- `total()` in **shop/cart.py** adds shipping before the discount\n- Orders without a discount cost the same as before\n\n> **Watch out:** Saved invoices keep their old totals.".into();
+            }
+        }
+        turn["tool_runs"] = runs.into();
+        if turn["status"] == "running" {
+            let (_, handle) = Task::<Message>::none().abortable();
+            app.active = Some(Active { epoch: 1, id: Some(Uuid::from_u128(2)), handle, stopping: false, consumes_draft: false });
+            app.core.since = app.now.checked_sub(Duration::from_secs(41));
+        }
+        app.apply_history(serde_json::from_value(serde_json::json!({"id":Uuid::nil(),"title":"Totals are wrong with a discount","kind":"core","folder":folder,"access":"edit","messages":[
+            {"id":Uuid::from_u128(1),"role":"user","status":"complete","content":"The total is too high when I use a discount code. Find out why and fix it."}, turn]})).unwrap());
+        if scene == "core-open" {
+            app.core.opened.insert(Uuid::from_u128(2));
+        }
+        if scene == "core-context" {
+            app.quick_setup = true;
+            app.setup_tab = SetupTab::Context;
+            app.source_motion = Animation::new(true);
+        }
+    }
+    pub(super) fn ready() -> CoreApp {
+        let (mut app, _) = CoreApp::boot();
+        app.checking = false;
+        app.preferences = Preferences::default();
+        app.settings = Some(serde_json::from_value(serde_json::json!({"model":"m","temperature":0.7,"top_p":0.95,"max_tokens":2048,"system_prompt":"","reasoning":"default","prompt_policy":"default"})).unwrap());
+        app.provider = Some(serde_json::from_value(serde_json::json!({"online":true,"models":[{"id":"m","context":32768,"capabilities":{"top_k":true,"min_p":true,"repetition_penalty":true,"seed":true,"reasoning":["default"],"native_tools":true}}]})).unwrap());
+        app
     }
     fn history() -> History {
         serde_json::from_value(serde_json::json!({

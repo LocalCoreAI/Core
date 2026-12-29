@@ -1,77 +1,79 @@
-import asyncio
+"""Task files from chats made before Core had its own space stay readable, reviewable and exportable."""
 import json
+import sqlite3
 from zipfile import ZipFile
-import pytest
+
 from fastapi.testclient import TestClient
+
 from backend.app import create_app
-from backend.artifacts import Workspace,Action,operate
-from backend.contracts import Settings
-from backend.tool_registry import ToolContext,ToolFailure
-from backend import sandbox
-from test_agent import fake_engine,call,completed
+from backend.artifacts import changes, digest
+from test_agent import completed, fake_engine
+
+PASSING = {"candidate.py": "def value(): return 7"}
 
 
-@pytest.mark.skipif(not sandbox.wasi_installed(),reason="requires Windows WASI")
-def test_real_repair_and_export(tmp_path):
-    operations=iter([dict(operation="write",text="def square(x): return x+x"),
-                     dict(operation="test"),dict(operation="patch",find="x+x",text="x*x"),
-                     dict(operation="test")])
-    requests=[]
-    def stream(body):
+def old_task(db, chat, api):
+    """A finished task as an earlier version stored it."""
+    message = api.get(chat).json()["messages"][-1]["id"]
+    files = {"candidate.py": "def value(): return 8", "notes.md": "Eight"}
+    record = dict(version=2, parent=None, criteria=["Return seven", "Keep it short"], revision=digest(files), requirements="Return seven",
+                  tests="def test_value(): assert value()==7", budget={}, files=files, events=[], passing=PASSING, remaining="Rerun the checks.")
+    with sqlite3.connect(db) as rows:
+        rows.execute("INSERT INTO artifacts VALUES(?,?)", (message, json.dumps(record)))
+        rows.execute("UPDATE messages SET document=json_set(document,'$.has_artifact',json('true')) WHERE id=?", (message,))
+    return message, record
+
+
+def test_old_task_files_stay_available(tmp_path):
+    db = tmp_path / "scratch.db"
+    with TestClient(create_app(db, transport=fake_engine(lambda body: completed(answer="Done"))), base_url="http://localhost") as api:
+        def chat():
+            return "/api/conversations/" + api.post("/api/conversations").json()["id"]
+        url = chat()
+        api.post(url + "/generate", json={"content": "Return seven"}).raise_for_status()
+        run, record = old_task(db, url, api)
+        key = "/artifacts/" + run
+        other = chat()
+        assert api.get(other + key).status_code == 404 and api.post(other + key + "/export").status_code == 404
+        data = api.get(url + key + "/inspect").json()
+        assert "return 8" in data["changes"]["candidate.py"] and data["files"] == record["files"]
+        review = dict(revision=data["revision"], index=1, reviewed=True)
+        assert api.post(other + key + "/review", json=review).status_code == 404
+        assert api.post(url + key + "/review", json=dict(review, revision="0" * 64)).status_code == 409
+        assert api.post(url + key + "/review", json=dict(review, index=9)).status_code == 409
+        for state in (True, True, False, True):
+            assert api.post(url + key + "/review", json=dict(review, reviewed=state)).json() == ([1] if state else [])
+        with ZipFile(api.post(url + key + "/export").json()["directory"]) as archive:
+            assert archive.read("acceptance.py").decode() == record["tests"]
+            assert "return 8" in archive.read("candidate.py").decode() and "return 7" in archive.read("passing/candidate.py").decode()
+        # A chat that branches keeps the files with the original reply.
+        api.post(url + "/generate", json=dict(mode="regenerate")).raise_for_status()
+        branch = next(row for row in api.get("/api/conversations").json() if row["title"].startswith("Original"))
+        old = "/api/conversations/" + branch["id"]
+        clone = api.get(old).json()["messages"][-1]
+        assert api.get(old + "/artifacts/" + clone["id"]).json()["files"] == record["files"]
+        assert api.get(url + key).status_code == 404
+
+
+def test_threads_have_no_way_to_change_files(tmp_path):
+    from backend.tools import REGISTRY
+    assert not {"workspace", "write_file", "edit_file", "run_command"} & set(REGISTRY.tools)
+    requests = []
+
+    def respond(body):
         requests.append(body)
-        op=next(operations,None)
-        if not op:
-            return completed(answer=chr(96)*3+"python\ndef square(x): return 77\n"+chr(96)*3)
-        return completed(call("workspace",json.dumps(op),str(len(requests))))
-    db=tmp_path/"scratch.db"
-    with TestClient(create_app(db,transport=fake_engine(stream)),base_url="http://localhost") as c:
-        path="/api/conversations"
-        chat=c.post(path).json()["id"]
-        other=c.post(path).json()["id"]
-        tests="from candidate import square\ndef test_square(): assert square(3)==9, 'expected nine'"
-        endpoint=path+"/"+chat
-        response=c.post(endpoint+"/generate",json=dict(content="Use workspace and test square in Python.",
-            tools=["workspace"],allow_execution=True,verification_tests=tests,settings={"max_tokens":4096,"agent":{"rounds":6}}))
-        assert response.status_code==200
-        last=c.get(endpoint).json()["messages"][-1]
-        assert last["has_artifact"] and last["verification_report"]["status"]=="verified",last["tool_runs"]
-        assert "return 77" not in last["content"] and "x*x" in last["content"]
-        assert last["verification_report"]["duration_ms"]>0
-        assert "expected nine" in requests[2]["input"][-1]["output"]
-        key="/artifacts/"+last["id"]
-        assert c.get(path+"/"+other+key).status_code==404
-        assert c.post(path+"/"+other+key+"/export").status_code==404
-        data=c.get(endpoint+key).json()
-        assert [e["status"] for e in data["events"]]==["failed","verified"]
-        assert data["tests"]==tests and data["passing"]==data["files"]
-        with ZipFile(c.post(endpoint+key+"/export").json()["directory"]) as archive:
-            assert archive.read("acceptance.py").decode()==tests
-            assert "x*x" in archive.read("candidate.py").decode()
-        c.post(endpoint+"/generate",json=dict(mode="regenerate"))
-        branch=next(r for r in c.get(path).json() if r["title"].startswith("Original"))
-        old=path+"/"+branch["id"]
-        clone=c.get(old).json()["messages"][-1]
-        assert c.get(old+"/artifacts/"+clone["id"]).json()==data
-        assert c.get(endpoint+key).status_code==404
+        return completed(answer="Here is the text for notes.md.")
+
+    with TestClient(create_app(tmp_path / "plain.db", transport=fake_engine(respond)), base_url="http://localhost") as api:
+        url = "/api/conversations/" + api.post("/api/conversations").json()["id"]
+        api.post(url + "/generate", json={"content": "Create files in the workspace called notes.md", "settings": {"verification": "local"}}).raise_for_status()
+        message = api.get(url).json()["messages"][-1]
+        assert message["status"] == "complete" and not message.get("has_artifact")
+        assert message["context"]["policy"]["verification"] == "auto"
+        assert "you never create, change or save files" in json.dumps(requests[0])
+        assert api.post(url + "/generate", json={"content": "Go on", "resume_run": message["id"]}).status_code == 422
 
 
-def test_atomicity_and_pass_preservation():
-    context=ToolContext(Settings())
-    w=Workspace(None,"test","repair",None,context.settings)
-    w.persist=lambda:None
-    context.state["workspace"]=w
-    def act(op,**kwargs):
-        return asyncio.run(operate(Action(operation=op,**kwargs),context))
-    for name in ("../entry.py","CON.py","run.bat","acceptance.py","C:secret.txt","a/b.py"):
-        with pytest.raises(ToolFailure):
-            act("write",name=name,text="x")
-    act("write",text="word word")
-    w.record("verified","OK","user")
-    with pytest.raises(ToolFailure):
-        act("patch",find="word",text="new")
-    assert act("read").detail=="word word"
-    act("patch",find="word word",text="new")
-    assert context.verification.status=="untested"
-    assert "+new" in act("diff").detail
-    assert "candidate.py:1" in act("search",find="new").detail
-    assert w.saved["candidate.py"]=="word word"
+def test_difference_view():
+    data = changes({"passing": {"a.py": "pass", "old.txt": "x"}, "files": {"a.py": "pass\n", "new.txt": ""}})
+    assert "No newline" in data["a.py"] and "-x" in data["old.txt"] and "added" in data["new.txt"]

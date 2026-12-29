@@ -158,8 +158,7 @@ async def run_agent(
             return False
         changed_strategy=True
         compact_repair=True
-        if work:=context.state.get("workspace"):
-            work.record("failed",reason)
+        context.state.setdefault("failures", []).append(reason)
         # Do not replay the malformed replacement or previous tool transcripts.
         # The final delivery format is separate from this private edit protocol.
         retry=[*messages, PromptMessage(role="assistant",content=context.fallback_answer),
@@ -206,9 +205,8 @@ async def run_agent(
         for capability in dict.fromkeys(requested):
             matches = [tool for tool in registry.tools.values() if
                        tool.name == capability or capability in tool.capabilities]
-            from .tool_routing import excludes_execution, excludes_files
-            permitted = [tool for tool in matches if not (tool.name == "workspace" and excludes_files(context.request))
-                         and not (tool.permission=="sandbox_python" and
+            from .tool_routing import excludes_execution
+            permitted = [tool for tool in matches if not (tool.permission=="sandbox_python" and
                          (excludes_execution(context.request) or context.state.get("sandbox_denied")))
                          and not await unavailable(tool, settings)]
             if not permitted:
@@ -452,9 +450,9 @@ async def run_agent(
                 if check and check.status == "failed":
                     check.detail += " The check limit was reached before a successful correction."
                 return terminal
-            work=context.state.get("workspace")
-            repeated=bool(work and len(work.failures)>=2 and work.failures[-1]==work.failures[-2])
-            if repeated and len(work.failures)>=3 and work.failures[-1]==work.failures[-3]:
+            failures = context.state.get("failures", [])
+            repeated = len(failures) >= 2 and failures[-1] == failures[-2]
+            if repeated and len(failures) >= 3 and failures[-1] == failures[-3]:
                 check.detail+=" The same failure persisted through three attempts. Stopped with the current files."
                 return terminal
             compact_repair = len(answer) > 5000 or (len(answer)>1500 and ledger.room()<len(answer)//3)
@@ -517,15 +515,6 @@ async def run_agent(
                 ledger.input_needed += 64
                 prompt_floor = ledger.input_needed
                 continue
-            if context.verification and context.verification.method=="test" and context.verification.status=="verified":
-                # A synthesized rewrite must never inherit a different file's passing badge.
-                from .python_tool import python_blocks
-                source=context.verification.candidate
-                blocks=python_blocks(answer)
-                if source and blocks and [b.rstrip() for b in blocks]!=[source.rstrip()]:
-                    fence=chr(96)*3
-                    context.checked_answer=f"{fence}python\n{source.rstrip()}\n{fence}"
-                    return terminal
             if recover and prefer_verified and context.verification and context.verification.candidate:
                 source = context.verification.candidate.rstrip()
                 if source not in answer:
@@ -555,10 +544,6 @@ async def run_agent(
             if call.call_id in seen_ids:
                 raise AppError("The provider reused a tool call ID across inference rounds.", 502)
             seen_ids.add(call.call_id)
-            if call.name=="workspace" and (work:=context.state.get("workspace")):
-                from .artifacts import digest
-                fingerprint=(call.name, fingerprint[1]+digest(work.files))
-                duplicate=fingerprint in fingerprints
             fingerprints.add(fingerprint)
             repeated_only &= duplicate
             jobs.append((call, tool, run, duplicate))
@@ -623,9 +608,9 @@ async def run_agent(
             any(run.name=="review_excerpt" and not run.ok or run.error_code=="denied" for _,run in outcomes) or
             (context.verification_attempts >= limits.verification_attempts)
         )
-        work=context.state.get("workspace")
-        if work and len(work.failures)>=2 and work.failures[-1]==work.failures[-2] and not prefer_verified:
-            if len(work.failures)>=3 and work.failures[-3]==work.failures[-1]:
+        failures = context.state.get("failures", [])
+        if len(failures) >= 2 and failures[-1] == failures[-2] and not prefer_verified:
+            if len(failures) >= 3 and failures[-3] == failures[-1]:
                 stopped_early=True
                 recover=True
             elif not stopped_early:

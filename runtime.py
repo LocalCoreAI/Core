@@ -35,7 +35,7 @@ async def run(data, checking=False):
     from backend.mcp import configured
     from backend.tools import REGISTRY, ToolRegistry
     from backend.app import create_app
-    mode = os.environ.get("CORE_NETWORK", "offline")
+    mode = os.environ.get("CORE_NETWORK", "local-first")
     try:
         stored = json.loads((data / 'desktop-7342.json').read_text(encoding='utf8')).get("network_mode")
         if stored is not None:

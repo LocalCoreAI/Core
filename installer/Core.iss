@@ -43,7 +43,42 @@ Filename: "{app}\Core.exe"; Description: "Open Core"; Flags: nowait postinstall 
 ; The in-app updater runs Setup silently and asks for Core to be reopened.
 Filename: "{app}\Core.exe"; WorkingDir: "{app}"; Flags: nowait; Check: Relaunch
 [Code]
+var
+  Installed: Boolean;
+
 function Relaunch: Boolean;
 begin
   Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;
+
+function GetWindowLong(Window: HWND; Index: Integer): Integer; external 'GetWindowLongW@user32.dll stdcall';
+function SetWindowLong(Window: HWND; Index, Value: Integer): Integer; external 'SetWindowLongW@user32.dll stdcall';
+function SetLayeredWindowAttributes(Window: HWND; Key: Integer; Alpha: Byte; Flags: Integer): Boolean;
+  external 'SetLayeredWindowAttributes@user32.dll stdcall';
+
+{ Up to Alpha 6 the updater asks for /SILENT, which shows a progress window. Make it fully transparent
+  and keep it off the taskbar: layered ($80000), click-through ($20), tool window ($80), never active ($8000000). }
+procedure InitializeWizard;
+begin
+  if Relaunch then begin
+    SetWindowLong(WizardForm.Handle, -20, GetWindowLong(WizardForm.Handle, -20) or $80000 or $20 or $80 or $8000000);
+    SetLayeredWindowAttributes(WizardForm.Handle, 0, 0, 2);
+  end;
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+begin
+  if Step = ssPostInstall then
+    Installed := True;
+end;
+
+{ Nothing is on screen during an update, so a failed one must still bring Core back. It then says what happened. }
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+  App: String;
+begin
+  App := AddBackslash(ExpandConstant('{param:DIR}')) + 'Core.exe';
+  if Relaunch and not Installed and FileExists(App) then
+    Exec(App, '', ExtractFileDir(App), SW_SHOWNORMAL, ewNoWait, Code);
 end;

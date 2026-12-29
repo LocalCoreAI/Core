@@ -391,7 +391,7 @@ impl CoreApp {
         self.source_epoch += 1;
         self.saving = true;
         let shared = self.source_panel && self.share && self.project.is_some();
-        let (chat, project) = (self.selected, self.project.as_ref().map(|p| p.id));
+        let (chat, new) = (self.selected, self.new_chat());
         Task::perform(
             async move {
                 let mut batch = Batch {
@@ -413,7 +413,7 @@ impl CoreApp {
                     };
                     let id = match batch.chat {
                         Some(id) => id,
-                        None => match bridge.create(project).await {
+                        None => match bridge.create(&new).await {
                             Ok(history) => {
                                 let id = history.summary.id;
                                 batch.chat = Some(id);

@@ -72,6 +72,85 @@ pub struct Conversation {
     pub project_id: Option<Uuid>,
     pub id: Uuid,
     pub title: String,
+    #[serde(default)]
+    pub kind: Space,
+    /// Where a Core chat works.
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub access: Access,
+}
+
+/// Thread is for talking. Core works on files. Each has its own chats.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Space {
+    #[default]
+    Thread,
+    Core,
+}
+
+impl Space {
+    pub const ALL: [Self; 2] = [Self::Thread, Self::Core];
+}
+
+impl fmt::Display for Space {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Thread => "Thread",
+            Self::Core => "Core",
+        })
+    }
+}
+
+/// What Core may do in a chat without asking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    Read,
+    Ask,
+    #[default]
+    Edit,
+    Full,
+}
+
+impl Access {
+    pub const ALL: [Self; 4] = [Self::Read, Self::Ask, Self::Edit, Self::Full];
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Read => "Core can look at files. It cannot change anything or run commands.",
+            Self::Ask => "Core asks before every change and every command.",
+            Self::Edit => "Core changes files in this folder by itself. It asks before it runs a command or touches anything else.",
+            Self::Full => "Core changes files and runs commands without asking. It still asks before commands that publish, delete outside the folder or change Windows.",
+        }
+    }
+}
+
+impl fmt::Display for Access {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Read => "Read only",
+            Self::Ask => "Ask first",
+            Self::Edit => "Edit files",
+            Self::Full => "Full access",
+        })
+    }
+}
+
+/// What tidying up a Core chat did, in tokens.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Compacted {
+    pub kind: String,
+    pub before: f64,
+    pub after: f64,
+}
+
+/// Files put back after an undo, and files that changed since and stay as they are.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Undone {
+    pub restored: Vec<String>,
+    pub skipped: Vec<String>,
 }
 
 /// A file attached to a message. Its text lives with the chat's sources.
@@ -106,6 +185,9 @@ pub struct AnswerCheck {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProgressNote {
     pub text: String,
+    /// How many tools had run when this was said.
+    #[serde(default)]
+    pub tools: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -265,6 +347,9 @@ pub struct Turn {
     pub images: Vec<ImageRef>,
     #[serde(default)]
     pub has_artifact: bool,
+    /// Core kept the originals of the files this reply changed.
+    #[serde(default)]
+    pub has_changes: bool,
     pub id: Uuid,
     pub role: Role,
     pub content: String,
@@ -289,6 +374,32 @@ pub struct Turn {
     pub checks: Vec<AnswerCheck>,
     #[serde(default)]
     pub updates: Vec<ProgressNote>,
+    /// How far a Core task is, and what supports its result.
+    pub work: Option<WorkReport>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct WorkReport {
+    pub objective: String,
+    pub stage: String,
+    pub verification: String,
+    pub detail: String,
+    pub tests: Option<TestCount>,
+    /// What the second reading suspected, whether or not it was right.
+    pub points: Vec<String>,
+    pub recovered: u32,
+    pub limits: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TestCount {
+    pub command: String,
+    pub passed: Option<u64>,
+    pub failed: Option<u64>,
+    pub ok: bool,
+    pub stale: bool,
 }
 
 /// A picture saved with a message.
@@ -382,14 +493,7 @@ impl Default for AgentLimits {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct PlanStep {
-    pub kind: String,
-    pub label: String,
-}
-#[derive(Debug, Clone, Deserialize)]
 pub struct Context {
-    #[serde(default)]
-    pub steps: Vec<PlanStep>,
     pub context_window: Option<u32>,
     pub effective_max_tokens: u32,
     pub requested_max_tokens: u32,
@@ -558,16 +662,12 @@ pub enum Verification {
     Local,
 }
 
-impl Verification {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Auto, Self::Local];
-}
-
 impl fmt::Display for Verification {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Off => "Direct",
             Self::Auto => "Thread",
-            Self::Local => "Core",
+            Self::Local => "Core mode (earlier versions)",
         })
     }
 }
@@ -584,6 +684,44 @@ impl fmt::Display for Verbosity {
             Self::Balanced => "Balanced",
             Self::Detailed => "Detailed",
         })
+    }
+}
+
+/// The manner Core keeps in every reply.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Personality {
+    #[default]
+    Default,
+    Friendly,
+    Professional,
+    Direct,
+    Playful,
+}
+
+impl Personality {
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Friendly,
+        Self::Professional,
+        Self::Direct,
+        Self::Playful,
+    ];
+
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Default => "Warm, direct and plain.",
+            Self::Friendly => "Relaxed and interested, in everyday words.",
+            Self::Professional => "Polite, precise and neutral. No jokes or slang.",
+            Self::Direct => "Blunt and brief. Names problems openly.",
+            Self::Playful => "Witty where it fits. The facts stay exact.",
+        }
+    }
+}
+
+impl fmt::Display for Personality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
     }
 }
 
@@ -632,6 +770,15 @@ pub struct Settings {
     pub system_prompt: String,
     #[serde(default = "enabled")]
     pub core_prompt: bool,
+    /// Empty means Core.
+    #[serde(default)]
+    pub assistant_name: String,
+    #[serde(default)]
+    pub user_name: String,
+    #[serde(default = "enabled")]
+    pub date_awareness: bool,
+    #[serde(default)]
+    pub personality: Personality,
     pub reasoning: Effort,
     pub prompt_policy: PromptPolicy,
     #[serde(default)]
@@ -659,6 +806,9 @@ pub struct Settings {
     pub answer_reserve: Option<u32>,
     #[serde(default)]
     pub context_policy: ContextPolicy,
+    /// Tokens a Core chat may use before it is tidied up. None follows the model.
+    #[serde(default)]
+    pub core_context: Option<u32>,
 }
 
 fn enabled() -> bool {
@@ -720,6 +870,8 @@ pub struct Capabilities {
     pub reasoning_budget: bool,
     #[serde(default)]
     pub images: bool,
+    #[serde(default)]
+    pub native_tools: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -771,9 +923,6 @@ pub enum GenerateAction {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Generate {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resume_run: Option<Uuid>,
-    pub resume_passing: bool,
     pub ask_execution: bool,
     pub allow_execution: bool,
     pub include_sources: bool,
@@ -824,6 +973,10 @@ pub enum Event {
         generation_id: Uuid,
         updates: Vec<ProgressNote>,
     },
+    WorkUpdate {
+        generation_id: Uuid,
+        work: WorkReport,
+    },
     ChecksUpdate {
         generation_id: Uuid,
         checks: Vec<AnswerCheck>,
@@ -854,6 +1007,7 @@ impl Event {
             | Self::VerificationUpdate { generation_id, .. }
             | Self::Progress { generation_id, .. }
             | Self::ChecksUpdate { generation_id, .. }
+            | Self::WorkUpdate { generation_id, .. }
             | Self::GenerationFinished { generation_id, .. }
             | Self::GenerationCancelled { generation_id, .. }
             | Self::GenerationError { generation_id, .. } => *generation_id,
