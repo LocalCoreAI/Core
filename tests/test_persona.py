@@ -47,3 +47,13 @@ def test_old_profiles_get_it_and_benchmarks_do_not():
     assert Settings.model_validate_json('{"model":"x"}').core_prompt
     source = (Path(__file__).parents[1] / "backend/lab.py").read_text(encoding="utf-8")
     assert source.count("Settings(model") == 0 and source.count("Settings(core_prompt=False") >= 2
+
+
+def test_core_mentions_web_only_when_it_could_help():
+    from backend.persona import WEB_OFF
+    for text, expected in (("What is the latest iPhone?", True), ("Write a poem about rain", False)):
+        for mode in ("off", "auto", "local"):
+            history = [Message(id="u", role="user", content=text, created_at=now())]
+            plan = asyncio.run(prepare(Provider(), Model(id="m", context=32768, capabilities=Capabilities()), history, Settings(verification=mode)))
+            joined = "".join(item.content for item in plan.messages)
+            assert (WEB_OFF in joined) is expected, (text, mode)

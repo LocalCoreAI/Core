@@ -47,6 +47,8 @@ class Settings(Contract):
     frequency_penalty: Annotated[float, Field(ge=-2, le=2)] | None = None
     seed: Annotated[int, Field(ge=1, le=2**32 - 1)] | None = None
     max_tokens: Annotated[int, Field(ge=1, le=32768)] = 2048
+    # "auto" sizes the limit from the loaded context. "fixed" uses max_tokens as entered.
+    output: Literal["auto", "fixed"] = "auto"
     context_window: Annotated[int, Field(ge=256, le=1048576)] | None = None
     system_prompt: Annotated[str, StringConstraints(max_length=16000)] = ""
     core_prompt: bool = True
@@ -60,15 +62,34 @@ class Settings(Contract):
     verification: Verification = "auto"
     agent: AgentLimits = Field(default_factory=AgentLimits)
     tool_permissions: tuple[Annotated[str, StringConstraints(pattern=r"^[a-z0-9_]{1,40}$")], ...] = Field(default=("sandbox_python",), max_length=12)
+    # "auto" lets searches and their results open without a question. Other addresses still ask.
+    web_approval: Literal["ask", "auto"] = "ask"
+    # "auto" lets Core save lasting facts by itself, "ask" saves only what the user asks it to, "off" uses no memories.
+    memory: Literal["auto", "ask", "off"] = "auto"
     auto_verify: bool = True
     provider_sampling_defaults: bool = False
     reasoning_budget_tokens: Annotated[int, Field(ge=1, le=32767)] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def keep_a_chosen_limit(cls, value):
+        # Settings saved before the automatic limit existed. Only the old default moves to it.
+        if isinstance(value, dict) and "output" not in value and value.get("max_tokens", 2048) != 2048:
+            return {**value, "output": "fixed"}
+        return value
+
+    def sized_for(self, window: int | None) -> "Settings":
+        """Thinking and the answer share this limit, so a small one cuts replies off with most of the context unused."""
+        if self.output == "fixed" or not window:
+            return self
+        room = max(min(window // 2, 32768), min(window, (self.reasoning_budget_tokens or 0) + 1024), 1)
+        return self.model_copy(update={"max_tokens": min(room, 32768)})
 
     def inherit_tool_choices(self, saved: "Settings") -> "Settings":
         # Older clients and one-turn sampler overrides can omit permission fields.
         return self.model_copy(update={
             key: getattr(saved, key)
-            for key in ("verification", "auto_verify", "tool_permissions", "agent")
+            for key in ("verification", "auto_verify", "tool_permissions", "web_approval", "agent")
             if key not in self.model_fields_set
         })
 
@@ -79,7 +100,7 @@ class Settings(Contract):
         )):
             raise ValueError("Clear explicit sampler overrides and seed to use provider sampling defaults.")
         if self.reasoning_budget_tokens is not None and (
-            self.reasoning == "instant" or self.reasoning_budget_tokens >= self.max_tokens
+            self.reasoning == "instant" or (self.output == "fixed" and self.reasoning_budget_tokens >= self.max_tokens)
         ):
             raise ValueError("A thinking budget requires thinking and must be below the total output limit.")
         return self
@@ -124,6 +145,7 @@ class Capabilities(Contract):
     native_tools: bool = False
     tool_transport: Literal["responses"] | None = None
     named_tool_choice: bool = False
+    images: bool = False
 
 
 class Model(Contract):
@@ -139,6 +161,10 @@ class ProviderStatus(Contract):
     engine_context: int | None = None
     context_choices: list[int] = Field(default_factory=list)
     context_notes: dict[int,str] = Field(default_factory=dict)
+
+
+class NetworkChange(Contract):
+    mode: Literal["offline", "local-first", "connected"]
 
 
 class ContextChange(Contract):
@@ -166,9 +192,30 @@ class Metric(Contract):
 Metrics = dict[str, Metric]
 
 
+class ImageRef(Contract):
+    id: str
+    name: Annotated[str, StringConstraints(max_length=200)] = "Image"
+    width: Annotated[int, Field(ge=1, le=20000)]
+    height: Annotated[int, Field(ge=1, le=20000)]
+
+
+class FileRef(Contract):
+    id: str
+    name: str
+    pages: int | None = None
+
+
+class ReadingNote(Contract):
+    """Whether Core gave the model a whole file or only parts of it."""
+    name: str
+    whole: bool
+    detail: str = ""
+
+
 class PromptMessage(Contract):
     role: Literal["system", "user", "assistant"]
     content: str
+    images: tuple[ImageRef, ...] = ()
 
 
 class HistorySearch(Contract):
@@ -192,6 +239,8 @@ class Generate(Contract):
     message_id: UUID | None = None
     settings: Settings | None = None
     tools: tuple[Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")], ...] = Field(default=(), max_length=12)
+    images: tuple[UUID, ...] = Field(default=(), max_length=8)
+    files: tuple[UUID, ...] = Field(default=(), max_length=20)
     verification_tests: Annotated[str, StringConstraints(min_length=1, max_length=12000)] | None = None
 
     @model_validator(mode="after")
@@ -200,6 +249,8 @@ class Generate(Contract):
             raise ValueError("Supply test source or omit the checks.")
         if self.resume_passing and not self.resume_run:
             raise ValueError("Choose a task to restore.")
+        if (self.images or self.files) and self.mode not in ("send", "edit"):
+            raise ValueError("Attachments belong to a new or edited message.")
         if self.mode in ("regenerate", "continue"):
             if self.content is not None or self.message_id is not None:
                 raise ValueError("This action uses the latest conversation turn.")
@@ -231,6 +282,20 @@ class VerificationReport(Contract):
     detail: str
     duration_ms: float = 0
     candidate: str | None = None
+
+
+class AnswerCheck(Contract):
+    """One kind of automatic check on a finished answer. Present only when it really ran."""
+    kind: Literal["arithmetic", "conclusions", "sources", "setup"]
+    status: Literal["passed", "corrected", "open"]
+    count: int
+    detail: str = ""
+
+
+class ProgressNote(Contract):
+    """A line the model wrote before using tools. `tools` is how many calls came before it."""
+    text: str
+    tools: int
 
 
 class ToolRun(Contract):
@@ -317,8 +382,13 @@ class Message(Contract):
     provider: ProviderConfig | None = None
     tool_runs: list[ToolRun] = Field(default_factory=list)
     selected_tools: tuple[str, ...] = ()
+    images: tuple[ImageRef, ...] = ()
+    files: tuple[FileRef, ...] = ()
+    readings: list[ReadingNote] = Field(default_factory=list)
     verification_tests: str | None = None
     verification_report: VerificationReport | None = None
+    checks: list[AnswerCheck] = Field(default_factory=list)
+    updates: list[ProgressNote] = Field(default_factory=list)
     inference_rounds: list[InferenceRound] = Field(default_factory=list)
 
 
@@ -339,7 +409,7 @@ class GenerationEvent(Contract):
     version: Literal[2] = 2
     type: Literal[
         "generation_started", "reasoning_delta", "answer_delta", "answer_reset", "metrics_update",
-        "tool_update", "verification_update", "generation_finished", "generation_cancelled", "generation_error",
+        "tool_update", "verification_update", "progress", "checks_update", "generation_finished", "generation_cancelled", "generation_error",
     ]
     generation_id: str
     text: str | None = None
@@ -349,6 +419,8 @@ class GenerationEvent(Contract):
     message: Message | None = None
     tool_runs: list[ToolRun] | None = None
     verification_report: VerificationReport | None = None
+    checks: list[AnswerCheck] | None = None
+    updates: list[ProgressNote] | None = None
 
 
 class AppError(Exception):

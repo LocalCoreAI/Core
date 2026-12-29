@@ -6,6 +6,47 @@
 
 All eight live trials passed on the installed Swift server using an isolated test database. The first 4K retrieval test took 3.19 seconds and the repeat took 0.13 seconds. Cache reuse is a possible explanation. Two samples are insufficient to predict typical latency. [Trial timings](data/core-lab.csv)
 
+## Answers before and after the harness overhaul
+
+27 tasks, three repeats each, on the same model, engine, settings and PC. Only Core changed. The questions and the automatic grading (`benchmarks/assistant_cases.py`) were fixed before the first change. A run passes only if every check passes.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Runs passed | 66 of 81 | 77 of 81 |
+| Seconds per passed run | 14.2 | 12.2 |
+| Thinking tokens per passed run | 918 | 442 |
+| Output tokens per passed run, thinking included | 1,321 | 812 |
+| Input tokens per passed run | 5,083 | 6,840 |
+| of which not reused from the prompt cache | 3,459 | 3,516 |
+| Median time to the first answer text | 3.4 s | 4.2 s |
+| Failed tool calls | 5 | 6 |
+
+- Eight of the eleven additional passes are the three memory tasks, 0 of 9 before and 8 of 9 after. Core had no memory between chats before. Without them the result is 66 of 72 before and 69 of 72 after.
+- One of the four failures is a crash in the benchmark runner after a correct answer. Another is a correct answer that also mentioned the old value. They still count as failures.
+- **Slower than before:** looking up the Python and Rust versions (4.9 to 10.9 s and 4.1 to 7.2 s, now with a page opened for the date), short documents (4.1 to 5.9 s) and one probability question (4.5 to 9.4 s).
+- **Still weak:** a long research question with calculations passed 0 of 3 before and 1 of 3 after. Its numbers and sources are mostly right. It tends to fail on one sentence, such as calling the second slowest option the slowest. Six more runs of that question followed. The first three all failed, and one of them exposed a bug: Core had stopped circling thoughts before the first search and then answered without searching. With that fixed and stricter ranking checks, the last three passed 1 of 3.
+- After these runs, Core learned to stop answers that repeat a line, and replies with Web on got more tool calls. One more pass through all 27 tasks with that final code passed 26.
+- An earlier full run of nearly the same code passed 76 of 81.
+
+These are small samples of a sampled model. Grading looks for facts and contradictions and does not judge style. Reproduce it with `benchmarks/assistant.py`.
+
+## Dictation
+
+Three recognisers ran on this processor with six threads. The general set is 40 clips (634 words) of LibriSpeech test-clean. The technical set is 16 phrases (176 words, 24 special terms) spoken by synthetic voices, so expect real speech to do worse there. "With word list" is Core's own vocabulary and correction step.
+
+| | Parakeet TDT 0.6B v2 (used) | Parakeet Unified English | Whisper Turbo |
+| --- | ---: | ---: | ---: |
+| Word errors, general | 2.5% | 2.2% | 3.6% |
+| Word errors, technical, plain → with word list | 9.7% → 5.1% | 10.8% → 2.8% | 10.2% → 6.3% |
+| Special terms right, plain → with word list | 10 → 22 of 24 | 10 → 23 of 24 | 8 → 15 of 24 |
+| Median time per phrase | 0.13 s | about the same | 0.85 s |
+| Processing time / audio time | 0.028 | 0.024 | 0.16 |
+| Peak memory | 949 MB | 1,027 MB | 1,752 MB |
+
+The two Parakeet models are too close to separate with sets this small. Core uses v2 for its licence, steady punctuation and lower memory. Core runs it with four threads: with constant dictation next to it, a reply ran at 102.3 tokens/s against 99.0 alone (three pairs, a difference within noise). Six threads cost about 16% (83.5 against 99.2, four pairs).
+
+One end-to-end run played three technical sentences into a virtual audio cable and recorded them through Core's microphone code. All 31 words were right, the first text appeared after 0.9 s, and the final text 0.2 s after stopping. Reproduce the comparison with `benchmarks/speech.py`.
+
 ## Inference engine
 
 ![Short chat, agent and prompt processing benchmarks](images/throughput.svg)

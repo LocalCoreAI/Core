@@ -1,0 +1,7 @@
+Speech recognition is an optional download. Setup contains none of these files. Core fetches them from the sherpa-onnx releases on GitHub when you press Download, and checks each against a SHA-256 built into Core.
+
+sherpa-onnx 2.0.4, Copyright the k2-fsa project contributors, Apache License 2.0. https://github.com/k2-fsa/sherpa-onnx
+ONNX Runtime, Copyright Microsoft Corporation, MIT License. https://github.com/microsoft/onnxruntime
+Silero VAD, Copyright Silero Team, MIT License. https://github.com/snakers4/silero-vad
+Parakeet TDT 0.6B v2, by NVIDIA, Creative Commons Attribution 4.0 (CC-BY-4.0). https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2
+The int8 version was converted by the sherpa-onnx project. Core changes nothing in it.

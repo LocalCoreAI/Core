@@ -3,11 +3,11 @@ import json
 import re
 from typing import Annotated, Literal
 from uuid import uuid4, UUID
+import zlib
 
 from pydantic import Field, field_validator
 from .contracts import AppError, Contract
 from .store import now
-from .tool_registry import Tool, ToolLimits
 
 
 class SourceInput(Contract):
@@ -35,61 +35,45 @@ class Document(SourceInput):
     kind: Literal["file", "memory"] = "file"
 
 
-class Lookup(SourceInput):
-    query: Annotated[str, Field(min_length=1, max_length=100)]
-    offset: Annotated[int, Field(ge=0, le=250000)] = 0
-
-
-class Matches(Contract):
-    excerpts: list[dict[str, str | int]]
-
-
-def search(args, context):
-    matches = []
-    for doc in context.state.get("documents", ()):
-        # Case folding can expand one character, so translate back to the
-        # original string before applying excerpt offsets or returning citations.
-        body = doc["body"][args.offset:]
-        query = args.query.casefold()
-        folded = body.casefold()
-        pos = folded.find(query)
-        if pos >= 0:
-            if len(body) != len(folded):
-                index = 0
-                for offset, char in enumerate(body):
-                    index += len(char.casefold())
-                    if index > pos:
-                        pos = offset
-                        break
-            pos += args.offset
-        elif query in doc["name"].casefold():
-            pos = args.offset
-        if 0 <= pos < len(doc["body"]):
-            matches.append(dict(name=doc["name"], offset=pos, text=doc["body"][pos:pos+400]))
-        if len(matches) == 3:
-            break
-    return Matches(excerpts=matches)
-
-
-SEARCH = Tool("search_documents", "Search attached text",
-              "Find a literal phrase or filename in this chat's imported text. Offset is a character index. Cite names and offsets.",
-              Lookup, Matches, search, permission="documents", cacheable=True, parallel_safe=True,
-              limits=ToolLimits(result_bytes=10000), hint=re.compile(r"\b(file|document|attachment|attached|search|look up)\b", re.I))
-
-
 def load(store, chat, *, policy=False):
     with store.connection() as db:
         project = store._row(db, chat)["project_id"]
         instructions = db.execute("SELECT instructions, denied FROM projects WHERE id=?", (project,)).fetchone()
         docs = [dict(r) for r in db.execute(
-            "SELECT id,name,kind,body,chat IS NULL AS shared FROM knowledge WHERE chat=? OR (chat IS NULL AND project_id=?) ORDER BY created DESC",
+            "SELECT id,name,kind,body,info,chat IS NULL AS shared FROM knowledge WHERE chat=? OR (chat IS NULL AND project_id=?) ORDER BY created DESC",
             (chat, project))]
     for doc in docs:
         doc["shared"]=bool(doc["shared"])
+        doc["info"]=json.loads(doc["info"])
     result=(instructions[0] if instructions else "", docs)
     if policy:
         return (*result, set(json.loads(instructions[1])) if instructions else set())
     return result
+
+
+def with_tables(store, docs):
+    """Add the values of attached tables. Only a turn that may query them needs these."""
+    wanted=[d["id"] for d in docs if d["info"].get("tables")]
+    if wanted:
+        with store.connection() as db:
+            held={r[0]:json.loads(zlib.decompress(r[1])) for r in db.execute(
+                f"SELECT document,data FROM sheets WHERE document IN ({','.join('?'*len(wanted))})",wanted)}
+        for doc in docs:
+            doc["sheets"]=held.get(doc["id"],[])
+    return docs
+
+
+def outline(name, body):
+    """Headings of pasted or older Markdown sources, so that they can be cited like those of a new file."""
+    if not name.lower().endswith((".md",".markdown")):
+        return {}
+    return {"places":[[" ".join(m[1].split())[:120],m.start()] for m in re.finditer(r"^#{1,4} +(.+)$",body,re.M)][:2000]}
+
+
+def listed(docs):
+    """For the interface. A long file shows its beginning."""
+    return [dict({k:v for k,v in d.items() if k!="info"},body=d["body"] if d["kind"]=="memory" else d["body"][:20000],
+                 size=len(d["body"]),pages=d["info"].get("pages"),note=d["info"].get("note","")) for d in docs]
 
 
 def retrieve(docs, prompt):
@@ -122,9 +106,9 @@ def routes(app, store, editable):
     async def project_documents(key: UUID):
         # Opening Sources before starting a chat must not create a conversation.
         with store.connection() as db:
-            return [dict(r, shared=True) for r in db.execute(
-                "SELECT id,name,kind,body FROM knowledge WHERE chat IS NULL AND project_id=? ORDER BY created DESC",
-                (str(key),))]
+            return listed([dict(r, shared=True, info=json.loads(r["info"])) for r in db.execute(
+                "SELECT id,name,kind,body,info FROM knowledge WHERE chat IS NULL AND project_id=? ORDER BY created DESC",
+                (str(key),))])
 
     @app.post("/api/projects")
     async def create(project: Project):
@@ -158,14 +142,22 @@ def routes(app, store, editable):
                 raise AppError("Preference not found.",404)
             size=db.execute("""SELECT coalesce(sum(length(body)),0) FROM knowledge
                 WHERE id<>? AND (chat=? OR project_id=?)""",(str(key),str(chat),project)).fetchone()[0]
-            if size+len(change.body)>1000000:
+            if size+len(change.body)>12000000:
                 raise AppError("Source size limit exceeded.",422)
             db.execute("UPDATE knowledge SET body=? WHERE id=?",(change.body,str(key)))
         return {"id":str(key)}
 
     @app.get("/api/conversations/{chat}/documents")
     async def documents(chat: UUID):
-        return load(store, str(chat))[1]
+        return listed(load(store, str(chat))[1])
+
+    @app.get("/api/conversations/{chat}/documents/{key}")
+    async def whole(chat: UUID, key: UUID):
+        """The complete text, for the reader."""
+        body = next((d["body"] for d in load(store, str(chat))[1] if d["id"] == str(key)), None)
+        if body is None:
+            raise AppError("Source not found.", 404)
+        return {"body": body}
 
     @app.post("/api/conversations/{chat}/documents")
     async def attach(chat: UUID, doc: Document, shared: bool = False):
@@ -177,10 +169,10 @@ def routes(app, store, editable):
                 raise AppError("Select a project before sharing text.", 422)
             for scope, value in [("chat", str(chat)), ("project_id", project)]:
                 count, size = db.execute(f"SELECT count(*),coalesce(sum(length(body)),0) FROM knowledge WHERE {scope}=?", (value,)).fetchone()
-                if count >= 40 or size + len(doc.body) > 1000000:
-                    raise AppError("Remove a source first. Limit is 40 sources or one million characters.", 422)
-            db.execute("INSERT INTO knowledge VALUES(?,?,?,?,?,?,?)",
-                       (key, project, None if shared else str(chat), doc.kind, doc.name, doc.body, now()))
+                if count >= 40 or size + len(doc.body) > 12000000:
+                    raise AppError("Remove a source first. Limit is 40 sources or 12 million characters.", 422)
+            db.execute("INSERT INTO knowledge(id,project_id,chat,kind,name,body,created,info) VALUES(?,?,?,?,?,?,?,?)",
+                       (key, project, None if shared else str(chat), doc.kind, doc.name, doc.body, now(), json.dumps(outline(doc.name, doc.body))))
         return {"id": key}
 
     @app.delete("/api/conversations/{chat}/documents/{key}")

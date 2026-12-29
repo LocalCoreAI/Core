@@ -1,6 +1,6 @@
 # Set up Core
 
-Download **Core-Setup-0.1.0-alpha.5-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.5). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
+Download **Core-Setup-0.1.0-alpha.6-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.6). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
 
 Close any running copy of Core. Back up the entire `%LOCALAPPDATA%\Core` profile before upgrading. Run Setup under your regular Windows account. The application installs separately in `%LOCALAPPDATA%\Programs\Core`.
 
@@ -11,6 +11,15 @@ Close any running copy of Core. Back up the entire `%LOCALAPPDATA%\Core` profile
 - **Browse saved chats** — Run `Core.exe --no-engine` to skip managed startup. This does not disconnect a running external provider.
 
 The test machine used Swift Qwen4 35B A3B IQ4_XS under the legacy Qwen4 API identifiers. Other machines need their own provider configuration. Hardware requirements depend on the model.
+
+## Optional downloads
+
+Core offers these the first time you need them, shows the size and checks the file before use. Nothing is downloaded by itself.
+
+- **Images**: 0.9 GB, for the managed Qwen 4 model. Attach an image and press Download.
+- **Dictation**: 0.5 GB. Press the microphone, or open Settings → Voice.
+
+PDF, Office and text files need no download. Scanned pages use the text recognition languages installed in Windows.
 
 ## Updates
 
@@ -33,5 +42,5 @@ Run the installed executable with `--check-install`. A zero exit code means the 
 
 - One running instance per profile. Existing data may be upgraded. Restore a backup before downgrading. A new profile can import a local Barnum database if present.
 - The app and installer are unsigned. Windows may display a publisher warning.
-- The live checks used an existing server. Managed startup from a cold installation, other PCs, assistive technology, microphone and OCR still need testing.
+- The live checks used an existing server. Managed startup from a cold installation, other PCs, assistive technology, other microphones and OCR still need testing.
 - Review candidate code and test evidence. Passing checks only cover the cases that ran.

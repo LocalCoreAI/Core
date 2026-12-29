@@ -220,7 +220,7 @@ pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
     unsafe extern "system" {
         fn GetOpenFileNameW(dialog: *mut OpenFileName) -> i32;
     }
-    let filter:Vec<u16>=if image {"Image for local text recognition\0*.png;*.jpg;*.jpeg;*.bmp;*.tiff\0\0"} else {"Documents and code\0*.docx;*.txt;*.md;*.csv;*.json;*.py;*.rs;*.js;*.ts;*.html;*.css;*.log\0All files\0*.*\0\0"}.encode_utf16().collect();
+    let filter:Vec<u16>=if image {"Images\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tiff\0\0"} else {"Documents, tables and code\0*.pdf;*.docx;*.xlsx;*.pptx;*.csv;*.tsv;*.txt;*.md;*.json;*.wav;*.yaml;*.toml;*.xml;*.py;*.rs;*.js;*.ts;*.html;*.css;*.log\0All files\0*.*\0\0"}.encode_utf16().collect();
     let mut buf = vec![0u16; 32768];
     // No filename is supplied by a model. The picker leaves the working directory unchanged.
     let mut dlg: OpenFileName = unsafe { std::mem::zeroed() };

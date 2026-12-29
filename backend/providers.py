@@ -151,6 +151,7 @@ class OpenAIProvider:
             url = url._replace(netloc="127.0.0.1" + (f":{url.port}" if url.port else ""))
             self.base_url = url.geturl()
         self.origin = urlunsplit((url.scheme, url.netloc, "", "", ""))
+        self.pictures: dict[str, str] = {}
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
 
     async def _json(self, method: str, url: str, body: dict | None = None, *, optional: bool = False,
@@ -203,7 +204,7 @@ class OpenAIProvider:
 
     async def summarize_title(self, messages: list[PromptMessage], model: str) -> str | None:
         result = await self._json("POST", self.base_url + "/chat/completions", {
-            "model": model, "messages": [message.model_dump() for message in messages],
+            "model": model, "messages": [message.model_dump(exclude={"images"}) for message in messages],
             "stream": False, "temperature": 0.2, "max_tokens": 32,
         })
         choices = result.get("choices")
@@ -244,11 +245,14 @@ class OpenAIProvider:
             async for event in self._events(path, fallback):
                 yield event
         except httpx.RequestError as error:
-            raise _transport_error(error) from error
+            failure = _transport_error(error)
+            # The connection dropped. Asking again can help, unlike after an answer the engine refused or garbled.
+            failure.transient = not isinstance(error, httpx.TimeoutException)
+            raise failure from error
 
     async def stream(self, messages: list[PromptMessage], settings: Settings) -> AsyncIterator[ProviderEvent]:
         body = {
-            "model": settings.model, "messages": [message.model_dump() for message in messages],
+            "model": settings.model, "messages": [message.model_dump(exclude={"images"}) for message in messages],
             "stream": True, "stream_options": {"include_usage": True}, **self.generation_parameters(settings),
         }
         finish = None
@@ -334,6 +338,8 @@ class MessagesProvider(OpenAIProvider):
 
 
 class PolyStrataProvider(OpenAIProvider):
+    sees_images = False
+
     async def context_options(self) -> tuple[int | None, list[int]]:
         if self.base_url != "http://127.0.0.1:8080/v1":
             return None, []
@@ -361,7 +367,7 @@ class PolyStrataProvider(OpenAIProvider):
     async def summarize_title(self, messages: list[PromptMessage], model: str) -> str | None:
         options = Settings(model=model, reasoning="instant", temperature=0.2, max_tokens=48)
         result = await self._json("POST", self.base_url + "/responses", {
-            "model": model, "input": [item.model_dump() for item in messages], "store": False,
+            "model": model, "input": [item.model_dump(exclude={"images"}) for item in messages], "store": False,
             "stream": False, **self.generation_parameters(options),
             "text": {"format": {"type": "json_schema", "name": "chat_title", "strict": True,
                                 "schema": {"type": "object", "properties": {"title": {"type": "string"}},
@@ -392,13 +398,14 @@ class PolyStrataProvider(OpenAIProvider):
             presence_penalty=qwen4, frequency_penalty=qwen4,
             reasoning=reasoning,
             native_prompt_count=True, reasoning_budget=qwen4, native_tools=qwen4,
-            tool_transport="responses" if qwen4 else None, named_tool_choice=qwen4,
+            tool_transport="responses" if qwen4 else None, named_tool_choice=qwen4, images=self.sees_images,
         )
 
     async def list_models(self) -> list[Model]:
         health = await self._json("GET", self.origin + "/health")
         if health.get("service") != "strata":
             raise ProviderError("This endpoint did not identify as PolyStrata. Try the OpenAI-compatible profile.", 502)
+        self.sees_images = health.get("images") is True
         models = await super().list_models()
         allocated = health.get("max_context")
         if type(allocated) is not int or allocated < 1:
@@ -413,8 +420,8 @@ class PolyStrataProvider(OpenAIProvider):
                                tools: tuple[ToolSpec, ...]) -> int | None:
         body = {
             "model": settings.model,
-            "messages": [message.model_dump() for message in messages if message.role != "system"],
-            "system": "\n\n".join(message.content for message in messages if message.role == "system"),
+            "messages": [self._counted(item) for item in messages if getattr(item, "role", None) != "system"],
+            "system": "\n\n".join(item.content for item in messages if getattr(item, "role", None) == "system"),
         }
         # The count endpoint uses the Anthropic request template. The chat request uses Responses.
         # The harness treats this count as a preflight estimate and reserves room for template differences.
@@ -459,7 +466,15 @@ class PolyStrataProvider(OpenAIProvider):
         return options
 
     @staticmethod
-    def _input_item(item: ReplayItem) -> dict:
+    def _counted(item: ReplayItem) -> dict:
+        if isinstance(item, ToolCall):
+            return {"role": "assistant", "content": [
+                {"type": "tool_use", "id": item.call_id, "name": item.name, "input": json.loads(item.arguments)}]}
+        if isinstance(item, ToolOutput):
+            return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": item.call_id, "content": item.output}]}
+        return item.model_dump(exclude={"images"})
+
+    def _input_item(self, item: ReplayItem) -> dict:
         if isinstance(item, ToolReasoning):
             return {"type": "reasoning", "summary": [],
                     "content": [{"type": "reasoning_text", "text": item.text}]}
@@ -467,7 +482,11 @@ class PolyStrataProvider(OpenAIProvider):
             return {"type": "function_call", **item.model_dump()}
         if isinstance(item, ToolOutput):
             return {"type": "function_call_output", **item.model_dump()}
-        return item.model_dump()
+        shown = [self.pictures[image.id] for image in item.images if image.id in self.pictures]
+        if not shown:
+            return item.model_dump(exclude={"images"})
+        return {"role": item.role, "content": [*({"type": "input_image", "image_url": url} for url in shown),
+                                               {"type": "input_text", "text": item.content}]}
 
     @staticmethod
     def _replay(items: list) -> tuple[ReplayItem, ...]:

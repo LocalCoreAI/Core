@@ -582,7 +582,7 @@ def test_conservative_budget_when_tool_usage_omitted(tmp_path):
         return completed(answer="5")
 
     result = run_fixture(tmp_path, model, content="Please calculate the requested value.",
-                         tools=["calculate"], settings={"max_tokens": 2048, "verification": "auto"})
+                         tools=["calculate"], settings={"max_tokens": 2048, "output": "fixed", "verification": "auto"})
     assert result["content"] == "5"
     assert len(requests) == 2
     assert sum(r["max_output_tokens"] for r in requests) <= 2048
@@ -679,3 +679,27 @@ def test_failed_repeat_uses_one_alternate_edit_with_real_checks(tmp_path):
                     settings={"verification":"auto","max_tokens":2400})
     assert len(calls)==3 and len(msg["tool_runs"])==2
     assert msg["verification_report"]["status"]=="verified" and "return -x" in msg["content"]
+
+
+def test_an_announcement_is_not_accepted_as_the_answer(tmp_path):
+    from backend.agent import announces
+    assert announces("It is real \u2014 let me check the notes.") and announces("I'll look that up first.")
+    assert not announces("The total is 5. Let me know if you need more.") and not announces("5")
+    bodies = []
+
+    def model(body):
+        bodies.append(body)
+        if len(bodies) == 1:
+            item = call("calculate", '{"expression":"2+3"}', "c")
+            packet = {"type": "response.completed", "response": {
+                "output": [item], "usage": {"input_tokens": 90, "output_tokens": 3100,
+                                            "output_tokens_details": {"reasoning_tokens": 3000}}}}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=
+                                  'data: {"type":"response.output_text.delta","delta":"I\'ll add them first."}\n\n'
+                                  f"data: {json.dumps(packet)}\n\n")
+        return completed(answer="I'll add them now." if len(bodies) == 2 else "The total is 5.")
+
+    result = run_fixture(tmp_path, model, content="Please calculate the requested value.", tools=["calculate"],
+                         settings={"max_tokens": 7000, "output": "fixed", "verification": "auto"})
+    assert result["content"] == "The total is 5." and len(bodies) == 3
+    assert "complete final answer" in json.dumps(bodies[2]["input"])

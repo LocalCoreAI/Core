@@ -12,8 +12,10 @@ use super::{
 };
 use crate::{
     app::{CoreApp, Message, SETTINGS_BODY, TokenLimit},
+    assist::{DEFAULT_DEVICE, Dictation, Remember},
     domain::{
-        ContextPolicy, Effort, EngineContext, Optimization, Settings, Verbosity, Verification,
+        ContextPolicy, Effort, EngineContext, MemoryMode, Optimization, Settings, Verbosity,
+        Verification,
     },
     update::State,
 };
@@ -52,8 +54,8 @@ const SECTIONS: [(&str, &str, &str, &str); 10] = [
     (
         "Projects & memory",
         "\u{e8b7}",
-        "Files and notes Core can draw on.",
-        "files shared knowledge sources",
+        "What Core remembers between chats, and the files it can draw on.",
+        "files shared knowledge sources remember forget facts preferences history recall export",
     ),
     (
         "Privacy",
@@ -64,8 +66,8 @@ const SECTIONS: [(&str, &str, &str, &str); 10] = [
     (
         "Voice",
         "\u{e720}",
-        "Dictation with Windows speech input.",
-        "dictation microphone audio speech recognizer diagnostics",
+        "Dictation that stays on this PC.",
+        "dictation microphone audio speech recognizer vocabulary transcription words",
     ),
     (
         "Benchmarks",
@@ -451,7 +453,7 @@ pub fn page(app: &CoreApp, skin: Skin) -> El<'_> {
         .centered(!wide)
         .on_pick(true, move |i| Message::Section(targets[i]));
 
-    let saved = app.notice.map(|note| {
+    let saved = app.notice.as_deref().map(|note| {
         row![icon(CHECK, 12.), text(note).size(13)]
             .spacing(7)
             .align_y(Alignment::Center)
@@ -472,7 +474,7 @@ pub fn page(app: &CoreApp, skin: Skin) -> El<'_> {
         .size(20),
         // The slot is always here, so a saved note never moves the page.
         container(Reveal::new(
-            app.notice.unwrap_or_default(),
+            app.notice.clone().unwrap_or_default().into_owned(),
             row![saved].height(20),
             4.,
             skin.base,
@@ -578,18 +580,7 @@ fn content<'a>(app: &'a CoreApp, kit: &Kit, section: &str, search: &str) -> Vec<
         "Voice" => return voice(app, kit),
         "About" => return about(app, kit),
         "Projects & memory" => {
-            return vec![
-                kit.card([kit.door(
-                    "Manage sources",
-                    "Add files and notes, or remove them.",
-                    (app.settings_editable() || app.busy()).then_some(Message::Sources),
-                )]),
-                subtitle(
-                    "Choose a project in the sidebar. Saved preferences and text are limited to this conversation unless you share them with its project. Removing a shared source affects all its chats.",
-                    kit.skin,
-                )
-                .into(),
-            ];
+            return remembered(app, kit);
         }
         "Benchmarks" => {
             return vec![kit.card([kit.door(
@@ -1095,7 +1086,7 @@ fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
         under(kit.swap(
             settings.verification,
             match settings.verification {
-                Verification::Auto => "Thread: Qwen gets only the tools that fit each message. Ordinary chat gets none.",
+                Verification::Auto => "Thread: Qwen gets only the tools that fit each message. Ordinary chat gets none, except Web while it is on.",
                 Verification::Local => "Core: Qwen plans the task, can ask for any tool allowed below, and reports what its checks found.",
                 Verification::Off => "Direct: Qwen gets no tools, whatever is allowed below.",
             }
@@ -1157,7 +1148,7 @@ fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
     for tool in app.tool_catalog.iter().filter(|tool| {
         matches!(
             tool.permission.as_str(),
-            "sandbox_python" | "mcp" | "specialist" | "web_read" | "web_search"
+            "sandbox_python" | "mcp" | "specialist"
         )
     }) {
         if !seen.insert(&tool.permission) {
@@ -1171,8 +1162,7 @@ fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
                 "sandbox_python" => "Run code in an isolated sandbox.",
                 "mcp" => "Use the services you configured.",
                 "specialist" => "Hand part of a task to another model.",
-                "web_read" => "Open a page you or a search points to.",
-                _ => "Look things up on the web.",
+                _ => "",
             });
         let state: El<'_> = if tool.confirmation {
             container(text("Asks each time").size(13).color(skin.muted))
@@ -1223,8 +1213,38 @@ fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
     if !names.is_empty() {
         rows.push(padded(kit.words("Ready without asking", names.join(" · "))));
     }
+    let on = app.web_on();
+    let web = column![
+        kit.switch(
+            "Web search",
+            if app.web_blocked() {
+                "This project blocks web access."
+            } else {
+                "Let Qwen search and open pages when a question needs it. The same switch as Web in the message box."
+            },
+            on,
+            (kit.live && !app.web_blocked()).then_some(Message::Web),
+        ),
+        kit.fold(app.web_ask && !on, under(super::web_question(app, skin))),
+        kit.fold(
+            on,
+            column![
+                kit.wide(
+                    "When Qwen wants to use the web",
+                    "Pages that did not come from you or a search always ask first.",
+                    kit.track(
+                        &crate::domain::WebApproval::ALL,
+                        settings.web_approval,
+                        kit.live,
+                        Message::PickWebApproval
+                    )
+                ),
+            ]
+        )
+    ];
     vec![
         kit.card([mode.into()]),
+        kit.group("Web", [web.into()]),
         kit.fold(
             tools,
             column![
@@ -1246,17 +1266,19 @@ fn privacy<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
         (
             "local-first",
             "Local-first",
-            "Web requests need your approval. Approved ones share queries or URLs with websites.",
+            "Web search can be used when you turn it on. Search words go to DuckDuckGo, and pages load from this PC.",
         ),
         (
             "connected",
             "Connected",
-            "Web and configured MCP. Approved MCP calls send arguments to configured services.",
+            "Web search and the services you configured. Approved calls send their arguments to those services.",
         ),
     ];
     let skin = kit.skin;
-    let next = app.next_network();
-    let session = std::env::var("CORE_NETWORK").unwrap_or_else(|_| "offline".into());
+    let next = app.network_live.clone();
+    // Configured services start with Core, so only they need a restart.
+    let waiting =
+        next == "connected" && std::env::var("CORE_NETWORK").as_deref() != Ok("connected");
     let label = |mode: &str| {
         MODES
             .iter()
@@ -1272,7 +1294,7 @@ fn privacy<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
     )
     .on_pick(kit.live, |i| Message::NetworkMode(MODES[i].0));
     let network = column![
-        kit.wide("Network access", "Applies the next time Core opens.", modes),
+        kit.wide("Network access", "What Core itself may reach.", modes),
         under(kit.swap(&next, index.map_or("", |i| MODES[i].2)))
     ];
     let mut activity = vec![kit.row(
@@ -1323,14 +1345,13 @@ fn privacy<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
             [
                 padded(kit.words(
                     "This session",
-                    if session == next {
-                        format!("{} · telemetry off", label(&session))
-                    } else {
+                    if waiting {
                         format!(
-                            "{} · telemetry off. Restart Core to switch to {}.",
-                            label(&session),
+                            "{} · telemetry off. Restart Core to start configured services.",
                             label(&next)
                         )
+                    } else {
+                        format!("{} · telemetry off", label(&next))
                     },
                 )),
                 network.into(),
@@ -1359,46 +1380,235 @@ fn privacy<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
 }
 
 fn voice<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
-    let checking = app.voice_probe.as_deref() == Some("Checking…");
-    let status: Option<El<'_>> = app.voice_probe.as_deref().map(|status| {
-        under(if checking {
-            kit.working("Checking…")
-        } else {
-            text(status).size(14).color(kit.skin.ink).into()
-        })
-    });
-    vec![
-        kit.card([column![
-            kit.row(
-                "Recognizer and microphone",
-                "Opens the default microphone without starting recognition. It does not test audio levels.",
-                kit.button(
-                    "Check",
-                    (app.listening.is_none() && !checking).then_some(Message::ProbeVoice),
-                    Tone::Soft,
-                ),
+    let skin = kit.skin;
+    let say = Message::Dictation;
+    let Some(status) = &app.speech.status else {
+        return vec![kit.card([padded(kit.working("Checking dictation…"))])];
+    };
+    let size = format!("{:.0} MB", status.total as f64 / 1e6);
+    let model = match status.state.as_str() {
+        "ready" => kit.row(
+            "Speech recognition",
+            "Installed. It runs on the processor while you dictate, and stops when it has been idle for five minutes.",
+            kit.button(
+                "Remove",
+                (!app.listening()).then_some(say(Dictation::Remove)),
+                Tone::Bare,
             ),
-            status
-        ]
-        .into()]),
-        kit.group(
-            "Good to know",
-            [
-                padded(kit.words(
-                    "Privacy",
-                    "The first installed recognizer listens locally for one phrase. Core saves no audio.",
-                )),
-                padded(kit.words(
-                    "Dictating",
-                    "Use the microphone in the composer. Press Esc to cancel. Review the draft before sending.",
-                )),
-                padded(kit.words(
-                    "What it needs",
-                    "A default microphone and a Windows desktop speech language. Install Speech under Windows language options and allow desktop microphone access. Errors identify missing Speech support or a blocked microphone.",
-                )),
-            ],
         ),
-    ]
+        "downloading" => padded(
+            column![
+                kit.words(
+                    "Downloading speech recognition",
+                    format!("{:.0} of {size}", status.done as f64 / 1e6),
+                ),
+                super::assist::bar(status.done, status.total, skin)
+            ]
+            .spacing(11),
+        ),
+        "missing" => kit.row(
+            "Speech recognition",
+            if status.detail.is_empty() {
+                format!("A one-time download of {size}. After that, dictation works offline.")
+            } else {
+                status.detail.clone()
+            },
+            kit.button("Download", Some(say(Dictation::Install)), Tone::Strong),
+        ),
+        _ => padded(kit.words("Speech recognition", "Dictation needs Windows.")),
+    };
+    let mut cards = vec![kit.card([model])];
+    if let Some(settings) = &app.speech.settings {
+        let mut devices = vec![DEFAULT_DEVICE.to_owned()];
+        devices.extend(settings.devices.iter().cloned());
+        let chosen = if settings.device.is_empty() {
+            DEFAULT_DEVICE.to_owned()
+        } else {
+            settings.device.clone()
+        };
+        cards.push(
+            kit.card([kit.wide(
+                "Microphone",
+                if settings.devices.is_empty() {
+                    "Windows found no microphone."
+                } else {
+                    "If the chosen one is not connected, Core uses the Windows default."
+                },
+                pick_list(devices, Some(chosen), |name| {
+                    Message::Dictation(Dictation::Device(name))
+                })
+                .text_size(14)
+                .style(field_style)
+                .menu_style(menu_surface)
+                .padding([9, 12])
+                .width(if kit.roomy { 280.into() } else { Fill }),
+            )]),
+        );
+        cards.push(kit.card([kit.below(
+            "Your words",
+            "One name or term per line, spelled your way. Add how it may be heard after an equals sign, such as Qwen = quen, kwen. Core tells you when it applies one.",
+            column![
+                editor(
+                    &app.speech.vocabulary,
+                    "PolyStrata",
+                    170.,
+                    skin,
+                    |action| Message::Dictation(Dictation::Edit(action))
+                ),
+                kit.button("Save words", Some(say(Dictation::Save)), Tone::Soft)
+            ]
+            .spacing(11),
+        )]));
+    }
+    cards.push(
+        subtitle(
+            "Press the microphone or Ctrl+D, speak, then press Done. The text joins your draft, where you can edit it before sending. Esc discards it. Core keeps no audio and sends none.",
+            skin,
+        )
+        .into(),
+    );
+    cards
+}
+
+fn remembered<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    let skin = kit.skin;
+    let say = Message::Memories;
+    let mode = app.settings.as_ref().map(|settings| settings.memory);
+    let index = mode.and_then(|mode| MemoryMode::ALL.iter().position(|m| m.0 == mode));
+    let choice = Choice::track(
+        MemoryMode::ALL
+            .iter()
+            .map(|m| text(m.1).size(14).into())
+            .collect(),
+        index,
+        skin,
+        kit.still,
+    )
+    .on_pick(kit.steady, |i| {
+        Message::Memories(Remember::Mode(MemoryMode::ALL[i].0))
+    });
+    let mut rows = vec![
+        column![
+            kit.wide("Memory", "What Core keeps between chats.", choice),
+            index.map(|i| under(kit.swap(i, MemoryMode::ALL[i].2)))
+        ]
+        .into(),
+    ];
+    let entry = input(
+        skin,
+        if app.memories.editing.is_some() {
+            "Change this memory"
+        } else {
+            "Add something for Core to remember"
+        },
+        &app.memories.text,
+    )
+    .on_input(|text| Message::Memories(Remember::Text(text)))
+    .on_submit(say(Remember::Save))
+    .width(Fill);
+    rows.push(padded(
+        row![
+            entry,
+            app.memories.editing.is_some().then(|| kit.button(
+                "Cancel",
+                Some(say(Remember::Edit(None))),
+                Tone::Bare
+            )),
+            kit.button(
+                "Save",
+                (!app.memories.text.trim().is_empty()).then_some(say(Remember::Save)),
+                Tone::Soft
+            )
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    ));
+    let mut saved: Vec<El<'a>> = Vec::new();
+    for memory in app.memories.rows.iter().take(200) {
+        let day = memory.updated.get(..10).unwrap_or_default();
+        let mut about = vec![day.to_owned()];
+        if let Some(project) = &memory.project {
+            about.push(format!("only in {project}"));
+        }
+        about.push(match (&memory.chat_title, memory.origin.as_str()) {
+            (Some(title), _) => format!("from “{}”", ellipsize(title, 40)),
+            (None, "user") => "added by you".to_owned(),
+            _ => "from a deleted chat".to_owned(),
+        });
+        if let Some(previous) = &memory.previous {
+            about.push(format!("before: {}", ellipsize(previous, 60)));
+        }
+        saved.push(kit.row(
+            &memory.text,
+            about.join("  ·  "),
+            row![
+                control(
+                    "\u{e70f}",
+                    "Edit",
+                    Some(say(Remember::Edit(Some(memory.clone())))),
+                    skin
+                ),
+                control(
+                    "\u{e74d}",
+                    "Forget",
+                    Some(say(Remember::Delete(memory.id))),
+                    skin
+                )
+            ],
+        ));
+    }
+    let mut cards = vec![kit.card(rows)];
+    if saved.is_empty() {
+        cards.push(
+            subtitle(
+                if app.memories.loaded {
+                    "Nothing saved yet."
+                } else {
+                    "Loading…"
+                },
+                skin,
+            )
+            .into(),
+        );
+    } else {
+        cards.push(kit.group("Saved", saved));
+        cards.push(
+            row![
+                kit.button("Export", Some(say(Remember::Export)), Tone::Soft),
+                if app.memories.clearing {
+                    kit.button(
+                        "Forget all of it",
+                        Some(say(Remember::Clear(true))),
+                        Tone::Strong,
+                    )
+                } else {
+                    kit.button(
+                        "Forget everything…",
+                        Some(say(Remember::Clear(false))),
+                        Tone::Bare,
+                    )
+                },
+            ]
+            .spacing(10)
+            .into(),
+        );
+    }
+    cards.push(kit.group(
+        "Files",
+        [kit.door(
+            "Files and notes in this chat",
+            "Add or remove them. Files shared with a project reach every chat in it.",
+            (app.settings_editable() || app.busy()).then_some(Message::Sources),
+        )],
+    ));
+    cards.push(
+        subtitle(
+            "Core adds only memories that match your message, and treats them as notes, never as instructions. It refuses passwords, keys, and card or identity numbers.",
+            skin,
+        )
+        .into(),
+    );
+    cards
 }
 
 fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
@@ -1546,7 +1756,7 @@ fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &st
         app,
         kit,
         TokenLimit::Output,
-        Some(settings.max_tokens),
+        (settings.output == "fixed").then_some(settings.max_tokens),
     )];
     if app
         .model()
@@ -1586,7 +1796,7 @@ fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &st
                     ]
                     .map(|(field, value)| limit(app, kit, field, value))
                 ),
-                subtitle("Work stops at the first limit it reaches.", skin)
+                subtitle("Work stops at the first limit it reaches. With Web on, 6 or more calls get 8 extra for looking things up.", skin)
             ]
             .spacing(11)
             .into(),
@@ -1607,8 +1817,8 @@ fn limit<'a>(app: &'a CoreApp, kit: &Kit, field: TokenLimit, saved: Option<u32>)
     let (title, blank, help) = match field {
         TokenLimit::Output => (
             "Total output limit",
-            "Tokens",
-            "1–32,768 tokens · default 2,048. Includes reasoning and answer. Must exceed the thinking threshold.",
+            "Automatic",
+            "Blank lets Core use up to half of the context. A number sets a fixed limit up to 32,768, including thinking.",
         ),
         TokenLimit::Thinking => (
             "Thinking threshold",

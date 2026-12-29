@@ -33,7 +33,6 @@ async def run(data, checking=False):
     os.environ['CORE_SESSION'] = secrets.token_urlsafe(32)
     from backend.network import enforce
     from backend.mcp import configured
-    from backend.web_tools import tools as web_tools
     from backend.tools import REGISTRY, ToolRegistry
     from backend.app import create_app
     mode = os.environ.get("CORE_NETWORK", "offline")
@@ -45,11 +44,10 @@ async def run(data, checking=False):
         pass
     mode = mode if mode in ("connected","local-first") else "offline"
     os.environ["CORE_NETWORK"] = mode
-    connected = mode != "offline"
     connector = configured(data, mode=="connected")
-    enforce(offline=not connected)
+    enforce(mode)
     extra = [connector] if connector else []
-    registry = ToolRegistry((*REGISTRY.tools.values(),*extra,*web_tools(connected)))
+    registry = ToolRegistry((*REGISTRY.tools.values(),*extra))
     from backend.managed import Manager
     app = create_app(registry=registry,manager=Manager(data))
     with socket.socket() as listener:

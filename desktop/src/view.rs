@@ -9,7 +9,9 @@ use iced::{
     },
 };
 
+mod assist;
 mod controls;
+mod pictures;
 mod settings;
 use crate::update::State;
 pub use controls::show_focused;
@@ -21,6 +23,7 @@ use crate::{
         COMPOSER, CoreApp, Message, Presented, SEARCH_HISTORY, SELECT_TEXT, SetupTab, TRANSCRIPT,
     },
     domain::{Metric, Role, Status, ToolMode, Verification},
+    sources::site,
 };
 
 const CHAT_WIDTH: f32 = 850.;
@@ -516,7 +519,7 @@ pub fn render(app: &CoreApp) -> Element<'_, Message> {
             } else if app.selected.is_some() {
                 app.title()
             } else {
-                if std::env::var("CORE_NETWORK").as_deref() == Ok("offline") {
+                if app.network_live == "offline" {
                     "Local workspace · Offline"
                 } else {
                     "Local workspace"
@@ -912,7 +915,13 @@ fn menu_items(app: &CoreApp, skin: Skin) -> iced::widget::Column<'static, Messag
 }
 
 fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Element<'a, Message> {
-    let menu: Element<Message> = if app.search_open {
+    let menu: Element<Message> = if app.dropping {
+        pictures::drop_target(skin)
+    } else if let Some(viewer) = pictures::viewer(app, skin) {
+        viewer
+    } else if !app.source_list.is_empty() {
+        pictures::source_list(app, skin)
+    } else if app.search_open {
         let scope = app
             .project
             .as_ref()
@@ -974,7 +983,7 @@ fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Eleme
             } else {
                 0.
             }
-            - 212.)
+            - 254.)
             .max(6.);
         pin(iced::widget::opaque(
             container(items)
@@ -1022,7 +1031,15 @@ fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Eleme
         // Retain child zero across menu transitions so Iced preserves scroll and editor state.
         return iced::widget::stack![body].into();
     };
-    let alpha = if app.search_open { 0.6 } else { 0.08 };
+    let alpha = if app.viewing.is_some() && !app.dropping {
+        0.86
+    } else if app.search_open || app.dropping {
+        0.6
+    } else if !app.source_list.is_empty() {
+        0.35
+    } else {
+        0.08
+    };
     let dismiss = iced::widget::mouse_area(
         container(Space::new())
             .width(Fill)
@@ -1156,7 +1173,7 @@ fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         column![
             top,
             (app.busy() && app.width < 740.)
-                .then(|| app.notice.map(|n| subtitle(n, skin)))
+                .then(|| app.notice.as_deref().map(|n| subtitle(n, skin)))
                 .flatten(),
             scrollable(links)
                 .height(Fill)
@@ -2042,7 +2059,7 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     ));
     let expanded = app.source_panel || app.quick_setup;
     let compact = app.height < 600. || expanded;
-    let empty = app.composer.text().is_empty() && !app.busy() && app.listening.is_none();
+    let empty = app.composer.text().is_empty() && !app.busy() && !app.listening();
 
     let progress = if app.reduced() {
         1.
@@ -2214,11 +2231,23 @@ fn turn<'a>(
             ))
         ];
         return iced::widget::hover(
-            column![container(bubble).align_right(Fill), Space::new().height(35)].width(Fill),
+            column![
+                pictures::sent(app, answer, skin).map(|p| container(p)
+                    .align_right(Fill)
+                    .padding(iced::Padding::ZERO.bottom(8))),
+                assist::sent(app, answer, skin).map(|files| container(files)
+                    .align_right(Fill)
+                    .padding(iced::Padding::ZERO.bottom(8))),
+                container(bubble).align_right(Fill),
+                Space::new().height(35)
+            ]
+            .width(Fill),
             container(actions).align_right(Fill).align_bottom(Fill),
         );
     }
     let running = answer.status == Status::Running;
+    let looked_up = answer.tool_runs.iter().any(web_run);
+    let only_web = looked_up && answer.tool_runs.iter().all(web_run);
     let mut content = column![].spacing(10).width(Fill);
     if let Some(ctx) = answer.context.as_ref().filter(|ctx| !ctx.steps.is_empty()) {
         let open = app.plans.contains(&answer.id);
@@ -2324,13 +2353,19 @@ fn turn<'a>(
                 dots(app, skin),
                 subtitle(
                     if answer.tool_runs.iter().any(|t| t.approval.is_some()) {
-                        "Waiting for your approval"
+                        "Waiting for your approval".to_owned()
+                    } else if let Some(doing) = web_status(&answer.tool_runs) {
+                        doing
                     } else if !answer.content.is_empty() {
-                        "Responding"
+                        "Responding".to_owned()
+                    } else if answer.reasoning.is_empty()
+                        && app.latest_prompt().is_some_and(|p| !p.images.is_empty())
+                    {
+                        "Looking at the image".to_owned()
                     } else if answer.reasoning.is_empty() {
-                        "Starting"
+                        "Starting".to_owned()
                     } else {
-                        "Thinking"
+                        "Thinking".to_owned()
                     },
                     skin
                 )
@@ -2385,15 +2420,49 @@ fn turn<'a>(
             content = content.push(toggle);
         }
     }
+    if let Some(notes) = assist::updates(answer, skin) {
+        content = content.push(notes);
+    }
     if !answer.content.is_empty() {
         content = content.push(render_text(app, entry, false, skin));
+    } else if running && looked_up {
+        // The status line above already says what is happening.
     } else if running && answer.metrics.contains_key("tool_calls") {
         content = content.push(subtitle("Preparing the answer with the tool result…", skin));
     } else if answer.status == Status::Complete && answer.finish_reason.as_deref() != Some("length")
     {
         content = content.push(subtitle("The model returned no visible answer.", skin));
     }
-    if let Some(ctx) = &answer.context {
+    if !running && looked_up {
+        let links = cited(&answer.content);
+        if !links.is_empty() {
+            let mut chips = row![subtitle("Sources", skin)]
+                .spacing(8)
+                .align_y(Alignment::Center);
+            for link in links {
+                chips = chips.push(hint(
+                    Press::new(
+                        text(site(link)).size(14),
+                        Some(Message::OpenLink(link.to_owned())),
+                        Tone::Soft,
+                        skin,
+                        app.reduced(),
+                    )
+                    .padding(5., 10.),
+                    link,
+                ));
+            }
+            content = content.push(chips.wrap());
+        }
+    }
+    if !running && let Some(lines) = assist::evidence(answer, skin) {
+        content = content.push(lines);
+    }
+    if let Some(ctx) = answer
+        .context
+        .as_ref()
+        .filter(|_| answer.readings.is_empty())
+    {
         for note in &ctx.budget_notes {
             if let Some(refs) = note.strip_prefix("Reference excerpts: ") {
                 content = content.push(subtitle(format!("Sources  ·  {refs}"), skin));
@@ -2455,7 +2524,11 @@ fn turn<'a>(
         );
     }
     let latest_run = answer.tool_runs.last();
-    if latest_run.is_some() || verification.is_some() {
+    if (latest_run.is_some()
+        && !(running && only_web && answer.tool_runs.iter().all(|r| r.approval.is_none())))
+        || verification.is_some()
+    {
+        let web_label = web_summary(&answer.tool_runs);
         let active = latest_run.filter(|run| {
             running
                 && (run.status.as_deref() == Some("running")
@@ -2468,6 +2541,7 @@ fn turn<'a>(
                 .unwrap_or(&run.name)
         } else {
             match verification.map(|report| report.status.as_str()) {
+                None if only_web => web_label.as_str(),
                 Some("verified") => "Supplied suite passed · see checks for scope",
                 Some("partially_verified")
                     if verification.is_some_and(|r| r.method == "window_simulation") =>
@@ -2516,6 +2590,8 @@ fn turn<'a>(
         if !running
             && let Some(last) = latest_run
             && !last.ok
+            // A page that refuses is normal on the web. The reply says what it could not find.
+            && !(web_run(last) && last.error_code.as_deref() != Some("denied"))
         {
             let advice = match last.error_code.as_deref() {
                 Some("denied") => {
@@ -2541,9 +2617,13 @@ fn turn<'a>(
             content = content.push(
                 container(
                     column![
-                        text("Approve this operation once?")
-                            .size(16)
-                            .font(semibold()),
+                        text(match run.name.as_str() {
+                            "web_search" => "Search the web for this?",
+                            "read_page" => "Open this page?",
+                            _ => "Approve this operation once?",
+                        })
+                        .size(16)
+                        .font(semibold()),
                         subtitle(run.display_name.as_deref().unwrap_or("MCP"), skin),
                         subtitle(approval_scope(run), skin),
                         action(
@@ -2591,7 +2671,7 @@ fn turn<'a>(
                 } else {
                     "›"
                 },
-                if count > 1 {
+                if count > 1 && !only_web {
                     format!(" · {count} operations")
                 } else {
                     String::new()
@@ -2667,7 +2747,13 @@ fn turn<'a>(
                         continue;
                     }
                     let output = serde_json::from_str(&run.output)
-                        .map(|value| tool_fields(&value))
+                        .map(|value| {
+                            if web_run(run) {
+                                web_results(&value)
+                            } else {
+                                tool_fields(&value)
+                            }
+                        })
                         .unwrap_or_else(|_| run.output.clone());
                     content = content.push(subtitle(output, skin));
                 }
@@ -2824,7 +2910,7 @@ struct MarkdownViewer(Skin);
 
 impl<'a> markdown::Viewer<'a, Message> for MarkdownViewer {
     fn on_link_click(url: markdown::Uri) -> Message {
-        Message::CopyLink(url)
+        Message::OpenLink(url)
     }
 
     fn paragraph(
@@ -2832,7 +2918,35 @@ impl<'a> markdown::Viewer<'a, Message> for MarkdownViewer {
         settings: markdown::Settings,
         body: &markdown::Text,
     ) -> Element<'a, Message> {
-        rich_text(body.spans(settings.style))
+        let mut style = settings.style;
+        style.link_color = self.0.muted;
+        let skin = self.0;
+        // Sources sit in a small bubble. Everything else keeps its own look.
+        let spans: Vec<_> = body
+            .spans(style)
+            .iter()
+            .cloned()
+            .map(|span| {
+                if span
+                    .link
+                    .as_deref()
+                    .is_none_or(|link| crate::sources::links(link).is_none())
+                {
+                    return span;
+                }
+                span.size(12.5)
+                    .color(skin.ink.scale_alpha(0.8))
+                    .background(skin.ink.scale_alpha(0.11))
+                    .border(border::rounded(10))
+                    .padding(iced::Padding {
+                        top: -1.,
+                        bottom: 1.,
+                        left: 7.,
+                        right: 7.,
+                    })
+            })
+            .collect();
+        rich_text(spans)
             .wrapping(text::Wrapping::WordOrGlyph)
             .size(settings.text_size)
             .line_height(text::LineHeight::Relative(1.5))
@@ -3097,6 +3211,11 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             .into();
         }
     }
+    if app.web_ask {
+        content = content
+            .push(container(web_question(app, skin)).padding([8, 8]))
+            .push(divider(skin));
+    }
     if app.edit.is_some() {
         content = content.push(
             row![
@@ -3225,7 +3344,7 @@ text(format!("~{used} in chat")).size(19).font(semibold()).width(Fill),
 subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             ].align_y(Alignment::Center))
             .push((used>0).then(||meter(ratio,skin.accent,skin)))
-.push(subtitle(format!("Rough estimate at 4 characters per token, including draft. Excludes system, tools and sources. Output limit {} tokens.",s.max_tokens),skin));
+.push(subtitle(format!("Rough estimate at 4 characters per token, including draft. Excludes system, tools and sources. Output limit {}.",if s.output=="auto"{"automatic".to_owned()}else{format!("{} tokens",s.max_tokens)}),skin));
                     if !presets.is_empty() && editable {
                         controls = controls.push(
                             row![
@@ -3526,7 +3645,10 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             ));
         content = content.push(container(chips).padding(iced::Padding::ZERO.bottom(4)));
     }
-    let ready = !app.composer.text().trim().is_empty();
+    if let Some(waiting) = pictures::waiting(app, skin) {
+        content = content.push(waiting);
+    }
+    let ready = app.has_message();
     let sheet = app.source_panel || app.quick_setup;
     let editor = text_editor(&app.composer)
         .id(COMPOSER)
@@ -3584,16 +3706,11 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             }
         })
         .on_action(Message::Compose);
-    if app.listening.is_some() {
-        content = content.push(
-            row![
-                controls::Working { skin, still },
-                text("Listening on this PC. Press Esc to cancel.").size(14)
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .padding([4, 8]),
-        );
+    if let Some(line) = assist::reading(app, skin) {
+        content = content.push(line);
+    }
+    if let Some(line) = assist::dictating(app, skin) {
+        content = content.push(line);
     }
     content = content.push(editor);
 
@@ -3652,7 +3769,29 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             .height(30.)
             .on_pick(editable, |i| Message::PickVerification(MODES[i].0)),
         );
-        if s.verification == Verification::Off && room > 540. {
+        let web = app.web_on();
+        let mut globe = row![icon("\u{e774}", 16.)]
+            .spacing(7)
+            .align_y(Alignment::Center);
+        if room > 560. {
+            globe = globe.push(text("Web").size(14));
+        }
+        bar = bar.push(hint(
+            Press::new(
+                globe,
+                editable.then_some(Message::Web),
+                if web { Tone::Soft } else { Tone::Bare },
+                skin,
+                still,
+            )
+            .padding(8., 11.),
+            if web {
+                "Web search is on. Press to turn it off."
+            } else {
+                "Let Core search the web"
+            },
+        ));
+        if s.verification == Verification::Off && room > 640. {
             bar = bar.push(subtitle("Direct", skin));
         }
         if app.quick_setup {
@@ -3757,13 +3896,13 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
         }
     }
     if !app.busy() {
-        bar = bar.push(if app.listening.is_some() {
-            round("\u{e711}", "Stop listening  ·  Esc", Some(Message::Dictate))
+        bar = bar.push(if app.listening() {
+            round("\u{e73e}", "Finish dictation", Some(Message::Dictate))
         } else {
             round(
                 "\u{e720}",
-                "Dictate one phrase on this PC",
-                editable.then_some(Message::Dictate),
+                "Dictate  ·  Ctrl+D",
+                app.can_dictate().then_some(Message::Dictate),
             )
         });
     }
@@ -3817,7 +3956,7 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
         skin,
         still,
     };
-    let (line, tint) = if let Some(notice) = app.notice {
+    let (line, tint) = if let Some(notice) = app.notice.as_deref() {
         (notice, skin.ink)
     } else if app.stopping() {
         ("Stopping…", skin.muted)
@@ -4304,12 +4443,188 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         .into()
 }
 
+pub fn web_run(run: &crate::domain::ToolRun) -> bool {
+    matches!(run.name.as_str(), "web_search" | "read_page")
+}
+
+fn pages(run: &crate::domain::ToolRun) -> impl Iterator<Item = &str> {
+    run.inputs
+        .as_ref()
+        .and_then(|v| v.get("pages")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+}
+
+/// What a web tool is doing at this moment.
+fn web_status(runs: &[crate::domain::ToolRun]) -> Option<String> {
+    let run = runs
+        .iter()
+        .rev()
+        .find(|r| web_run(r) && r.status.as_deref() == Some("running"))?;
+    if run.name == "read_page" {
+        let mut sites: Vec<_> = pages(run).map(site).collect();
+        sites.dedup();
+        return Some(format!("Reading {}", sites.join(", ")));
+    }
+    let query = run.inputs.as_ref()?.get("query")?.as_str()?;
+    Some(format!("Searching the web  ·  {}", ellipsize(query, 60)))
+}
+
+fn web_summary(runs: &[crate::domain::ToolRun]) -> String {
+    let searched = runs.iter().any(|r| r.name == "web_search" && r.ok);
+    let mut read: Vec<_> = runs.iter().filter(|r| r.ok).flat_map(pages).collect();
+    read.sort_unstable();
+    read.dedup();
+    let read = match read.len() {
+        0 => None,
+        1 => Some("1 page".to_owned()),
+        n => Some(format!("{n} pages")),
+    };
+    match (searched, read) {
+        (true, Some(read)) => format!("Searched the web and opened {read}"),
+        (true, None) => "Searched the web".into(),
+        (false, Some(read)) => format!("Opened {read}"),
+        (false, None) => "Web access did not work".into(),
+    }
+}
+
+/// Results as a short list. The full text stays under the raw output.
+fn web_results(value: &serde_json::Value) -> String {
+    let mut lines: Vec<String> = value["note"]
+        .as_str()
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    for source in value["sources"].as_array().into_iter().flatten() {
+        let field = |name: &str| source[name].as_str().unwrap_or_default();
+        let title = if field("title").is_empty() {
+            site(field("url"))
+        } else {
+            field("title")
+        };
+        lines.push(format!(
+            "{}. {title}  ·  {}",
+            source["id"],
+            if field("error").is_empty() {
+                site(field("url"))
+            } else {
+                field("error")
+            }
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Web addresses linked in a reply, once per page, in order.
+fn cited(content: &str) -> Vec<&str> {
+    let mut links = Vec::new();
+    for rest in content.split("](").skip(1) {
+        if let Some((link, _)) = rest.split_once(')')
+            && link.starts_with("https://")
+            && !links.contains(&link)
+            && links.len() < 8
+        {
+            links.push(link);
+        }
+    }
+    links
+}
+
+/// Asked once, before Core first contacts a search engine.
+fn web_question<'a>(app: &CoreApp, skin: Skin) -> Element<'a, Message> {
+    use crate::domain::WebApproval;
+    let still = app.reduced();
+    let live = app.settings_editable();
+    let choice = |label: &'static str, message: Message, tone: Tone| {
+        Press::new(
+            text(label).size(14),
+            live.then_some(message),
+            tone,
+            skin,
+            still,
+        )
+        .padding(8., 14.)
+    };
+    column![
+        text("Let Core use the web?").size(16).font(semibold()),
+        subtitle(
+            "Qwen still runs on this PC. Its search words go to DuckDuckGo and can include details from your message. Pages it opens load from your internet connection.",
+            skin
+        ),
+        row![
+            choice("Search freely", Message::WebAllow(WebApproval::Auto), Tone::Strong),
+            choice("Ask each time", Message::WebAllow(WebApproval::Ask), Tone::Soft),
+            choice("Not now", Message::WebLater, Tone::Bare)
+        ]
+        .spacing(8)
+        .wrap(),
+        subtitle(
+            "Pages that did not come from you or a search always ask first.",
+            skin
+        )
+    ]
+    .spacing(10)
+    .into()
+}
+
+#[test]
+fn web_activity_reads_naturally_and_links_are_safe() {
+    let run = |name: &str, status: &str, inputs| -> crate::domain::ToolRun {
+        serde_json::from_value(serde_json::json!({"name":name,"ok":status=="succeeded","status":status,"output":"","inputs":inputs})).unwrap()
+    };
+    let search = |s: &str| run("web_search", s, serde_json::json!({"query":"rust release"}));
+    let read = |s: &str| {
+        run(
+            "read_page",
+            s,
+            serde_json::json!({"pages":["https://www.a.com/x","https://b.org"]}),
+        )
+    };
+    assert_eq!(
+        web_status(&[search("running")]).unwrap(),
+        "Searching the web  ·  rust release"
+    );
+    assert_eq!(
+        web_status(&[search("succeeded"), read("running")]).unwrap(),
+        "Reading a.com, b.org"
+    );
+    assert!(web_status(&[search("succeeded")]).is_none());
+    assert_eq!(
+        web_summary(&[search("succeeded"), read("succeeded")]),
+        "Searched the web and opened 2 pages"
+    );
+    assert_eq!(web_summary(&[search("failed")]), "Web access did not work");
+    assert_eq!(
+        cited(
+            "A [a.com](https://www.a.com/x). B [a.com](https://www.a.com/x) [f](file:///c:/) [b](https://b.org/q)"
+        ),
+        ["https://www.a.com/x", "https://b.org/q"]
+    );
+    use crate::app::browsable;
+    assert_eq!(
+        browsable("https://a.com/x y").as_deref(),
+        Some("https://a.com/x%20y")
+    );
+    for bad in [
+        "file:///c:/windows/system32/calc.exe",
+        "javascript:alert(1)",
+        "ms-settings:",
+        "C:\\x.exe",
+        "",
+    ] {
+        assert!(browsable(bad).is_none(), "{bad}");
+    }
+}
+
 fn approval_scope(run: &crate::domain::ToolRun) -> String {
     let scope = match run.name.as_str() {
         "workspace" => "Use stored virtual files in this chat. Code runs inside local WASI",
         "python" => {
             "Run code and applicable tests in local WASI with virtual files, no network and 128 MiB guest memory"
         }
+        "web_search" => "Send these words to the search engine",
+        "read_page" => "Load the shown address from this PC",
         _ => "Send the shown arguments to the named service",
     };
     format!(
@@ -4694,7 +5009,7 @@ fn task_workspace<'a>(
         app.error.as_ref().map(|e| text(e).color(skin.bad)),
         (!app.transfer_path.is_empty())
             .then(|| subtitle(format!("Saved to {}", app.transfer_path), skin)),
-        app.notice.map(|notice| subtitle(notice, skin)),
+        app.notice.as_deref().map(|notice| subtitle(notice, skin)),
         divider(skin),
         footer
     ]
@@ -4776,12 +5091,19 @@ fn source_reader<'a>(
             .size(18)
             .wrapping(text::Wrapping::WordOrGlyph),
         subtitle(
-            format!(
-                "{kind}   ·   {} characters   ·   Stored on this device",
-                doc.body.chars().count()
-            ),
+            if doc.partial() {
+                format!("{kind}   ·   Loading the rest of the text…")
+            } else {
+                format!(
+                    "{kind}   ·   {}{total} characters   ·   Stored on this device",
+                    doc.pages
+                        .map(|n| format!("{n} pages   ·   "))
+                        .unwrap_or_default()
+                )
+            },
             skin
         ),
+        (!doc.note.is_empty()).then(|| subtitle(doc.note.as_str(), skin)),
         row![
             input(skin, "Find in text", &app.source_query)
                 .id("source-query")
@@ -4800,7 +5122,7 @@ fn source_reader<'a>(
             .id("source-reader")
             .height(Fill),
         divider(skin),
-        app.notice.map(|n| subtitle(n, skin)),
+        app.notice.as_deref().map(|n| subtitle(n, skin)),
         row![
             action(
                 "Previous",

@@ -3,10 +3,10 @@ import json
 import logging
 import os
 import secrets
-from . import artifacts, knowledge, lab, tasks, transfer
+from . import artifacts, files, images, knowledge, lab, memory, resources, speech as speech_module, tasks, transfer, vision
 from .scheduler import BackgroundQueue
 from collections.abc import Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from uuid import UUID
 
@@ -19,7 +19,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .contracts import (
     AppError, ContextChange, ContextChanged, Conversation, ConversationDetail, ConversationTitle,
-    Generate, GenerationEvent, HistorySearch, PromptMessage, ProviderConfig, ProviderStatus, Settings, ToolAvailability, UsageWindow,
+    Generate, GenerationEvent, HistorySearch, NetworkChange, PromptMessage, ProviderConfig, ProviderStatus, Settings, ToolAvailability, UsageWindow,
 )
 from .engine_profiles import SUPPORTED_PROFILES as PROFILES
 from .harness import Harness
@@ -48,6 +48,16 @@ def create_app(
     if database is None and not token:
         token = secrets.token_urlsafe(32)
 
+    parts = resources.Resources()
+    speech = parts.add(speech_module.Speech(store))
+
+    async def tidy():
+        """Helpers that nobody uses give their memory back."""
+        while True:
+            await asyncio.sleep(20)
+            with suppress(OSError):
+                await parts.sweep()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         logging.getLogger("uvicorn.error.workbench").setLevel(logging.INFO)
@@ -58,12 +68,16 @@ def create_app(
             timeout=httpx.Timeout(connect=4, read=1800, write=30, pool=5),
         ) as client:
             app.state.inference = client
+            app.state.harness = harness
             if manager:
                 await manager.start(store)
             queue.start(run_title,lambda row:tasks.run(row,store,harness,provider_for))
+            sweeper = asyncio.create_task(tidy())
             try:
                 yield
             finally:
+                sweeper.cancel()
+                await parts.close()
                 await workspace.stop()
                 await queue.close()
                 if harness.job is not None:
@@ -83,8 +97,9 @@ def create_app(
         if token and not secrets.compare_digest(request.headers.get("x-core-session", "").encode(), token.encode()):
             return JSONResponse({"detail": "Session required."}, status_code=401)
         origin = request.headers.get("origin")
-        if request.headers.get("content-length","0").isdigit() and int(request.headers.get("content-length","0")) > 2_000_000:
-            return JSONResponse({"detail":"Request exceeds 2 MB."}, status_code=413)
+        limit = images.LIMIT if request.url.path == "/api/images" else files.LIMIT if request.url.path.endswith("/files") else 2_000_000
+        if request.headers.get("content-length","0").isdigit() and int(request.headers.get("content-length","0")) > limit:
+            return JSONResponse({"detail":f"Request exceeds {limit // 1_000_000} MB."}, status_code=413)
         if request.method in ("POST", "PUT", "PATCH", "DELETE") and origin and origin != str(request.base_url).rstrip("/"):
             return JSONResponse({"detail": "This browser origin cannot change Core data."}, status_code=403)
         response = await call_next(request)
@@ -118,6 +133,11 @@ def create_app(
         if harness.busy:
             raise AppError("Wait for the current generation or model change before making this change.", 409)
 
+    def storable():
+        """Sources are only stored. Naming a chat in the background is no reason to refuse them."""
+        if harness.busy and not harness.naming:
+            raise AppError("Wait for the current reply or model change before changing sources.", 409)
+
     async def get_provider_status(provider: InferenceProvider) -> ProviderStatus:
         models = await provider.list_models()
         status = ProviderStatus(online=True, models=models, detail=None if models else "No models were listed.")
@@ -145,7 +165,7 @@ def create_app(
             "Summarize the topic of the following quoted message for a chat sidebar. Do not answer it.\n"
             f"{quoted}\n\nWrite a specific title in 3 to 7 words, in the same language. Output only the title."
         ))]
-        harness.maintenance = True
+        harness.maintenance = harness.naming = True
         try:
             async with asyncio.timeout(10):
                 if not model:
@@ -163,16 +183,21 @@ def create_app(
         except (AppError, TimeoutError):
             return False
         finally:
-            harness.maintenance = False
+            harness.maintenance = harness.naming = False
 
     async def run_title(chat):
         return await summarize_title(chat, provider_for(store.provider()))
 
     artifacts.routes(app,store)
-    knowledge.routes(app, store, editable)
+    knowledge.routes(app, store, storable)
     lab.routes(app, workspace, provider_for, queue)
     tasks.routes(app, store, queue)
     transfer.routes(app, store, editable)
+    images.routes(app, store)
+    files.routes(app, store, speech)
+    speech_module.routes(app, speech, parts)
+    memory.routes(app, store)
+    vision.routes(app, manager, editable)
 
     @app.get("/api/work")
     async def work():
@@ -186,6 +211,13 @@ def create_app(
     async def network():
         from .network import events
         return list(reversed(events))
+
+    @app.put("/api/network")
+    async def change_network(update: NetworkChange) -> NetworkChange:
+        editable()
+        from . import network
+        network.select(update.mode)
+        return update
 
     @app.get("/api/health")
     async def health():

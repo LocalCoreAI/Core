@@ -59,6 +59,21 @@ impl Rig {
             input_tokens: Some(1042),
             output_tokens: Some(219),
         }]));
+        app.speech.status = serde_json::from_value(
+            serde_json::json!({"state":"ready","done":0,"total":515_494_994}),
+        )
+        .ok();
+        app.speech.settings = serde_json::from_value(
+            serde_json::json!({"device":"","vocabulary":[],"devices":["Desk microphone"]}),
+        )
+        .ok();
+        app.speech.vocabulary =
+            iced::widget::text_editor::Content::with_text("PolyStrata\nQwen = quen, kwen\nROCm");
+        app.memories.loaded = true;
+        app.memories.rows = serde_json::from_value(serde_json::json!([
+            {"id":uuid::Uuid::from_u128(1),"text":"Prefers short answers with the result first","kind":"preference","origin":"user","updated":"2026-12-20T10:00:00Z"},
+            {"id":uuid::Uuid::from_u128(2),"text":"Builds a Windows app in Rust, and tests it on an RX 9070 XT with 16 GB","kind":"fact","origin":"model","updated":"2026-12-24T10:00:00Z","chat_title":"Release plan","previous":"Builds a web app","project":"Study"}
+        ])).unwrap();
         app.inspector_open = true;
         app.inspector_settings = true;
         app.settings_section = section;

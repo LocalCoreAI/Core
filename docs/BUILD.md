@@ -6,8 +6,12 @@ Use Windows x64 with Visual Studio C++ Build Tools, the Windows SDK including rc
 2. Run the following from the repository root with a fresh output directory. Supply the path to ISCC.exe if it is outside PATH.
 
 ```powershell
-.\Build.ps1 -RuntimeZip "$HOME\Downloads\Core-Runtime-win-x64.zip" -ISCC "ISCC.exe" -Output .\dist
+.\Build.ps1 -RuntimeZip "$HOME\Downloads\Core-Runtime-win-x64.zip" -ISCC "ISCC.exe" -Output .\dist -VisionReader .\vision\strata-vision.exe -PdfReader .\pypdfium2-5.16.1-py3-none-win_amd64.whl
 ```
+
+`-VisionReader` is the small program that reads images for the local engine. Build it from a PolyStrata checkout with `cmake -S terminal\tools\vision -B build -G Ninja -DCMAKE_BUILD_TYPE=Release` and `cmake --build build --target strata-vision`. The default is a portable AVX2 build with a static runtime. Without it, Setup still works but cannot add image support. The 0.9 GB image model is never in Setup. Core downloads it when asked and checks its SHA-256.
+
+`-PdfReader` is the unchanged `pypdfium2` 5.16.1 wheel for win_amd64 from PyPI. The script checks its SHA-256. Without it, Setup still works but cannot read PDF files. Speech recognition is never in Setup. Core downloads it when asked.
 
 The script verifies the runtime kit, builds the native executable, assembles the application, runs a temporary installation check and compiles Setup. Use -Offline with a populated Cargo cache. Keep the complete output folder together if using the unpacked app.
 
@@ -25,6 +29,7 @@ To rehearse an update, build two versions with `--features update-test` and set 
 
 - Native tests use `cargo test --release --locked`. For the synthetic product frames, set CORE_SCREENSHOTS to an empty directory, CORE_DATA and LOCALAPPDATA to temporary directories in the test shell, leave CORE_SESSION unset and append `-- --include-ignored`. Frames are raw BGRA with dimensions in their filenames.
 - Use a dedicated Python 3.14 environment with the packages in both requirements files and pytest. Extract the kit's isolation directory at the repository root for WASI tests. Run `python -m pytest -q tests` with a temporary CORE_DATA, LOCALAPPDATA and WORKBENCH_DB. Keep tests that access real data disabled. CORE_LIVE opts into local provider trials.
+- The speech tests use a stand-in recogniser. To add the real one, set CORE_SPEECH to an installed `speech` folder and CORE_SPEECH_SAMPLE to a WAV file. `benchmarks/speech.py` compares speech models. `benchmarks/assistant.py` asks a running model a fixed set of questions and grades the answers by rule. [How Core works](ARCHITECTURE.md)
 - Run `node docs/charts.mjs` to regenerate the two SVG charts from the CSV files.
 
 The Rust app starts runtime.py as an isolated child process. The service owns the local database lock and creates a random authenticated loopback endpoint. The desktop and service share a lifetime. The inference server is a separate dependency.

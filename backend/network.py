@@ -4,6 +4,19 @@ import sys
 from time import time
 
 events = deque(maxlen=64)
+MODES = ("offline", "local-first", "connected")
+state = {"mode": "offline", "enforced": False}
+
+
+def offline():
+    return state["mode"] == "offline"
+
+
+def select(mode):
+    """Only the signed-in desktop app reaches this. Nothing a model writes can."""
+    if mode not in MODES:
+        raise ValueError("Unknown network mode")
+    state["mode"] = mode
 
 
 def audit(event, args, offline=True):
@@ -21,5 +34,7 @@ def audit(event, args, offline=True):
         raise PermissionError("Core is offline. Only numeric loopback connections are permitted.")
 
 
-def enforce(offline=True):
-    sys.addaudithook(lambda event,args: audit(event,args,offline))
+def enforce(mode="offline"):
+    select(mode)
+    state["enforced"] = True
+    sys.addaudithook(lambda event,args: audit(event,args,offline()))

@@ -74,10 +74,148 @@ pub struct Conversation {
     pub title: String,
 }
 
+/// A file attached to a message. Its text lives with the chat's sources.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileRef {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub pages: Option<u32>,
+}
+
+/// Whether the model got a whole file or only parts of it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Reading {
+    pub name: String,
+    pub whole: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// One kind of automatic check that ran on an answer.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AnswerCheck {
+    pub kind: String,
+    pub status: String,
+    pub count: u32,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// A line written before using tools, shown above the answer.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProgressNote {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Memory {
+    pub id: Uuid,
+    pub text: String,
+    pub kind: String,
+    #[serde(default)]
+    pub previous: Option<String>,
+    pub origin: String,
+    pub updated: String,
+    #[serde(default)]
+    pub chat_title: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+impl Source {
+    /// Whether only the beginning of the text has arrived.
+    pub fn partial(&self) -> bool {
+        self.size > self.body.chars().count()
+    }
+}
+
+/// When Core saves something it learned about the person.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryMode {
+    #[default]
+    Auto,
+    Ask,
+    Off,
+}
+
+impl MemoryMode {
+    pub const ALL: [(Self, &'static str, &'static str); 3] = [
+        (
+            Self::Auto,
+            "Automatic",
+            "Core saves lasting facts and preferences you mention, and tells you when it does.",
+        ),
+        (
+            Self::Ask,
+            "When I ask",
+            "Core saves only what you ask it to remember.",
+        ),
+        (
+            Self::Off,
+            "Off",
+            "Core neither uses nor saves memories, and does not look through earlier chats.",
+        ),
+    ];
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SpeechStatus {
+    pub state: String,
+    pub done: u64,
+    pub total: u64,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeechSettings {
+    pub device: String,
+    pub vocabulary: Vec<String>,
+    #[serde(default, skip_serializing)]
+    pub devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SpeechEvent {
+    Loading,
+    Listening {},
+    Level {
+        value: f32,
+    },
+    Partial {
+        text: String,
+    },
+    Phrase {
+        text: String,
+    },
+    Finishing,
+    Final {
+        text: String,
+        #[serde(default)]
+        changes: Vec<(String, String)>,
+        #[serde(default)]
+        note: String,
+    },
+    Cancelled,
+    Error {
+        text: String,
+    },
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Source {
     #[serde(default)]
     pub shared: bool,
+    #[serde(default)]
+    pub pages: Option<u32>,
+    #[serde(default)]
+    pub note: String,
+    /// Characters in the whole text. `body` holds the beginning of a long file.
+    #[serde(default)]
+    pub size: usize,
     pub id: Uuid,
     pub name: String,
     pub body: String,
@@ -124,6 +262,8 @@ pub enum Status {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Turn {
     #[serde(default)]
+    pub images: Vec<ImageRef>,
+    #[serde(default)]
     pub has_artifact: bool,
     pub id: Uuid,
     pub role: Role,
@@ -141,6 +281,33 @@ pub struct Turn {
     pub tool_runs: Vec<ToolRun>,
     pub verification_report: Option<VerificationReport>,
     pub verification_tests: Option<String>,
+    #[serde(default)]
+    pub files: Vec<FileRef>,
+    #[serde(default)]
+    pub readings: Vec<Reading>,
+    #[serde(default)]
+    pub checks: Vec<AnswerCheck>,
+    #[serde(default)]
+    pub updates: Vec<ProgressNote>,
+}
+
+/// A picture saved with a message.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ImageRef {
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// Whether the local model can read pictures, and the download that adds it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Vision {
+    pub state: String,
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -420,6 +587,32 @@ impl fmt::Display for Verbosity {
     }
 }
 
+/// What happens when Qwen wants to use the web.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebApproval {
+    #[default]
+    Ask,
+    Auto,
+}
+
+impl WebApproval {
+    pub const ALL: [Self; 2] = [Self::Auto, Self::Ask];
+}
+
+impl fmt::Display for WebApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Ask => "Ask each time",
+            Self::Auto => "Search freely",
+        })
+    }
+}
+
+fn auto_output() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub model: String,
@@ -432,6 +625,9 @@ pub struct Settings {
     pub frequency_penalty: Option<f64>,
     pub seed: Option<u32>,
     pub max_tokens: u32,
+    /// "auto" follows the context window. "fixed" keeps max_tokens.
+    #[serde(default = "auto_output")]
+    pub output: String,
     pub context_window: Option<u32>,
     pub system_prompt: String,
     #[serde(default = "enabled")]
@@ -448,6 +644,10 @@ pub struct Settings {
     pub verification: Verification,
     #[serde(default)]
     pub tool_permissions: Vec<String>,
+    #[serde(default)]
+    pub web_approval: WebApproval,
+    #[serde(default)]
+    pub memory: MemoryMode,
     #[serde(default)]
     pub auto_verify: bool,
     #[serde(default, skip_serializing_if = "AgentLimits::is_default")]
@@ -518,6 +718,8 @@ pub struct Capabilities {
     pub reasoning: Vec<Effort>,
     #[serde(default)]
     pub reasoning_budget: bool,
+    #[serde(default)]
+    pub images: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -577,6 +779,10 @@ pub struct Generate {
     pub include_sources: bool,
     #[serde(flatten)]
     pub action: GenerateAction,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Uuid>,
     pub settings: Settings,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
@@ -614,6 +820,14 @@ pub enum Event {
         generation_id: Uuid,
         verification_report: VerificationReport,
     },
+    Progress {
+        generation_id: Uuid,
+        updates: Vec<ProgressNote>,
+    },
+    ChecksUpdate {
+        generation_id: Uuid,
+        checks: Vec<AnswerCheck>,
+    },
     GenerationFinished {
         generation_id: Uuid,
         message: Box<Turn>,
@@ -638,6 +852,8 @@ impl Event {
             | Self::MetricsUpdate { generation_id, .. }
             | Self::ToolUpdate { generation_id, .. }
             | Self::VerificationUpdate { generation_id, .. }
+            | Self::Progress { generation_id, .. }
+            | Self::ChecksUpdate { generation_id, .. }
             | Self::GenerationFinished { generation_id, .. }
             | Self::GenerationCancelled { generation_id, .. }
             | Self::GenerationError { generation_id, .. } => *generation_id,

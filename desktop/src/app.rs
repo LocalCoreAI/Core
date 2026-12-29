@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use iced::{
     Subscription, Task, Theme, clipboard, event, keyboard, task,
-    widget::{markdown, operation, scrollable, text_editor},
+    widget::{image, markdown, operation, scrollable, text_editor},
     window,
 };
 use uuid::Uuid;
@@ -14,8 +14,8 @@ use crate::{
     bridge::{Bridge, Change, DEFAULT_URL, Snapshot},
     domain::{
         AvailableTool, ContextChanged, ContextPolicy, Conversation, Effort, EngineContext,
-        Generate, GenerateAction, History, Model, Optimization, Project, ProviderStatus, Role,
-        Settings, Source, Status, Turn, Verbosity, Verification,
+        Generate, GenerateAction, History, ImageRef, Model, Optimization, Project, ProviderStatus,
+        Role, Settings, Source, Status, Turn, Verbosity, Verification, Vision, WebApproval,
     },
 };
 
@@ -50,6 +50,8 @@ pub struct Presented {
     pub turn: Turn,
     pub answer: markdown::Content,
     pub reasoning: markdown::Content,
+    /// How much of the reply is on screen. A source number still arriving waits for its end.
+    shown: usize,
 }
 
 impl Presented {
@@ -58,14 +60,31 @@ impl Presented {
             (markdown::Content::new(), markdown::Content::new())
         } else {
             (
-                markdown::Content::parse(&crate::math::display(&turn.content)),
+                markdown::Content::parse(&crate::math::display(&crate::sources::bubbles(
+                    &turn.content,
+                ))),
                 markdown::Content::parse(&turn.reasoning),
             )
         };
         Self {
+            shown: turn.content.len(),
             turn,
             answer,
             reasoning,
+        }
+    }
+
+    /// Adds streamed text. Source numbers stay hidden, because they become bubbles at the end.
+    fn grow(&mut self, text: &str, sourced: bool) {
+        self.turn.content.push_str(text);
+        let (before, new) = self.turn.content.split_at(self.shown);
+        if sourced {
+            let (ready, used) = crate::sources::settled(before, new);
+            self.answer.push_str(&ready);
+            self.shown += used;
+        } else {
+            self.answer.push_str(new);
+            self.shown = self.turn.content.len();
         }
     }
 }
@@ -89,6 +108,7 @@ struct Draft {
     prompt: text_editor::Content,
     tests: text_editor::Content,
     edit: Option<Uuid>,
+    pictures: Vec<ImageRef>,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -99,14 +119,17 @@ pub(crate) struct Preferences {
     #[serde(default)]
     sidebar_visible: Option<bool>,
     #[serde(default)]
-    prompts: HashMap<String, String>,
+    pub(crate) prompts: HashMap<String, String>,
     #[serde(default)]
-    draft_tests: HashMap<String, String>,
+    pub(crate) draft_tests: HashMap<String, String>,
     pub(crate) reduce_motion: bool,
     #[serde(default)]
     pub(crate) gpu: bool,
     #[serde(default)]
     network_mode: Option<String>,
+    /// Set once the person has said how Core may use the web.
+    #[serde(default)]
+    web_ok: bool,
     #[serde(default)]
     pub(crate) appearance: u8,
     /// None until the person has answered. Nothing is contacted before that.
@@ -204,8 +227,16 @@ pub struct CoreApp {
     pub project_name: String,
     pub instructions: text_editor::Content,
     pub effort_menu: Option<usize>,
+    /// The network mode the running service uses now.
+    pub network_live: String,
+    pub web_ask: bool,
     pub effort_focus: bool,
-    pub voice_probe: Option<String>,
+    pub speech: crate::assist::Speech,
+    pub memories: crate::assist::Memories,
+    /// Files being read now, files waiting, and files that go with the next message.
+    pub reading: Vec<String>,
+    pub(crate) file_queue: Vec<std::path::PathBuf>,
+    pub fresh_files: Vec<crate::domain::FileRef>,
     pub review_key: Option<Uuid>,
     pub editing_project: Option<Uuid>,
     pub denied: Vec<String>,
@@ -218,9 +249,8 @@ pub struct CoreApp {
     pub source_page: usize,
     pub source_query: String,
     pub source_matches: Vec<(usize, usize)>,
-    source_epoch: u64,
+    pub(crate) source_epoch: u64,
     pub include_sources: bool,
-    pub listening: Option<crate::voice::Cancel>,
     pub preview_source: Option<Uuid>,
     pub visible_turns: usize,
     pub workspace: Option<(Uuid, crate::domain::Artifact)>,
@@ -232,7 +262,7 @@ pub struct CoreApp {
     draft_due: Option<Instant>,
     pub memory: String,
     pub share: bool,
-    bridge: Option<Bridge>,
+    pub(crate) bridge: Option<Bridge>,
     endpoint: String,
     pub endpoint_edit: Option<String>,
     pub inference: Option<crate::domain::Endpoint>,
@@ -278,6 +308,17 @@ pub struct CoreApp {
     pub match_open: bool,
     pub settings_query: String,
     pub edit: Option<Uuid>,
+    /// Pictures waiting in the message box.
+    pub pictures: Vec<ImageRef>,
+    pub adding: usize,
+    pub thumbs: HashMap<Uuid, crate::pictures::Thumb>,
+    thumbs_asked: HashSet<Uuid>,
+    draft_epoch: u64,
+    pub dropping: bool,
+    pub viewing: Option<(Uuid, Option<image::Handle>)>,
+    /// Title and address of each source behind the bubble that was pressed.
+    pub source_list: Vec<(String, String)>,
+    pub vision: Option<Vision>,
     pub selection: Option<Selection>,
     pub reasoning_open: HashSet<Uuid>,
     pub sidebar_override: Option<bool>,
@@ -294,7 +335,7 @@ pub struct CoreApp {
     pub pending_context: Option<EngineContext>,
     pub rename: Option<String>,
     pub error: Option<String>,
-    pub notice: Option<&'static str>,
+    pub notice: Option<std::borrow::Cow<'static, str>>,
     epoch: u64,
     active: Option<Active>,
 }
@@ -312,6 +353,21 @@ pub enum Message {
     Nudge(i8),
     Anchored(iced::Rectangle),
     ClosePopup,
+    AddImage,
+    AddPictures(Vec<std::path::PathBuf>),
+    PasteImage,
+    PicturesReady(
+        u64,
+        usize,
+        Result<Vec<(ImageRef, crate::pictures::Thumb)>, String>,
+    ),
+    RemovePicture(Uuid),
+    ViewPicture(Uuid),
+    PictureLoaded(Uuid, Option<image::Handle>),
+    ThumbLoaded(Uuid, Option<crate::pictures::Thumb>),
+    Dragging(bool),
+    Vision(&'static str),
+    VisionState(&'static str, Result<Vision, String>),
     BrowseImage,
     ImageRead(Result<Option<String>, String>),
     PasteText,
@@ -343,8 +399,6 @@ pub enum Message {
     ProjectName(String),
     Instructions(text_editor::Action),
     EffortMenu,
-    ProbeVoice,
-    VoiceChecked(Result<String, String>),
     ReviewPayload(Option<Uuid>),
     SaveProject,
     ProjectSaved(Result<Project, String>),
@@ -361,7 +415,6 @@ pub enum Message {
     Share,
     Browse,
     FileChosen(Option<std::path::PathBuf>),
-    WordText(String, bool, Result<String, String>),
     PreviewSource(Uuid),
     SourceQuery(String),
     SourcePage(usize),
@@ -475,8 +528,20 @@ pub enum Message {
     ArchivedList,
     ExportChat(Option<Uuid>),
     Dictate,
-    Dictated(crate::voice::Cancel, Result<String, String>),
+    Dictation(crate::assist::Dictation),
+    Memories(crate::assist::Remember),
+    AddFiles(Vec<std::path::PathBuf>),
+    FilesAdded(crate::assist::Batch),
+    SourceText(Uuid, Result<String, String>),
+    Flash(&'static str),
     NetworkMode(&'static str),
+    NetworkChanged(Result<String, String>),
+    Web,
+    WebAllow(WebApproval),
+    WebLater,
+    PickWebApproval(WebApproval),
+    WebSaved(Result<(Option<String>, Settings), String>),
+    OpenLink(String),
     InspectTask(Uuid),
     Inspected(Uuid, Uuid, Result<Box<crate::domain::Artifact>, String>),
     TaskTab(&'static str, usize),
@@ -497,7 +562,6 @@ pub enum Message {
     Bottom,
     Copy(Uuid, bool),
     Select(Uuid, bool),
-    CopyLink(String),
     CopyDiagnostics(String),
     CopyCode(String),
     Rename,
@@ -536,6 +600,27 @@ pub const PROJECT_ACCESS: [&str; 6] = [
     "web_search",
     "web_read",
 ];
+pub const WEB_ACCESS: [&str; 2] = ["web_search", "web_read"];
+
+/// The address to hand to the browser. Anything but a web page is refused.
+fn load_thumb(bridge: Bridge, id: Uuid) -> Task<Message> {
+    Task::perform(
+        async move {
+            let bytes = bridge.image(id).await.ok()?;
+            tokio::task::spawn_blocking(move || crate::pictures::thumb(&bytes))
+                .await
+                .ok()?
+        },
+        move |thumb| Message::ThumbLoaded(id, thumb),
+    )
+}
+
+pub fn browsable(link: &str) -> Option<String> {
+    let url = reqwest::Url::parse(link).ok()?;
+    (matches!(url.scheme(), "https" | "http") && url.host_str().is_some())
+        .then(|| url.as_str().to_owned())
+}
+
 impl CoreApp {
     pub fn boot() -> (Self, Task<Message>) {
         let endpoint =
@@ -591,8 +676,14 @@ impl CoreApp {
             project_name: String::new(),
             instructions: text_editor::Content::new(),
             effort_menu: None,
+            network_live: std::env::var("CORE_NETWORK").unwrap_or_else(|_| "offline".into()),
+            web_ask: false,
             effort_focus: false,
-            voice_probe: None,
+            speech: Default::default(),
+            memories: Default::default(),
+            reading: Vec::new(),
+            file_queue: Vec::new(),
+            fresh_files: Vec::new(),
             review_key: None,
             editing_memory: None,
             editing_project: None,
@@ -607,7 +698,6 @@ impl CoreApp {
             setup_tab: SetupTab::Mode,
             source_panel: false,
             include_sources: true,
-            listening: None,
             preview_source: None,
             visible_turns: 48,
             workspace: None,
@@ -673,6 +763,15 @@ impl CoreApp {
             match_open: false,
             settings_query: String::new(),
             edit: None,
+            pictures: vec![],
+            adding: 0,
+            thumbs: HashMap::new(),
+            thumbs_asked: HashSet::new(),
+            draft_epoch: 0,
+            dropping: false,
+            viewing: None,
+            source_list: vec![],
+            vision: None,
             selection: None,
             reasoning_open: HashSet::new(),
             sidebar_override: visible,
@@ -774,8 +873,17 @@ impl CoreApp {
             },
             window::resize_events().map(|(_, size)| Message::Resize(size.width, size.height)),
             event::listen_with(|event, _, _| {
-                if let iced::Event::Window(window::Event::FileDropped(path)) = &event {
-                    return Some(Message::DropText(path.clone()));
+                match &event {
+                    iced::Event::Window(window::Event::FileDropped(path)) => {
+                        return Some(Message::DropText(path.clone()));
+                    }
+                    iced::Event::Window(window::Event::FileHovered(_)) => {
+                        return Some(Message::Dragging(true));
+                    }
+                    iced::Event::Window(window::Event::FilesHoveredLeft) => {
+                        return Some(Message::Dragging(false));
+                    }
+                    _ => {}
                 }
                 use keyboard::{Event, Key, key::Named};
                 if let iced::Event::Keyboard(Event::KeyPressed {
@@ -797,6 +905,12 @@ impl CoreApp {
                             .and_then(|i| i.checked_sub(1))
                             .and_then(|i| PROJECT_ACCESS.get(i))
                             .map(|k| Message::Restrict(k)),
+                        // The message box pastes text by itself. Core looks for a picture.
+                        Key::Character("v" | "V")
+                            if modifiers.command() && !modifiers.alt() && !modifiers.shift() =>
+                        {
+                            Some(Message::PasteImage)
+                        }
                         Key::Character("e") if modifiers.alt() => Some(Message::EffortMenu),
                         Key::Character("b") if modifiers.command() => Some(Message::ToggleSidebar),
                         Key::Character("c" | "C") if modifiers.command() && modifiers.shift() => {
@@ -805,6 +919,7 @@ impl CoreApp {
                         Key::Character(",") if modifiers.command() => Some(Message::OpenSettings),
                         Key::Character(".") if modifiers.command() => Some(Message::QuickSetup),
                         Key::Character("o") if modifiers.command() => Some(Message::Browse),
+                        Key::Character("d") if modifiers.command() => Some(Message::Dictate),
                         Key::Character("n") if modifiers.command() => Some(Message::Create),
                         Key::Character("k") if modifiers.command() => Some(Message::Palette),
                         Key::Character("f") if modifiers.command() => Some(Message::SearchHistory),
@@ -826,12 +941,18 @@ impl CoreApp {
             return vec![
                 (
                     "",
-                    "Image",
-                    "Read text",
-                    cfg!(windows).then_some(Message::BrowseImage),
+                    "Add image",
+                    "Ctrl+V",
+                    cfg!(windows).then_some(Message::AddImage),
                 ),
                 ("", "Open files", "Ctrl+O", Some(Message::Browse)),
                 ("", "Paste", "Clipboard", Some(Message::PasteText)),
+                (
+                    "\u{e8c1}",
+                    "Text from image",
+                    "",
+                    cfg!(windows).then_some(Message::BrowseImage),
+                ),
                 ("", "Sources & memory", "", Some(Message::Sources)),
             ];
         }
@@ -879,6 +1000,8 @@ impl CoreApp {
             ("Toggle sidebar     Ctrl+B", ToggleSidebar),
             ("Appearance", Preferences("Appearance")),
             ("My profile and instructions", ProfilePage),
+            ("Memory", Preferences("Projects & memory")),
+            ("Dictation and microphone", Preferences("Voice")),
             ("Privacy and data", Preferences("Privacy")),
             ("Models and connection", Preferences("Models")),
             ("Agents and permissions", Preferences("Agents & tools")),
@@ -904,7 +1027,7 @@ impl CoreApp {
                         "Direct · disable tools",
                         PickVerification(Verification::Off),
                     ),
-                    ("Files and memory", Sources),
+                    ("Files in this chat", Sources),
                     (
                         "Context and token usage",
                         SetupTab(crate::app::SetupTab::Context),
@@ -961,16 +1084,62 @@ impl CoreApp {
         });
         list
     }
-    pub fn next_network(&self) -> String {
-        self.preferences
-            .network_mode
-            .clone()
-            .unwrap_or_else(|| std::env::var("CORE_NETWORK").unwrap_or_else(|_| "offline".into()))
+    pub fn web_blocked(&self) -> bool {
+        self.project
+            .as_ref()
+            .is_some_and(|p| p.denied.iter().any(|k| WEB_ACCESS.contains(&k.as_str())))
     }
-    fn stop_voice(&mut self) {
-        if let Some(cancel) = self.listening.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Release);
+    pub fn web_on(&self) -> bool {
+        self.network_live != "offline"
+            && !self.web_blocked()
+            && self.settings.as_ref().is_some_and(|s| {
+                s.verification != Verification::Off
+                    && WEB_ACCESS
+                        .iter()
+                        .all(|k| s.tool_permissions.iter().any(|p| p == k))
+            })
+    }
+    /// Turns web access on or off as one step: the network policy, then the tools.
+    fn save_web(&mut self, on: bool, approval: Option<WebApproval>) -> Task<Message> {
+        let (Some(bridge), Some(mut settings)) = (self.bridge.clone(), self.settings.clone())
+        else {
+            return Task::none();
+        };
+        settings
+            .tool_permissions
+            .retain(|p| !WEB_ACCESS.contains(&p.as_str()));
+        if on {
+            settings
+                .tool_permissions
+                .extend(WEB_ACCESS.map(str::to_owned));
+            if settings.verification == Verification::Off {
+                settings.verification = Verification::Auto;
+            }
         }
+        if let Some(approval) = approval {
+            settings.web_approval = approval;
+        }
+        // Connected also serves configured services, so only the person changes that one.
+        let mode = match (on, self.network_live.as_str()) {
+            (true, "offline") => Some("local-first"),
+            (false, "local-first") => Some("offline"),
+            _ => None,
+        };
+        self.web_ask = false;
+        self.saving = true;
+        Task::perform(
+            async move {
+                if let Some(mode) = mode {
+                    bridge.set_network(mode).await.map_err(|e| e.to_string())?;
+                }
+                bridge
+                    .save_settings(&settings)
+                    .await
+                    .map(|settings| (mode.map(str::to_owned), settings))
+                    .map_err(|e| e.to_string())
+            },
+            Message::WebSaved,
+        )
     }
     pub fn busy(&self) -> bool {
         self.active.is_some()
@@ -1032,6 +1201,32 @@ impl CoreApp {
     }
 
     /// The next message can be written during a reply, once the sent one has left the box.
+    /// Pictures can join the message that is being written.
+    pub fn can_attach(&self) -> bool {
+        self.connected()
+            && self.can_draft()
+            && !self.switching()
+            && !self.saving
+            && !self.listening()
+            && !self.task_open
+            && !self.lab_open
+            && !self.inspector_settings_open()
+            && self.workspace.is_none()
+    }
+
+    fn inspector_settings_open(&self) -> bool {
+        self.inspector_open && self.inspector_settings
+    }
+
+    pub fn sees_images(&self) -> bool {
+        self.model().is_some_and(|model| model.capabilities.images)
+    }
+
+    /// Something is ready to send: words, or a picture on its own.
+    pub fn has_message(&self) -> bool {
+        !self.composer.text().trim().is_empty() || !self.pictures.is_empty()
+    }
+
     pub fn can_draft(&self) -> bool {
         self.active
             .as_ref()
@@ -1039,7 +1234,7 @@ impl CoreApp {
     }
 
     pub fn may_generate(&self) -> bool {
-        self.listening.is_none()
+        !self.listening()
             && !self.busy()
             && !self.switching()
             && !self.saving
@@ -1117,14 +1312,14 @@ impl CoreApp {
         }
     }
 
-    fn draft_key(&self) -> String {
+    pub(crate) fn draft_key(&self) -> String {
         self.selected
             .or_else(|| self.project.as_ref().map(|p| p.id))
             .map(|id| id.to_string())
             .unwrap_or_else(|| "personal".to_string())
     }
 
-    fn persist_prompt(&mut self) {
+    pub(crate) fn persist_prompt(&mut self) {
         self.draft_due = None;
         if self.edit.is_some() || cfg!(test) {
             return;
@@ -1153,8 +1348,14 @@ impl CoreApp {
             prompt: std::mem::take(&mut self.composer),
             tests: std::mem::take(&mut self.verification_tests),
             edit: self.edit.take(),
+            pictures: std::mem::take(&mut self.pictures),
         };
-        if draft.edit.is_some() || !draft.prompt.text().is_empty() || !draft.tests.text().is_empty()
+        self.draft_epoch += 1;
+        self.adding = 0;
+        if !draft.pictures.is_empty()
+            || draft.edit.is_some()
+            || !draft.prompt.text().is_empty()
+            || !draft.tests.text().is_empty()
         {
             self.drafts.insert(
                 self.selected
@@ -1172,6 +1373,7 @@ impl CoreApp {
             .and_then(|chat| self.before_edit.remove(&chat))
             .unwrap_or_default();
         self.composer = saved.prompt;
+        self.pictures = saved.pictures;
         self.verification_tests = saved.tests;
         self.test_options = false;
     }
@@ -1197,6 +1399,7 @@ impl CoreApp {
         self.share = false;
         self.source_epoch += 1;
         self.sources.clear();
+        self.fresh_files.clear();
         self.memory.clear();
         self.editing_memory = None;
         self.project_form = false;
@@ -1209,6 +1412,7 @@ impl CoreApp {
             .remove(&id.or_else(|| self.project.as_ref().map(|p| p.id)))
             .unwrap_or_default();
         self.composer = draft.prompt;
+        self.pictures = draft.pictures;
         if self.composer.text().is_empty()
             && let Some(text) = self.preferences.prompts.get(&self.draft_key())
         {
@@ -1438,15 +1642,20 @@ impl CoreApp {
             self.archived = false;
             self.source_panel = false;
         }
+        let redraws = matches!(
+            message,
+            Message::Opened(_) | Message::Attached(_) | Message::Stream(..)
+        );
         let task = self.handle(message);
         self.source_motion
             .go_mut(self.source_panel || self.quick_setup, self.now);
         self.panel_motion.go_mut(self.inspector_open, self.now);
         self.sidebar_motion.go_mut(self.sidebar_open(), self.now);
-        self.send_motion.go_mut(
-            self.listening.is_some() || !self.composer.text().trim().is_empty(),
-            self.now,
-        );
+        self.send_motion
+            .go_mut(self.listening() || self.has_message(), self.now);
+        if redraws {
+            return Task::batch([task, self.load_thumbs()]);
+        }
         task
     }
 
@@ -1459,13 +1668,11 @@ impl CoreApp {
             return iced::exit();
         }
         match message {
-            Message::ProbeVoice
-                if self.listening.is_none() && self.voice_probe.as_deref() != Some("Checking…") =>
-            {
-                self.voice_probe = Some("Checking…".into());
-                return Task::perform(crate::voice::probe(), Message::VoiceChecked);
-            }
-            Message::VoiceChecked(v) => self.voice_probe = Some(v.unwrap_or_else(|e| e)),
+            Message::Dictation(message) => return self.dictation(message),
+            Message::Memories(message) => return self.remember(message),
+            Message::Flash(note) => self.flash(note),
+            Message::AddFiles(paths) => return self.add_files(paths),
+            Message::FilesAdded(batch) => return self.files_added(batch),
             Message::ReviewPayload(key) => self.review_key = key,
             Message::EffortMenu
                 if self.inspector_open
@@ -1506,6 +1713,13 @@ impl CoreApp {
                 self.plus = Some(bounds)
             }
             Message::ClosePopup | Message::Escape
+                if self.viewing.is_some() || !self.source_list.is_empty() =>
+            {
+                self.viewing = None;
+                self.source_list.clear();
+                return focus_box();
+            }
+            Message::ClosePopup | Message::Escape
                 if self.plus.is_some() || self.search_open || self.more =>
             {
                 self.plus = None;
@@ -1517,6 +1731,139 @@ impl CoreApp {
                     self.clear_search();
                 }
                 return focus_box();
+            }
+            Message::Dragging(over) => self.dropping = over && self.can_attach(),
+            Message::AddImage if self.can_attach() => {
+                self.plus = None;
+                return Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(true))
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                    |path| Message::AddPictures(path.into_iter().collect()),
+                );
+            }
+            Message::AddPictures(paths) if self.can_attach() => {
+                if !paths.is_empty() {
+                    return self.add_pictures(move || {
+                        paths
+                            .iter()
+                            .map(|path| crate::pictures::open(path))
+                            .collect()
+                    });
+                }
+            }
+            Message::PasteImage
+                if self.can_attach()
+                    && self.palette.is_none()
+                    && !self.search_open
+                    && !self.project_form
+                    && !self.source_panel
+                    && self.rename.is_none() =>
+            {
+                return self.add_pictures(crate::pictures::paste);
+            }
+            Message::PicturesReady(epoch, room, result) if epoch == self.draft_epoch => {
+                self.adding = self.adding.saturating_sub(1);
+                match result {
+                    Ok(ready) => {
+                        if ready.is_empty() {
+                            return Task::none();
+                        }
+                        if ready.len() >= room {
+                            self.flash("A message holds up to 8 images");
+                        }
+                        let left = crate::pictures::MAX.saturating_sub(self.pictures.len());
+                        for (image, thumb) in ready.into_iter().take(left) {
+                            self.thumbs.insert(image.id, thumb);
+                            self.pictures.push(image);
+                        }
+                        let look = if self.sees_images() {
+                            Task::none()
+                        } else {
+                            self.handle(Message::Vision("check"))
+                        };
+                        return Task::batch([look, focus_box()]);
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Message::RemovePicture(id) if self.can_draft() => {
+                self.pictures.retain(|image| image.id != id);
+                return focus_box();
+            }
+            Message::ViewPicture(id) => {
+                if let Some(bridge) = self.bridge.clone() {
+                    self.viewing = Some((id, None));
+                    return Task::perform(
+                        async move {
+                            let bytes = bridge.image(id).await.ok()?;
+                            tokio::task::spawn_blocking(move || crate::pictures::whole(&bytes))
+                                .await
+                                .ok()?
+                        },
+                        move |handle| Message::PictureLoaded(id, handle),
+                    );
+                }
+            }
+            Message::ThumbLoaded(id, thumb) => {
+                if let Some(thumb) = thumb {
+                    self.thumbs.insert(id, thumb);
+                }
+            }
+            Message::PictureLoaded(id, handle) => {
+                if self.viewing.as_ref().is_some_and(|open| open.0 == id) {
+                    if handle.is_none() {
+                        self.viewing = None;
+                        self.flash("Core could not open this image");
+                    } else {
+                        self.viewing = Some((id, handle));
+                    }
+                }
+            }
+            Message::Vision(step) if step != "load" || self.settings_editable() => {
+                if let Some(bridge) = self.bridge.clone() {
+                    if step == "load" {
+                        self.saving = true;
+                        self.notice = None;
+                    }
+                    return Task::perform(
+                        async move { bridge.vision(step).await.map_err(|e| e.to_string()) },
+                        move |state| Message::VisionState(step, state),
+                    );
+                }
+            }
+            Message::VisionState(step, result) => {
+                if step == "load" {
+                    self.saving = false;
+                }
+                match result {
+                    Ok(state) => {
+                        let fetching = state.state == "downloading";
+                        let arrived = state.state == "ready"
+                            && self
+                                .vision
+                                .as_ref()
+                                .is_some_and(|old| old.state == "downloading");
+                        self.vision = Some(state);
+                        if step == "load" {
+                            self.flash("Core can see images now");
+                            return self.connect();
+                        }
+                        if arrived && self.settings_editable() {
+                            return self.handle(Message::Vision("load"));
+                        }
+                        if fetching {
+                            return Task::perform(
+                                tokio::time::sleep(Duration::from_millis(700)),
+                                |()| Message::Vision("check"),
+                            );
+                        }
+                    }
+                    Err(error) => self.error = Some(error),
+                }
             }
             Message::BrowseImage if self.settings_editable() => {
                 self.plus = None;
@@ -1599,44 +1946,104 @@ impl CoreApp {
                 }
             }
             Message::NetworkMode(mode) if self.settings_editable() => {
-                self.preferences.network_mode = Some(mode.into());
-                self.save_preferences();
-                self.settings_note();
-            }
-            Message::Escape | Message::Dictate if self.listening.is_some() => {
-                self.stop_voice();
-                return focus_box();
-            }
-            Message::Dictate if self.settings_editable() => {
-                let token = crate::voice::Cancel::default();
-                self.listening = Some(token.clone());
-                return Task::perform(crate::voice::listen(token.clone()), move |r| {
-                    Message::Dictated(token.clone(), r)
-                });
-            }
-            Message::Dictated(token, result)
-                if self
-                    .listening
-                    .as_ref()
-                    .is_some_and(|t| std::sync::Arc::ptr_eq(t, &token)) =>
-            {
-                self.listening = None;
-                match result {
-                    Ok(text) => {
-                        let mut draft = self.composer.text();
-                        if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
-                            draft.push(' ');
-                        }
-                        draft.push_str(&text);
-                        self.composer = text_editor::Content::with_text(&draft);
-                        self.composer
-                            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-                        self.persist_prompt();
-                    }
-                    Err(e) => self.error = Some(e),
+                if let Some(bridge) = self.bridge.clone() {
+                    self.saving = true;
+                    return Task::perform(
+                        async move {
+                            bridge
+                                .set_network(mode)
+                                .await
+                                .map(|()| mode.to_owned())
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::NetworkChanged,
+                    );
                 }
+            }
+            Message::NetworkChanged(result) => {
+                self.saving = false;
+                match result {
+                    Ok(mode) => {
+                        self.preferences.network_mode = Some(mode.clone());
+                        self.network_live = mode;
+                        self.save_preferences();
+                        self.settings_note();
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Message::Web if self.settings_editable() => {
+                if self.web_blocked() {
+                    self.flash("This project blocks web access");
+                } else if self.web_on() {
+                    return self.save_web(false, None);
+                } else if self.preferences.web_ok {
+                    return self.save_web(true, None);
+                } else {
+                    self.web_ask = !self.web_ask;
+                    // In settings the question sits under the switch. Elsewhere it opens in the message box.
+                    self.quick_setup = false;
+                    self.source_panel = false;
+                }
+            }
+            Message::WebAllow(approval) if self.settings_editable() => {
+                self.preferences.web_ok = true;
+                self.save_preferences();
+                return self.save_web(true, Some(approval));
+            }
+            Message::WebLater => self.web_ask = false,
+            Message::Escape if self.web_ask => {
+                self.web_ask = false;
                 return focus_box();
             }
+            Message::PickWebApproval(approval) if self.settings_editable() => {
+                if let Some(mut settings) = self.settings.clone() {
+                    settings.web_approval = approval;
+                    return self.save_settings(settings);
+                }
+            }
+            Message::WebSaved(result) => {
+                self.saving = false;
+                match result {
+                    Ok((mode, settings)) => {
+                        if let Some(mode) = mode {
+                            self.preferences.network_mode = Some(mode.clone());
+                            self.network_live = mode;
+                            self.save_preferences();
+                        }
+                        self.settings = Some(settings);
+                        self.settings_note();
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+            Message::OpenLink(link)
+                if crate::sources::links(&link).is_some_and(|l| l.len() > 1) =>
+            {
+                self.source_list = crate::sources::links(&link)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|url| (self.source_title(url), url.to_owned()))
+                    .collect();
+            }
+            Message::OpenLink(link) => {
+                self.source_list.clear();
+                let link = crate::sources::links(&link)
+                    .and_then(|links| links.first().map(|url| (*url).to_owned()))
+                    .unwrap_or(link);
+                if let Some(url) = browsable(&link)
+                    && std::process::Command::new("rundll32.exe")
+                        .args(["url.dll,FileProtocolHandler", &url])
+                        .spawn()
+                        .is_err()
+                {
+                    self.flash("Windows could not open the link");
+                }
+            }
+            Message::Escape if self.listening() => {
+                return self.dictation(crate::assist::Dictation::Cancel);
+            }
+            Message::Dictate => return self.dictation(crate::assist::Dictation::Toggle),
             Message::ProfilePage => {
                 let load = self.handle(Message::Preferences("Profile"));
                 self.profile_page = true;
@@ -2196,8 +2603,39 @@ impl CoreApp {
                 self.source_matches.clear();
                 self.source_page = 0;
                 self.preview_source = Some(id);
-                return operation::focus("source-query");
+                let focus = operation::focus("source-query");
+                // The list holds the beginning of a long file. Reading and searching need all of it.
+                if let (Some(bridge), Some(chat), Some(_)) = (
+                    self.bridge.clone(),
+                    self.selected,
+                    self.sources
+                        .iter()
+                        .find(|s| s.id == id && s.partial()),
+                ) {
+                    return Task::batch([
+                        focus,
+                        Task::perform(
+                            async move {
+                                bridge
+                                    .source_text(chat, id)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            move |result| Message::SourceText(id, result),
+                        ),
+                    ]);
+                }
+                return focus;
             }
+            Message::SourceText(id, Ok(body)) => {
+                if let Some(source) = self.sources.iter_mut().find(|s| s.id == id) {
+                    source.body = body;
+                    if self.preview_source == Some(id) && !self.source_query.is_empty() {
+                        return self.handle(Message::SourceQuery(self.source_query.clone()));
+                    }
+                }
+            }
+            Message::SourceText(_, Err(error)) => self.error = Some(error),
             Message::SourceQuery(q) => {
                 self.source_query = q.chars().take(100).collect();
                 self.source_matches = self
@@ -2247,100 +2685,49 @@ impl CoreApp {
                     return self.handle(Message::DropText(path));
                 }
             }
-            Message::WordText(name, shared, result) => {
-                self.saving = false;
-                match result {
-                    Ok(body) => {
-                        // Keep direct attachments in the composer. The source manager stays open when used there.
-                        self.quick_setup = false;
-                        return self.sources_task(Some((name, body, shared)), None);
-                    }
-                    Err(e) => self.error = Some(e),
+            Message::DropText(path) if crate::pictures::supported(&path) => {
+                self.dropping = false;
+                if self.can_attach() {
+                    return self.handle(Message::AddPictures(vec![path]));
                 }
+                self.flash("Open a chat to add images");
+            }
+            Message::DropText(_) if self.dropping => {
+                self.dropping = false;
+                return self.handle(message);
             }
             Message::DropText(path)
-                if self.settings_editable()
+                if (self.settings_editable() || !self.reading.is_empty())
                     && !self.task_open
                     && !self.lab_open
                     && self.workspace.is_none() =>
             {
-                use std::io::Read;
-                if path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("docx"))
-                    && let Some(b) = self.bridge.clone()
-                {
-                    let name = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let shared = self.source_panel && self.share;
-                    self.saving = true;
-                    return Task::perform(
-                        async move {
-                            let bytes = tokio::task::spawn_blocking(move || {
-                                if path.to_string_lossy().starts_with(r"\\") {
-                                    return None;
-                                }
-                                let meta = path.symlink_metadata().ok()?;
-                                if !meta.is_file() || meta.len() > 1_900_000 {
-                                    return None;
-                                }
-                                let mut data = Vec::new();
-                                std::fs::File::open(path)
-                                    .ok()?
-                                    .take(1_900_001)
-                                    .read_to_end(&mut data)
-                                    .ok()?;
-                                (data.len() <= 1_900_000).then_some(data)
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                            .ok_or("Choose a local DOCX up to 1.9 MB.")?;
-                            b.word_text(bytes).await.map_err(|e| e.to_string())
-                        },
-                        move |r| Message::WordText(name.clone(), shared, r),
-                    );
+                if path.extension().and_then(|s| s.to_str()) != Some("corechat") {
+                    return self.add_files(vec![path]);
                 }
-                let content = (|| {
-                    if path.to_string_lossy().starts_with(r"\\") {
-                        return None;
-                    }
-                    let bundle = path.extension().and_then(|s| s.to_str()) == Some("corechat");
-                    let limit = if bundle { 1_900_000 } else { 250000 };
+                let bundle = (|| {
+                    use std::io::Read;
                     let meta = path.symlink_metadata().ok()?;
-                    if !meta.is_file()
-                        || meta.len() > limit
-                        || path.to_string_lossy().starts_with(r"\\")
+                    if path.to_string_lossy().starts_with(r"\\")
+                        || !meta.is_file()
+                        || meta.len() > 1_900_000
                     {
                         return None;
                     }
-                    let name = path.file_name()?.to_str()?.to_owned();
                     let mut body = String::new();
                     std::fs::File::open(path)
                         .ok()?
-                        .take(limit + 1)
+                        .take(1_900_001)
                         .read_to_string(&mut body)
                         .ok()?;
-                    (body.len() as u64 <= limit && !body.contains('\0')).then_some((
-                        name,
-                        body,
-                        self.source_panel && self.share,
-                    ))
+                    Some(body)
                 })();
-                if let Some(doc) = content {
-                    if doc.0.ends_with(".corechat") {
-                        self.import = Some(doc.1);
-                        return Task::none();
-                    }
-                    // Keep direct attachments in the composer. The source manager stays open when used there.
-                    self.quick_setup = false;
-                    return self.sources_task(Some(doc), None);
+                match bundle {
+                    Some(body) => self.import = Some(body),
+                    None => self.error = Some("Core could not read this chat file.".into()),
                 }
-                self.error = Some("Drop a local UTF-8 text file up to 250 KB.".into());
             }
+            Message::DropText(_) => self.flash("Wait for Core to finish, then add the file"),
             Message::Pulse | Message::Reconnect
                 if !self.busy() && !self.switching() && !self.saving && !self.probing =>
             {
@@ -2660,11 +3047,28 @@ impl CoreApp {
                 }
             }
             Message::FocusComposer => return focus_box(),
-            Message::Send if self.busy() && !self.composer.text().trim().is_empty() => {
+            Message::Send if self.busy() && self.has_message() => {
                 self.flash("Core is still replying. Your message is kept here.")
             }
             Message::Send if self.may_generate() => {
-                let draft = self.composer.text();
+                let mut draft = self.composer.text();
+                if self.adding > 0 {
+                    self.flash("Your image is almost ready");
+                    return Task::none();
+                }
+                if !self.pictures.is_empty() {
+                    if !self.sees_images() {
+                        self.flash("This model cannot see images yet");
+                        return self.handle(Message::Vision("check"));
+                    }
+                    if draft.trim().is_empty() {
+                        draft = if self.pictures.len() == 1 {
+                            "Describe this image.".into()
+                        } else {
+                            "Describe these images.".into()
+                        };
+                    }
+                }
                 if !draft.trim().is_empty() {
                     let action = self.edit.map_or_else(
                         || GenerateAction::Send {
@@ -2697,10 +3101,12 @@ impl CoreApp {
                                 prompt: std::mem::take(&mut self.composer),
                                 tests: std::mem::take(&mut self.verification_tests),
                                 edit: None,
+                                pictures: std::mem::take(&mut self.pictures),
                             },
                         );
                     }
                     self.composer = text_editor::Content::with_text(&turn.content);
+                    self.pictures.clone_from(&turn.images);
                     self.composer
                         .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
                     self.verification_tests = text_editor::Content::with_text(
@@ -2818,6 +3224,12 @@ impl CoreApp {
                     self.profile_page = false;
                 }
                 self.endpoint_edit = None;
+                if section == "Voice" {
+                    return Task::batch([top, self.dictation(crate::assist::Dictation::Open)]);
+                }
+                if section == "Projects & memory" {
+                    return Task::batch([top, self.remember(crate::assist::Remember::Load)]);
+                }
                 if section == "Profile" {
                     if self.personal_instructions.is_none() {
                         self.instructions_editor = text_editor::Content::with_text(
@@ -3234,12 +3646,6 @@ impl CoreApp {
                     return clipboard::write(value);
                 }
             }
-            Message::CopyLink(link) => {
-                if link.starts_with("https://") || link.starts_with("http://") {
-                    self.flash("Link copied");
-                    return clipboard::write(link);
-                }
-            }
             Message::CopyDiagnostics(data) => {
                 self.flash("Diagnostics copied");
                 return clipboard::write(data);
@@ -3318,9 +3724,12 @@ impl CoreApp {
         }
     }
 
-    fn flash(&mut self, label: &'static str) {
+    pub(crate) fn flash(&mut self, label: impl Into<std::borrow::Cow<'static, str>>) {
+        let label = label.into();
+        // Longer notes stay long enough to be read.
+        let time = 1850 + 45 * label.len().saturating_sub(40) as u64;
         self.notice = Some(label);
-        self.notice_until = Some(self.now + Duration::from_millis(1850));
+        self.notice_until = Some(self.now + Duration::from_millis(time));
     }
 
     fn turn_text(&self, id: Uuid, reasoning: bool) -> Option<&str> {
@@ -3385,6 +3794,84 @@ impl CoreApp {
         }
     }
 
+    /// Prepares pictures off the interface thread, then saves them with Core.
+    fn add_pictures(
+        &mut self,
+        read: impl FnOnce() -> Result<Vec<crate::pictures::Picture>, String> + Send + 'static,
+    ) -> Task<Message> {
+        let room = crate::pictures::MAX.saturating_sub(self.pictures.len());
+        let Some(bridge) = self.bridge.clone() else {
+            return Task::none();
+        };
+        if room == 0 {
+            self.flash("A message holds up to 8 images");
+            return Task::none();
+        }
+        self.adding += 1;
+        let epoch = self.draft_epoch;
+        Task::perform(
+            async move {
+                let ready = tokio::task::spawn_blocking(read)
+                    .await
+                    .map_err(|_| "Core could not read this image.".to_owned())??;
+                let extra = ready.len() > room;
+                let mut saved = Vec::new();
+                for picture in ready.into_iter().take(room) {
+                    let image = bridge
+                        .add_image(&picture.name, picture.bytes)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    saved.push((image, picture.thumb));
+                }
+                Ok((saved, extra))
+            },
+            move |result: Result<_, String>| match result {
+                Ok((saved, extra)) => {
+                    let limit = if extra { saved.len() } else { usize::MAX };
+                    Message::PicturesReady(epoch, limit, Ok(saved))
+                }
+                Err(error) => Message::PicturesReady(epoch, usize::MAX, Err(error)),
+            },
+        )
+    }
+
+    /// Fetches small copies of pictures in the open chat, once each.
+    fn load_thumbs(&mut self) -> Task<Message> {
+        let Some(bridge) = self.bridge.clone() else {
+            return Task::none();
+        };
+        let wanted: Vec<_> = self
+            .transcript
+            .iter()
+            .flat_map(|entry| &entry.turn.images)
+            .map(|image| image.id)
+            .filter(|id| !self.thumbs.contains_key(id) && !self.thumbs_asked.contains(id))
+            .collect();
+        self.thumbs_asked.extend(&wanted);
+        Task::batch(wanted.into_iter().map(|id| load_thumb(bridge.clone(), id)))
+    }
+
+    /// The title a search gave this page, or its site.
+    fn source_title(&self, url: &str) -> String {
+        self.transcript
+            .iter()
+            .rev()
+            .flat_map(|entry| &entry.turn.tool_runs)
+            .filter(|run| crate::view::web_run(run))
+            .filter_map(|run| serde_json::from_str::<serde_json::Value>(&run.output).ok())
+            .find_map(|value| {
+                value["sources"].as_array()?.iter().find_map(|source| {
+                    let same = source["url"]
+                        .as_str()?
+                        .replace('(', "%28")
+                        .replace(')', "%29");
+                    let title = source["title"].as_str()?.trim();
+                    (same == url && !title.is_empty()).then(|| title.to_owned())
+                })
+            })
+            .unwrap_or_else(|| crate::sources::site(url).to_owned())
+    }
+
     fn connect(&mut self) -> Task<Message> {
         match Bridge::new(&self.endpoint) {
             Ok(bridge) => {
@@ -3416,11 +3903,7 @@ impl CoreApp {
     }
 
     pub fn settings_editable(&self) -> bool {
-        self.listening.is_none()
-            && self.connected()
-            && !self.busy()
-            && !self.switching()
-            && !self.saving
+        !self.listening() && self.connected() && !self.busy() && !self.switching() && !self.saving
     }
 
     fn save_limit(&mut self, field: TokenLimit) -> Task<Message> {
@@ -3439,6 +3922,7 @@ impl CoreApp {
                 settings.reasoning_budget_tokens.unwrap_or_default() + 1,
                 32_768,
             ),
+            TokenLimit::Thinking if settings.output == "auto" => (1, 32_767),
             TokenLimit::Thinking => (1, settings.max_tokens.saturating_sub(1)),
             TokenLimit::AnswerReserve => (1, 32_767),
             TokenLimit::Context => (
@@ -3456,17 +3940,17 @@ impl CoreApp {
         if parsed.is_none()
             && (matches!(
                 field,
-                TokenLimit::Output
-                    | TokenLimit::ToolCalls
-                    | TokenLimit::AgentRounds
-                    | TokenLimit::VerificationAttempts
+                TokenLimit::ToolCalls | TokenLimit::AgentRounds | TokenLimit::VerificationAttempts
             ) || !value.trim().is_empty())
         {
             self.error = Some(format!("Enter a limit from {min} to {max}."));
             return Task::none();
         }
         match field {
-            TokenLimit::Output => settings.max_tokens = parsed.unwrap_or(settings.max_tokens),
+            TokenLimit::Output => {
+                settings.output = if parsed.is_some() { "fixed" } else { "auto" }.into();
+                settings.max_tokens = parsed.unwrap_or(settings.max_tokens);
+            }
             TokenLimit::Thinking => settings.reasoning_budget_tokens = parsed,
             TokenLimit::AnswerReserve => settings.answer_reserve = parsed,
             TokenLimit::Context => settings.context_window = parsed,
@@ -3484,7 +3968,7 @@ impl CoreApp {
         self.save_settings(settings)
     }
 
-    fn save_settings(&mut self, settings: Settings) -> Task<Message> {
+    pub(crate) fn save_settings(&mut self, settings: Settings) -> Task<Message> {
         let Some(bridge) = self.bridge.clone() else {
             return Task::none();
         };
@@ -3515,6 +3999,7 @@ impl CoreApp {
         );
         self.quick_setup = false;
         self.source_panel = false;
+        self.web_ask = false;
         let tests = self.verification_tests.text();
         let attach = consumes_draft && settings.verification != Verification::Off;
         let include_tests = attach && settings.auto_verify && !tests.trim().is_empty();
@@ -3531,6 +4016,20 @@ impl CoreApp {
             allow_execution: std::mem::take(&mut self.allow_execution),
             include_sources: self.include_sources,
             action,
+            images: if consumes_draft {
+                self.pictures.iter().map(|image| image.id).collect()
+            } else {
+                Vec::new()
+            },
+            files: if consumes_draft && self.include_sources {
+                self.fresh_files
+                    .iter()
+                    .filter(|file| self.sources.iter().any(|source| source.id == file.id))
+                    .map(|file| file.id)
+                    .collect()
+            } else {
+                Vec::new()
+            },
             settings,
             tools: Vec::new(),
             verification_tests: include_tests.then_some(tests),
@@ -3570,6 +4069,7 @@ impl CoreApp {
                 self.transcript = messages.into_iter().map(Presented::new).collect();
                 if self.active.as_ref().is_some_and(|job| job.consumes_draft) {
                     self.resume_run = None;
+                    self.fresh_files.clear();
                     self.finish_composing();
                     self.persist_prompt();
                 }
@@ -3581,14 +4081,17 @@ impl CoreApp {
                 }
             }
             Ok(Change::Delta { id, text }) => {
+                let sourced = self
+                    .transcript
+                    .iter()
+                    .any(|entry| entry.turn.tool_runs.iter().any(crate::view::web_run));
                 if let Some(entry) = self
                     .transcript
                     .last_mut()
                     .filter(|entry| entry.turn.id == id)
                 {
-                    entry.turn.content.push_str(&text.answer);
+                    entry.grow(&text.answer, sourced);
                     entry.turn.reasoning.push_str(&text.reasoning);
-                    entry.answer.push_str(&text.answer);
                     entry.reasoning.push_str(&text.reasoning);
                 }
             }
@@ -3609,6 +4112,7 @@ impl CoreApp {
                     .filter(|entry| entry.turn.id == id)
                 {
                     entry.turn.content.clear();
+                    entry.shown = 0;
                     entry.answer = markdown::Content::new();
                 }
             }
@@ -3624,6 +4128,24 @@ impl CoreApp {
                         self.review_key = None;
                     }
                     entry.turn.tool_runs = runs;
+                }
+            }
+            Ok(Change::Progress { id, updates }) => {
+                if let Some(entry) = self
+                    .transcript
+                    .last_mut()
+                    .filter(|entry| entry.turn.id == id)
+                {
+                    entry.turn.updates = updates;
+                }
+            }
+            Ok(Change::Checks { id, checks }) => {
+                if let Some(entry) = self
+                    .transcript
+                    .last_mut()
+                    .filter(|entry| entry.turn.id == id)
+                {
+                    entry.turn.checks = checks;
                 }
             }
             Ok(Change::Verification { id, report }) => {
@@ -3736,7 +4258,7 @@ fn source_matches(body: &str, query: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-fn focus_box() -> Task<Message> {
+pub(crate) fn focus_box() -> Task<Message> {
     operation::focus(COMPOSER).chain(Task::done(Message::Focused))
 }
 
@@ -3815,8 +4337,31 @@ mod tests {
             ("light-project", 600, 640, 1.5),
             ("stream", 790, 690, 1.),
             ("drafting", 1100, 720, 1.),
+            ("bubbles", 1190, 860, 1.),
+            ("light-bubbles", 900, 760, 1.25),
+            ("bubble-list", 1000, 700, 1.),
+            ("pictures", 1190, 860, 1.),
+            ("light-pictures", 760, 700, 1.25),
+            ("picture-need", 900, 640, 1.),
+            ("picture-fetch", 640, 600, 1.25),
+            ("picture-drop", 1000, 700, 1.),
+            ("picture-open", 1000, 700, 1.),
             ("long", 1000, 720, 1.),
             ("light-long", 520, 640, 1.),
+            ("web-ask", 1190, 770, 1.),
+            ("web-ask", 520, 600, 1.),
+            ("web-run", 1100, 700, 1.),
+            ("web-answer", 1100, 760, 1.),
+            ("web-answer", 560, 640, 1.),
+            ("web-approve", 1000, 720, 1.),
+            ("web-settings", 1200, 860, 1.),
+            ("assist-files", 1100, 760, 1.),
+            ("assist-files-light", 620, 700, 1.),
+            ("assist-listen", 1100, 760, 1.),
+            ("assist-listen-light", 620, 640, 1.),
+            ("assist-offer", 900, 640, 1.),
+            ("assist-fetch", 620, 640, 1.),
+            ("assist-read", 900, 640, 1.),
         ] {
             let (mut app, _) = CoreApp::boot();
             app.chrome = true;
@@ -3825,13 +4370,34 @@ mod tests {
             app.settings=Some(serde_json::from_value(serde_json::json!({"model":"Qwen4-35B-A3B","temperature":0.7,"top_p":0.95,"max_tokens":2048,"system_prompt":"","reasoning":"default","prompt_policy":"default","context_policy":"keep","tool_permissions":["sandbox_python"],"auto_verify":true})).unwrap());
             app.preferences.appearance = if matches!(
                 scene,
-                "light" | "privacy" | "models" | "light-chat" | "light-project" | "light-long"
+                "light-bubbles"
+                    | "assist-files-light"
+                    | "assist-listen-light"
+                    | "light-pictures"
+                    | "light"
+                    | "privacy"
+                    | "models"
+                    | "light-chat"
+                    | "light-project"
+                    | "light-long"
             ) {
                 1
             } else {
                 0
             };
             app.preferences.name = "Alex".into();
+            app.web_ask = scene == "web-ask";
+            if matches!(
+                scene,
+                "web-run" | "web-answer" | "web-approve" | "web-settings"
+            ) {
+                app.network_live = "local-first".into();
+                let settings = app.settings.as_mut().unwrap();
+                settings
+                    .tool_permissions
+                    .extend(WEB_ACCESS.map(str::to_owned));
+                settings.web_approval = WebApproval::Auto;
+            }
             if scene.starts_with("update") || scene.starts_with("about") {
                 app.updatable = true;
                 if scene != "update-ask" {
@@ -3882,7 +4448,7 @@ mod tests {
             app.sidebar_motion = Animation::new(w >= 880);
             app.inspector_open = matches!(
                 scene,
-                "settings" | "profile" | "appearance" | "privacy" | "models"
+                "settings" | "profile" | "appearance" | "privacy" | "models" | "web-settings"
             );
             app.settings_section = if scene == "privacy" {
                 "Privacy"
@@ -3890,6 +4456,8 @@ mod tests {
                 "Models"
             } else if scene == "profile" {
                 "Profile"
+            } else if scene == "web-settings" {
+                "Agents & tools"
             } else {
                 "Appearance"
             };
@@ -3920,6 +4488,9 @@ mod tests {
             app.source_motion = Animation::new(app.source_panel || app.quick_setup);
             if matches!(scene, "sources" | "reader" | "attached") {
                 app.sources = vec![Source {
+pages: None,
+note: String::new(),
+size: 0,
                     id: Uuid::nil(),
                     shared: false,
                     name: "Planning notes.docx".into(),
@@ -3941,12 +4512,76 @@ mod tests {
                     | "drafting"
                     | "payload"
                     | "light-chat"
+                    | "bubbles"
+                    | "light-bubbles"
+                    | "bubble-list"
+                    | "pictures"
+                    | "light-pictures"
+                    | "picture-need"
+                    | "picture-fetch"
+                    | "picture-drop"
+                    | "picture-open"
                     | "archived-chat"
-            ) {
+                    | "web-run"
+                    | "web-answer"
+                    | "web-approve"
+            ) || scene.starts_with("assist")
+            {
                 let mut chat = history();
                 chat.messages[0].content = "How do I count the unique values in a list?".into();
                 chat.messages[1].content="Use a set to keep one copy of each value.\n\n```python\nvalues = [2, 2, 4]\nprint(len(set(values)))\n```\n\nThis prints **2**.".into();
                 chat.messages[1].reasoning.clear();
+                if scene.contains("bubble") {
+                    chat.messages[0].content = "What is the latest news?".into();
+                    chat.messages[1].content = "## Today\n\nMarkets rose after the announcement ([apnews.com](https://apnews.com/a)). Analysts expect the change to hold through the spring, although several warned that supply could tighten again ([cbsnews.com](https://www.cbsnews.com/b)).\n\n- **Energy:** prices fell for a third week ([reuters.com](https://www.reuters.com/c))\n- **Travel:** airports reported short delays after the storm, with most routes back to normal by the evening ([apnews.com](https://apnews.com/d))\n\n| City | Change |\n|---|---|\n| Oslo | 4% ([nrk.no](https://nrk.no/e)) |\n\nA short line. ([cbsnews.com](https://www.cbsnews.com/b))".into();
+                }
+                if scene.contains("picture") {
+                    let refs: Vec<ImageRef> = (10..13)
+                        .map(|n| ImageRef {
+                            id: Uuid::from_u128(n),
+                            name: format!("photo-{n}.png"),
+                        })
+                        .collect();
+                    for (n, image) in refs.iter().enumerate() {
+                        let (w, h) = [(320u32, 200u32), (160, 240), (240, 240)][n];
+                        app.thumbs.insert(
+                            image.id,
+                            crate::pictures::Thumb::sample(w, h, 120 + 40 * n as u8),
+                        );
+                    }
+                    chat.messages[0].content = "What is in this picture?".into();
+                    chat.messages[0].images = refs[..1].to_vec();
+                    chat.messages[1].content = "A smooth colour gradient.".into();
+                    if scene == "light-pictures" {
+                        chat.messages[0].images = refs;
+                    }
+                }
+                if scene == "web-answer" {
+                    chat.messages[0].content = "How much does an RX 9070 XT cost right now?".into();
+                    let t = &mut chat.messages[1];
+                    t.content = "The RX 9070 XT costs about **$980 to $1,050** new in the US right now, well above its $599 launch price.\n\n- The lowest new price is around $990 ([gpuprix.com](https://gpuprix.com/us/gpus/radeon-rx-9070-xt))\n- Amazon and Newegg list it at $1,045 ([gpudojo.com](https://gpudojo.com/rx-9070-xt))".into();
+                    t.tool_runs = vec![
+                        serde_json::from_value(serde_json::json!({"name":"web_search","display_name":"Web search","ok":true,"status":"succeeded","output":"{\"sources\":[{\"id\":1,\"url\":\"https://gpuprix.com/x\",\"title\":\"RX 9070 XT price history\",\"text\":\"\"}]}","duration_ms":740,"inputs":{"query":"RX 9070 XT price"}})).unwrap(),
+                        serde_json::from_value(serde_json::json!({"name":"read_page","display_name":"Read page","ok":true,"status":"succeeded","output":"","duration_ms":390,"inputs":{"pages":["https://gpuprix.com/x","https://gpudojo.com/y"]}})).unwrap(),
+                    ];
+                }
+                if scene.starts_with("assist") {
+                    chat.messages[0].content = "What changed between the two reports?".into();
+                    chat.messages[0].files = serde_json::from_value(serde_json::json!([
+                        {"id":Uuid::nil(),"name":"Annual report 2026.pdf","pages":84},
+                        {"id":Uuid::from_u128(9),"name":"Regional sales.xlsx"}]))
+                    .unwrap();
+                    let t = &mut chat.messages[1];
+                    t.content = "Revenue rose 12% to **$4.1 million** (Annual report 2026.pdf, page 12). The north region grew most.".into();
+                    t.updates = serde_json::from_value(serde_json::json!([{"text":"Let me compare the totals in both files first."}])).unwrap();
+                    t.readings = serde_json::from_value(serde_json::json!([
+                        {"name":"Annual report 2026.pdf","whole":false,"detail":"5 of 84 pages read"},
+                        {"name":"Regional sales.xlsx","whole":true,"detail":"2 sheets"}])).unwrap();
+                    t.checks = serde_json::from_value(serde_json::json!([
+                        {"kind":"arithmetic","status":"passed","count":3},
+                        {"kind":"conclusions","status":"corrected","count":1}]))
+                    .unwrap();
+                }
                 if scene == "verified" {
                     chat.messages[0].content =
                         "Write a Python function to count unique values and check my examples."
@@ -3958,7 +4593,10 @@ mod tests {
                     t.tool_runs=vec![serde_json::from_value(serde_json::json!({"name":"python","ok":true,"status":"succeeded","output":"3 tests passed.","duration_ms":1640})).unwrap()];
                     app.tool_details.insert(t.id);
                 }
-                if matches!(scene, "stream" | "drafting" | "approval" | "payload") {
+                if matches!(
+                    scene,
+                    "stream" | "drafting" | "approval" | "payload" | "web-run" | "web-approve"
+                ) {
                     let (_, handle) = Task::<Message>::none().abortable();
                     app.active = Some(Active {
                         epoch: 1,
@@ -3968,7 +4606,17 @@ mod tests {
                         consumes_draft: false,
                     });
                     chat.messages[1].status = crate::domain::Status::Running;
-                    if matches!(scene, "approval" | "payload") {
+                    if scene.starts_with("web") {
+                        chat.messages[0].content =
+                            "How much does an RX 9070 XT cost right now?".into();
+                        let t = &mut chat.messages[1];
+                        t.content.clear();
+                        t.tool_runs = vec![serde_json::from_value(if scene == "web-run" {
+                            serde_json::json!({"name":"web_search","status":"running","ok":false,"output":"","inputs":{"query":"RX 9070 XT price"}})
+                        } else {
+                            serde_json::json!({"name":"web_search","display_name":"Web search","approval":Uuid::nil(),"status":"running","ok":false,"output":"","inputs":{"query":"RX 9070 XT price"}})
+                        }).unwrap()];
+                    } else if matches!(scene, "approval" | "payload") {
                         if scene == "payload" {
                             app.review_key = Some(Uuid::nil());
                         }
@@ -3982,6 +4630,59 @@ mod tests {
                     }
                 }
                 app.apply_history(chat);
+                if scene.starts_with("assist") {
+                    app.sources = serde_json::from_value(serde_json::json!([
+                        {"id":Uuid::nil(),"name":"Annual report 2026.pdf","body":"Revenue","kind":"file","pages":84,"size":260000}])).unwrap();
+                    if scene.contains("listen") {
+                        app.composer = text_editor::Content::with_text("Then write a summary.");
+                        app.speech.begin(1);
+                        let session = app.speech.session.as_mut().unwrap();
+                        session.phase = crate::assist::Phase::Listening;
+                        session.level = 0.7;
+                        session.settled =
+                            "Compare the prefill speed of llama.cpp and PolyStrata.".into();
+                        session.partial = "Then show it".into();
+                    }
+                    if matches!(scene, "assist-offer" | "assist-fetch") {
+                        app.speech.offered = true;
+                        app.speech.status = Some(serde_json::from_value(serde_json::json!({"state":if scene == "assist-offer" {"missing"} else {"downloading"},"done":210_000_000,"total":515_494_994})).unwrap());
+                    }
+                    if scene == "assist-read" {
+                        app.reading = vec![
+                            "Annual report 2026.pdf".into(),
+                            "b.csv".into(),
+                            "c.csv".into(),
+                        ];
+                    }
+                }
+                if scene.contains("picture") {
+                    app.pictures = app.transcript[0].turn.images.clone();
+                    app.send_motion = Animation::new(true);
+                    app.dropping = scene == "picture-drop";
+                    app.viewing = (scene == "picture-open").then(|| (Uuid::from_u128(10), None));
+                    let need = matches!(scene, "picture-need" | "picture-fetch");
+                    if let Some(provider) = &mut app.provider {
+                        for model in &mut provider.models {
+                            model.capabilities.images = !need;
+                        }
+                    }
+                    app.vision = need.then(|| Vision {
+                        state: if scene == "picture-need" {
+                            "missing"
+                        } else {
+                            "downloading"
+                        }
+                        .into(),
+                        done: 390_000_000,
+                        total: 902_822_048,
+                        detail: String::new(),
+                    });
+                }
+                if scene == "bubble-list" {
+                    let _ = app.update(Message::OpenLink(
+                        "core-sources:https://apnews.com/a^https://www.cbsnews.com/b".into(),
+                    ));
+                }
                 if scene == "drafting" {
                     app.composer =
                         text_editor::Content::with_text("And how would I keep the original order?");
@@ -4160,6 +4861,78 @@ mod tests {
     }
 
     #[test]
+    fn pictures_travel_with_the_draft_and_the_message() {
+        let (mut app, _) = CoreApp::boot();
+        app.apply_history(history());
+        app.checking = false;
+        let picture = |n| {
+            let handle = crate::pictures::Thumb::sample(1, 1, 0);
+            (
+                ImageRef {
+                    id: Uuid::from_u128(n),
+                    name: "a.png".into(),
+                },
+                handle,
+            )
+        };
+        let epoch = app.draft_epoch;
+        app.adding = 1;
+        let _ = app.update(Message::PicturesReady(
+            epoch,
+            usize::MAX,
+            Ok((0..9).map(picture).collect()),
+        ));
+        assert_eq!((app.pictures.len(), app.adding), (8, 0));
+        assert!(app.has_message() && app.composer.text().trim().is_empty());
+        let _ = app.update(Message::RemovePicture(Uuid::from_u128(3)));
+        assert_eq!(app.pictures.len(), 7);
+        // Leaving the chat keeps them with its draft, and a late picture does not follow.
+        let home = app.selected;
+        app.switch_chat(None);
+        assert!(app.pictures.is_empty());
+        let _ = app.update(Message::PicturesReady(
+            epoch,
+            usize::MAX,
+            Ok(vec![picture(20)]),
+        ));
+        assert!(app.pictures.is_empty());
+        app.switch_chat(home);
+        assert_eq!(app.pictures.len(), 7);
+        app.finish_composing();
+        assert!(app.pictures.is_empty());
+        // Editing a message brings its own pictures back, and cancelling restores the draft.
+        app.pictures = vec![picture(30).0];
+        app.transcript[0].turn.images = vec![picture(1).0, picture(2).0];
+        let _ = app.update(Message::Edit(app.transcript[0].turn.id));
+        assert_eq!(app.pictures.len(), 2);
+        let _ = app.update(Message::CancelEdit);
+        assert_eq!(app.pictures[0].id, Uuid::from_u128(30));
+    }
+
+    #[test]
+    fn source_numbers_wait_and_bubbles_open_a_list() {
+        let mut turn = history().messages.remove(1);
+        turn.content.clear();
+        let mut entry = Presented::new(turn);
+        for part in ["It is 5 [", "1", "]", ". Done [2]"] {
+            entry.grow(part, true);
+        }
+        assert_eq!(entry.turn.content, "It is 5 [1]. Done [2]");
+        assert_eq!(&entry.turn.content[entry.shown..], " [2]");
+        let (mut app, _) = CoreApp::boot();
+        app.apply_history(history());
+        let _ = app.update(Message::OpenLink(
+            "core-sources:https://a.org/x^https://b.org/".into(),
+        ));
+        assert_eq!(
+            app.source_list[1],
+            ("b.org".into(), "https://b.org/".into())
+        );
+        let _ = app.update(Message::Escape);
+        assert!(app.source_list.is_empty());
+    }
+
+    #[test]
     fn context_chip_reopens_context_after_switching_tabs() {
         let (mut app, _) = CoreApp::boot();
         app.apply_history(history());
@@ -4322,6 +5095,9 @@ mod tests {
         app.composer = text_editor::Content::with_text("unsent work");
         let epoch = app.source_epoch;
         let files = vec![Source {
+            pages: None,
+            note: String::new(),
+            size: 0,
             id: Uuid::nil(),
             shared: false,
             name: "example.md".into(),
@@ -4374,7 +5150,7 @@ mod tests {
         assert!(!app.search_open && !app.archived);
         let _ = app.update(Message::Anchored(iced::Rectangle::default()));
         let _ = app.update(Message::Step(-1));
-        assert_eq!(app.menu_index, Some(3));
+        assert_eq!(app.menu_index, Some(4));
         let _ = app.update(Message::Escape);
         let _ = app.update(Message::ToggleMore);
         let _ = app.update(Message::Step(-1));
@@ -4477,13 +5253,60 @@ mod tests {
         assert_eq!(app.commands().len(), 1);
         let _ = app.update(Message::Choose(0));
         assert!(app.inspector_open && app.settings_section == "Profile");
-        let token = crate::voice::Cancel::default();
-        app.listening = Some(token.clone());
+    }
+
+    #[test]
+    fn dictation_joins_the_draft_and_late_events_do_not() {
+        use crate::{assist::Dictation, domain::SpeechEvent};
+        let (mut app, _) = CoreApp::boot();
+        app.composer = text_editor::Content::with_text("Please");
+        app.speech.begin(4);
+        for event in [
+            SpeechEvent::Listening {},
+            SpeechEvent::Partial {
+                text: "run the".into(),
+            },
+            SpeechEvent::Phrase {
+                text: "run the tests".into(),
+            },
+        ] {
+            let _ = app.update(Message::Dictation(Dictation::Event(4, Ok(event))));
+        }
+        assert_eq!(
+            app.composer.text(),
+            "Please",
+            "nothing changes before the end"
+        );
+        let last = |text: &str| SpeechEvent::Final {
+            text: text.into(),
+            changes: vec![("rock m".into(), "ROCm".into())],
+            note: String::new(),
+        };
+        let _ = app.update(Message::Dictation(Dictation::Event(3, Ok(last("old")))));
+        assert!(app.listening());
+        let _ = app.update(Message::Dictation(Dictation::Event(
+            4,
+            Ok(last("run the tests on ROCm.")),
+        )));
+        assert_eq!(app.composer.text(), "Please run the tests on ROCm.");
+        assert!(!app.listening() && app.notice.as_deref().unwrap().contains("ROCm"));
+        app.speech.begin(5);
         let _ = app.update(Message::Escape);
-        assert!(token.load(std::sync::atomic::Ordering::Acquire));
-        let before = app.composer.text();
-        let _ = app.update(Message::Dictated(token, Ok("late result".into())));
-        assert_eq!(before, app.composer.text());
+        assert!(!app.listening());
+        let _ = app.update(Message::Dictation(Dictation::Event(5, Ok(last("late")))));
+        assert_eq!(app.composer.text(), "Please run the tests on ROCm.");
+        app.speech.begin(6);
+        for event in [
+            SpeechEvent::Phrase {
+                text: "And stop.".into(),
+            },
+            SpeechEvent::Error {
+                text: "The microphone stopped.".into(),
+            },
+        ] {
+            let _ = app.update(Message::Dictation(Dictation::Event(6, Ok(event))));
+        }
+        assert!(app.composer.text().ends_with("ROCm. And stop.") && app.error.is_some());
     }
 
     #[test]

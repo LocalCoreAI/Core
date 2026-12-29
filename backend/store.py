@@ -9,6 +9,9 @@ from .contracts import (
     ProviderConfig, Settings, UsageWindow,
 )
 
+from .files import references as file_references
+from .images import references, sweep
+
 
 MIGRATIONS = (
     """
@@ -48,6 +51,13 @@ MIGRATIONS = (
     """ALTER TABLE projects ADD COLUMN denied TEXT NOT NULL DEFAULT '[]';""",
     """UPDATE messages SET document=json_remove(document,'$.reasoning')
         WHERE json_type(document,'$.reasoning') IS NOT NULL;""",
+    """CREATE TABLE images(id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, width INTEGER NOT NULL,
+        height INTEGER NOT NULL, data BLOB NOT NULL, created TEXT NOT NULL);""",
+    """ALTER TABLE knowledge ADD COLUMN info TEXT NOT NULL DEFAULT '{}';
+    CREATE TABLE sheets(document TEXT PRIMARY KEY REFERENCES knowledge(id) ON DELETE CASCADE, data BLOB NOT NULL);
+    CREATE TABLE memories(id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL,
+        text TEXT NOT NULL, previous TEXT, origin TEXT NOT NULL, chat TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+        message TEXT, created TEXT NOT NULL, updated TEXT NOT NULL);""",
 )
 
 
@@ -256,6 +266,7 @@ class Store:
         with self.connection() as db:
             if db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,)).rowcount == 0:
                 raise AppError("Conversation not found.", 404)
+            sweep(db)
 
     def plan(self, conversation_id: str, action: Generate) -> list[Message]:
         messages = self.conversation(conversation_id).messages
@@ -286,6 +297,8 @@ class Store:
         return [
             *messages,
             Message(id=str(uuid4()), role="user", content=action.content or "", created_at=now(),
+                    images=references(self, action.images) if action.images else (),
+                    files=file_references(self, conversation_id, action.files) if action.files else (),
                     selected_tools=action.tools, verification_tests=action.verification_tests),
         ]
 

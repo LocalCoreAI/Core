@@ -49,8 +49,10 @@ def routes(app,store,editable):
         detail=store.conversation(str(chat))
         with store.connection() as db:
             sources=[dict(r) for r in db.execute("SELECT name,body,kind FROM knowledge WHERE chat=?",(str(chat),))]
+        if any(len(s["body"])>250000 for s in sources):
+            raise AppError("This chat contains a file that is too large to export. Use a database backup instead.",422)
         bundle=Bundle(version=1,title=detail.title,sources=sources,messages=[
-            Turn(role=t.role,content=t.content,status=t.status) for t in detail.messages])
+            Turn(role=t.role,content=t.content+"".join(f"\n\n[Image: {i.name}]" for i in t.images)+"".join(f"\n\n[File: {i.name}]" for i in t.files),status=t.status) for t in detail.messages])
         data=bundle.model_dump_json().encode()
         if len(data)>1_900_000:
             raise AppError("This chat exceeds the import limit. Use a database backup instead.",422)
@@ -71,5 +73,5 @@ def routes(app,store,editable):
                 msg=Message(id=str(uuid4()),created_at=now(),**turn.model_dump())
                 db.execute("INSERT INTO messages VALUES(?,?,?,?,?)",(msg.id,chat,i,msg.role,msg.model_dump_json(exclude={"reasoning"})))
             for doc in bundle.sources:
-                db.execute("INSERT INTO knowledge VALUES(?,NULL,?,?,?,?,?)",(str(uuid4()),chat,doc.kind,doc.name,doc.body,now()))
+                db.execute("INSERT INTO knowledge(id,chat,kind,name,body,created) VALUES(?,?,?,?,?,?)",(str(uuid4()),chat,doc.kind,doc.name,doc.body,now()))
         return store.conversation(chat)

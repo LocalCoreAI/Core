@@ -1,16 +1,18 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod assist;
 mod bridge;
 mod chrome;
 mod day;
 mod domain;
 mod math;
 mod ocr;
+mod pictures;
+mod sources;
 mod sse;
 mod update;
 mod view;
-mod voice;
 
 use iced::{Font, Size, window};
 

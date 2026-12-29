@@ -86,6 +86,14 @@ pub enum Change {
     AnswerReset {
         id: Uuid,
     },
+    Progress {
+        id: Uuid,
+        updates: Vec<crate::domain::ProgressNote>,
+    },
+    Checks {
+        id: Uuid,
+        checks: Vec<crate::domain::AnswerCheck>,
+    },
     Finished(Box<Turn>),
 }
 
@@ -157,6 +165,8 @@ impl StreamState {
                 id,
                 report: verification_report,
             }),
+            Event::Progress { updates, .. } => Some(Change::Progress { id, updates }),
+            Event::ChecksUpdate { checks, .. } => Some(Change::Checks { id, checks }),
             Event::GenerationFinished { message, .. }
             | Event::GenerationCancelled { message, .. }
             | Event::GenerationError { message, .. } => {
@@ -332,6 +342,17 @@ impl Bridge {
             .await
     }
 
+    pub async fn set_network(&self, mode: &str) -> Result<(), Error> {
+        let _: serde_json::Value = self
+            .json(
+                self.http
+                    .put(self.endpoint("/api/network"))
+                    .json(&serde_json::json!({ "mode": mode })),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn archive(&self, id: Uuid, archived: bool) -> Result<Conversation, Error> {
         self.json(self.http.post(self.endpoint(&format!(
             "/api/conversations/{id}/archive?archived={archived}"
@@ -434,13 +455,180 @@ impl Bridge {
         self.sources(id, None, None).await
     }
 
-    pub async fn word_text(&self, bytes: Vec<u8>) -> Result<String, Error> {
-        self.json(
+    /// Sends one file to be read. Long documents and scans take a while.
+    pub async fn add_file(
+        &self,
+        chat: Uuid,
+        name: &str,
+        shared: bool,
+        bytes: Vec<u8>,
+    ) -> Result<FileRef, Error> {
+        #[derive(serde::Deserialize)]
+        struct Added {
+            id: Uuid,
+            name: String,
+            info: Info,
+        }
+        #[derive(serde::Deserialize)]
+        struct Info {
+            #[serde(default)]
+            pages: Option<u32>,
+        }
+        let mut url = self.endpoint(&format!("/api/conversations/{chat}/files"));
+        url.query_pairs_mut()
+            .append_pair("name", name)
+            .append_pair("shared", if shared { "true" } else { "false" });
+        let added: Added = self
+            .json_with_timeout(self.http.post(url).body(bytes), Duration::from_secs(400))
+            .await?;
+        Ok(FileRef {
+            id: added.id,
+            name: added.name,
+            pages: added.info.pages,
+        })
+    }
+
+    pub async fn source_text(&self, chat: Uuid, id: Uuid) -> Result<String, Error> {
+        #[derive(serde::Deserialize)]
+        struct Whole {
+            body: String,
+        }
+        let whole: Whole = self
+            .json(self.http.get(self.endpoint(&format!(
+                "/api/conversations/{chat}/documents/{id}"
+            ))))
+            .await?;
+        Ok(whole.body)
+    }
+
+    pub async fn speech(&self, step: &str) -> Result<SpeechStatus, Error> {
+        let url = self.endpoint("/api/speech");
+        self.json(match step {
+            "install" => self.http.post(self.endpoint("/api/speech/install")),
+            "remove" => self.http.delete(url),
+            _ => self.http.get(url),
+        })
+        .await
+    }
+
+    pub async fn speech_order(&self, order: &str) -> Result<(), Error> {
+        self.checked(
             self.http
-                .post(self.endpoint("/api/documents/word-text"))
-                .body(bytes),
+                .post(self.endpoint(&format!("/api/speech/{order}"))),
         )
         .await
+        .map(|_| ())
+    }
+
+    pub async fn speech_settings(&self) -> Result<SpeechSettings, Error> {
+        self.json(self.http.get(self.endpoint("/api/speech/settings")))
+            .await
+    }
+
+    pub async fn save_speech(&self, settings: &SpeechSettings) -> Result<(), Error> {
+        self.checked(
+            self.http
+                .put(self.endpoint("/api/speech/settings"))
+                .json(settings),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Listens until the person stops. Dropping the stream turns the microphone off.
+    pub fn dictate(self) -> impl Stream<Item = Result<SpeechEvent, Error>> + Send + 'static {
+        try_stream! {
+            let response = self.checked(self.http.post(self.endpoint("/api/speech/record"))).await?;
+            let mut bytes = response.bytes_stream();
+            let mut line = Vec::new();
+            while let Some(chunk) = bytes.next().await {
+                for part in chunk.map_err(transport)?.split_inclusive(|byte| *byte == b'\n') {
+                    line.extend_from_slice(part);
+                    if line.last() != Some(&b'\n') {
+                        continue;
+                    }
+                    if let Some(body) = line.strip_prefix(b"data: ") {
+                        // Events that this version does not know are skipped.
+                        if let Ok(event) = serde_json::from_slice::<SpeechEvent>(body) {
+                            yield event;
+                        }
+                    }
+                    line.clear();
+                }
+            }
+        }
+    }
+
+    pub async fn memories(&self) -> Result<Vec<Memory>, Error> {
+        self.json(self.http.get(self.endpoint("/api/memories")))
+            .await
+    }
+
+    pub async fn save_memory(&self, id: Option<Uuid>, text: &str) -> Result<Vec<Memory>, Error> {
+        let body = serde_json::json!({"text": text});
+        self.checked(
+            match id {
+                Some(id) => self.http.put(self.endpoint(&format!("/api/memories/{id}"))),
+                None => self.http.post(self.endpoint("/api/memories")),
+            }
+            .json(&body),
+        )
+        .await?;
+        self.memories().await
+    }
+
+    /// Deletes one memory, or all of them.
+    pub async fn forget(&self, id: Option<Uuid>) -> Result<Vec<Memory>, Error> {
+        let path = id.map_or_else(
+            || "/api/memories".to_owned(),
+            |id| format!("/api/memories/{id}"),
+        );
+        self.checked(self.http.delete(self.endpoint(&path))).await?;
+        self.memories().await
+    }
+
+    pub async fn export_memories(&self) -> Result<String, Error> {
+        #[derive(serde::Deserialize)]
+        struct Saved {
+            directory: String,
+        }
+        let saved: Saved = self
+            .json(self.http.post(self.endpoint("/api/memories/export")))
+            .await?;
+        Ok(saved.directory)
+    }
+
+    pub async fn add_image(&self, name: &str, bytes: Vec<u8>) -> Result<ImageRef, Error> {
+        let mut url = self.endpoint("/api/images");
+        url.query_pairs_mut().append_pair("name", name);
+        self.json(self.http.post(url).body(bytes)).await
+    }
+
+    pub async fn image(&self, id: Uuid) -> Result<Vec<u8>, Error> {
+        self.checked(
+            self.http
+                .get(self.endpoint(&format!("/api/images/{id}")))
+                .timeout(Duration::from_secs(14)),
+        )
+        .await?
+        .bytes()
+        .await
+        .map(|bytes| bytes.to_vec())
+        .map_err(transport)
+    }
+
+    /// Checks image support, or with "install" and "load" adds it.
+    pub async fn vision(&self, step: &str) -> Result<Vision, Error> {
+        let request = if step == "check" {
+            self.http.get(self.endpoint("/api/vision"))
+        } else {
+            self.http
+                .post(self.endpoint(&format!("/api/vision/{step}")))
+        };
+        // Loading restarts the engine once.
+        let wait = if step == "load" { 550 } else { 14 };
+        self.json_with_timeout(request, Duration::from_secs(wait))
+            .await
     }
 
     pub async fn project_sources(&self, id: Uuid) -> Result<Vec<Source>, Error> {
@@ -657,6 +845,156 @@ fn transport(error: reqwest::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs a running service, model and installed speech recognition: set WORKBENCH_DESKTOP_URL, CORE_SESSION,
+    /// CORE_LIVE_FILE, CORE_LIVE_QUESTION, CORE_LIVE_ANSWER and CORE_LIVE_DEVICE.
+    #[test]
+    fn live_file_memory_and_speech_round_trip() {
+        let Ok(path) = std::env::var("CORE_LIVE_FILE") else {
+            return;
+        };
+        let set = |name: &str| std::env::var(name).unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let bridge = Bridge::new(&set("WORKBENCH_DESKTOP_URL")).unwrap();
+                let snapshot = bridge.open().await.unwrap();
+                let chat = bridge.create(None).await.unwrap().summary.id;
+                let name = path.rsplit(['/', '\\']).next().unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                let file = bridge.add_file(chat, name, false, bytes).await.unwrap();
+                println!("file {file:?}");
+                let sources = bridge.sources(chat, None, None).await.unwrap();
+                assert!(sources[0].id == file.id);
+                let whole = bridge.source_text(chat, file.id).await.unwrap();
+                assert_eq!(whole.chars().count(), sources[0].size);
+                let request = Generate {
+                    files: vec![file.id],
+                    resume_run: None,
+                    resume_passing: false,
+                    ask_execution: true,
+                    allow_execution: false,
+                    include_sources: true,
+                    action: GenerateAction::Send {
+                        content: set("CORE_LIVE_QUESTION"),
+                    },
+                    images: vec![],
+                    settings: snapshot.settings,
+                    tools: vec![],
+                    verification_tests: None,
+                };
+                let mut stream = Box::pin(bridge.clone().generate(Some(chat), request, None));
+                while let Some(change) = stream.next().await {
+                    if let Change::Finished(turn) = change.unwrap() {
+                        println!("{}\n{:?}\n{:?}", turn.content, turn.readings, turn.checks);
+                        assert!(turn.content.contains(&set("CORE_LIVE_ANSWER")));
+                        assert!(!turn.readings.is_empty());
+                    }
+                }
+                let kept = bridge.save_memory(None, "Prefers tests").await.unwrap();
+                assert!(kept.iter().any(|row| row.text == "Prefers tests"));
+                let id = kept[0].id;
+                assert!(!bridge.forget(Some(id)).await.unwrap().iter().any(|row| row.id == id));
+                assert_eq!(bridge.speech("check").await.unwrap().state, "ready");
+                let mut settings = bridge.speech_settings().await.unwrap();
+                settings.device = set("CORE_LIVE_DEVICE");
+                assert!(settings.devices.contains(&settings.device));
+                bridge.save_speech(&settings).await.unwrap();
+                for order in ["stop", "cancel"] {
+                    let mut events = Box::pin(bridge.clone().dictate());
+                    let mut last = None;
+                    while let Some(event) = events.next().await {
+                        let event = event.unwrap();
+                        if matches!(event, SpeechEvent::Listening {}) {
+                            bridge.speech_order(order).await.unwrap();
+                        }
+                        last = Some(event);
+                    }
+                    println!("{order} {last:?}");
+                    assert!(match order {
+                        "stop" => matches!(last, Some(SpeechEvent::Final { .. })),
+                        _ => matches!(last, Some(SpeechEvent::Cancelled)),
+                    });
+                }
+                // Leaving in the middle turns the microphone off, so that it can start again.
+                let mut events = Box::pin(bridge.clone().dictate());
+                while !matches!(
+                    events.next().await,
+                    Some(Ok(SpeechEvent::Listening {}))
+                ) {}
+                drop(events);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let mut again = Box::pin(bridge.clone().dictate());
+                assert!(matches!(again.next().await, Some(Ok(SpeechEvent::Listening {}))));
+            });
+    }
+
+    /// Needs a running service and model: set WORKBENCH_DESKTOP_URL, CORE_SESSION and CORE_LIVE_IMAGE.
+    #[test]
+    fn live_picture_round_trip() {
+        let Ok(path) = std::env::var("CORE_LIVE_IMAGE") else {
+            return;
+        };
+        let url = std::env::var("WORKBENCH_DESKTOP_URL").unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let bridge = Bridge::new(&url).unwrap();
+                let snapshot = bridge.open().await.unwrap();
+                assert!(snapshot.provider.models[0].capabilities.images);
+                assert!(!bridge.vision("check").await.unwrap().state.is_empty());
+                let clock = std::time::Instant::now();
+                let picture = crate::pictures::open(std::path::Path::new(&path)).unwrap();
+                let size = picture.bytes.len();
+                let image = bridge
+                    .add_image(&picture.name, picture.bytes)
+                    .await
+                    .unwrap();
+                println!("ready {size} bytes in {:?}", clock.elapsed());
+                let back = bridge.image(image.id).await.unwrap();
+                assert!(back.len() == size && crate::pictures::thumb(&back).is_some());
+                let request = Generate {
+                    files: Vec::new(),
+                    resume_run: None,
+                    resume_passing: false,
+                    ask_execution: true,
+                    allow_execution: false,
+                    include_sources: false,
+                    action: GenerateAction::Send {
+                        content: "Describe this image.".into(),
+                    },
+                    images: vec![image.id],
+                    settings: snapshot.settings,
+                    tools: vec![],
+                    verification_tests: None,
+                };
+                let mut stream = Box::pin(bridge.generate(None, request, None));
+                let mut first = None;
+                while let Some(change) = stream.next().await {
+                    match change.unwrap() {
+                        Change::Delta { .. } => {
+                            first.get_or_insert(clock.elapsed());
+                        }
+                        Change::Started { messages, .. } => {
+                            assert_eq!(messages[0].images[0].id, image.id);
+                        }
+                        Change::Finished(turn) => {
+                            println!(
+                                "first {first:?} total {:?}\n{}",
+                                clock.elapsed(),
+                                turn.content
+                            );
+                            assert!(turn.status == Status::Complete && !turn.content.is_empty());
+                        }
+                        _ => {}
+                    }
+                }
+            });
+    }
 
     #[test]
     fn query_parameters_are_not_part_of_the_path() {

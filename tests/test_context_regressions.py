@@ -13,6 +13,9 @@ class Counter(PolyStrataProvider):
         super().__init__(None, ProviderConfig())
         self.fixed = fixed
 
+    async def count_with_tools(self, messages, settings, tools):
+        return await self.count_prompt(messages, settings)
+
     async def count_prompt(self, messages, settings):
         return self.fixed if self.fixed is not None else sum(len(item.content) + 8 for item in messages)
 
@@ -83,7 +86,7 @@ def test_continuation_can_use_the_tail_of_a_partial_answer_without_changing_the_
     history = [message("original", "p" * 3600),
                message("partial", "x" * 4800 + "Last verified item 14.", "assistant", finish_reason="length"),
                message("continue", "Continue the previous answer.")]
-    prepared = asyncio.run(prepare(provider, model, history, Settings(core_prompt=False), continuation=True))
+    prepared = asyncio.run(prepare(provider, model, history, Settings(core_prompt=False, verification="off"), continuation=True))
     assert prepared.context.excerpted_message_id == "partial"
     assert prepared.context.estimated_tokens_saved > 0
     assert prepared.messages[0].content == history[0].content

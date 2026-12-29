@@ -11,6 +11,8 @@ import subprocess
 import sys
 import httpx
 
+from . import vision
+
 
 class Engine:
     def __init__(self, terminal, profile, folder, python=sys.executable):
@@ -40,7 +42,15 @@ class Engine:
         profile = json.loads(raw)
         if Path(profile["exe"]).resolve()!=binary or profile.get("before_load") or profile.get("mcp_servers"):
             raise RuntimeError("Unexpected engine profile.")
-        args = ["--engine","strata","--config",self.profile.name,"--host","127.0.0.1",
+        selected = self.profile.name
+        if section := vision.section(profile):
+            # The installed profile stays as it is. Core starts the engine from a copy that adds the image reader.
+            raw = json.dumps({**profile,"vision":section},ensure_ascii=False,indent=1).encode()
+            copy = self.folder/"engine"/self.profile.name
+            copy.parent.mkdir(exist_ok=True)
+            copy.write_bytes(raw)
+            selected = str(copy.resolve())
+        args = ["--engine","strata","--config",selected,"--host","127.0.0.1",
                 "--port",str(self.port),"--offline","--owner-fd","0","--shutdown-timeout","5"]
         nonce = secrets.token_bytes(32)
         encoded = json.dumps(args, separators=(",",":"),ensure_ascii=False).encode()
@@ -173,12 +183,12 @@ class Manager:
         from .engine_profiles import SUPPORTED_PROFILES as PROFILES, config_filename
         return [tokens for tokens in PROFILES if (self.terminal/config_filename(tokens)).is_file()]
 
-    async def change(self, tokens):
+    async def change(self, tokens, reload=False):
         from .contracts import AppError
         from .engine_profiles import config_filename
         if self.state!="ready" or tokens not in self.choices():
             raise AppError("Select an installed profile while local inference is ready.",422)
-        if self.allocation==tokens:
+        if self.allocation==tokens and not reload:
             return
         previous=self.allocation
         self.notice=""

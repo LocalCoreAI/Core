@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass, field
 
 from .contracts import Settings
-from .tool_registry import LocalRequest, Tool, ToolRegistry
+from .tool_registry import WEB_PERMISSIONS, LocalRequest, Tool, ToolRegistry
 from .tools import DISCOVER, REGISTRY
 
 PYTHON_LANGUAGE = re.compile(r"\bpython(?:3(?:\.\d+)?)?\b|(?:`{3})(?:py|python)\b", re.I)
@@ -25,6 +25,14 @@ NO_EXECUTION = re.compile(
     r"(?:[^.!?\n]{1,45}\s+or\s+)?use\s+(?:the\s+)?(?:python|sandbox)|"
     r"(?:use|using|call|calling)\s+(?:the\s+|any\s+)?(?:python|sandbox|tools?))\b", re.I,
 )
+
+
+NO_WEB = re.compile(
+    r"\b(?:do not|don['’]t|without|never|no)\s+(?:(?:any|use|using|do|doing|need to)\s+)*(?:the\s+)?"
+    r"(?:search(?:ing|es)?|brows(?:e|ing)|web|internet|online|look(?:ing)? (?:it |this |that )?up)\b|\bfrom (?:your )?memory\b", re.I)
+ASKS_WEB = re.compile(
+    r"\b(?:search (?:the )?(?:web|internet|online|for)|(?:web|internet|online) search|look (?:it |this |that )?up|google|browse|"
+    r"(?:on|from|check) the (?:web|internet))\b|https?://", re.I)
 
 
 def excludes_files(text: str) -> bool:
@@ -74,6 +82,12 @@ def programming_request(text: str, previous: str = "") -> bool:
     ))
 
 
+ASKS_MEMORY = re.compile(r"\b(?:remember|memor(?:y|ies|i[sz]e)|forget|keep in mind|from now on|note that|save (?:this|that)|always|never)\b", re.I)
+
+# Offered with every ordinary message. A fixed set keeps the start of the prompt identical, so the engine can reuse it.
+BASICS = ("calculate", "remember", "recall")
+
+
 @dataclass
 class Selection:
     offered: tuple[Tool, ...] = ()
@@ -99,12 +113,17 @@ async def unavailable(tool: Tool, settings: Settings) -> str | None:
 async def select_tools(text: str, route: str | None, settings: Settings, explicit: tuple[str, ...],
                        native_tools: bool, *, registry: ToolRegistry = REGISTRY,
                        independent_tests: bool = False, previous: str = "",
-                       allow_answer_check: bool = True) -> Selection:
+                       allow_answer_check: bool = True, basics: bool = False, files: tuple[str, ...] = ()) -> Selection:
     result = Selection()
     if settings.verification == "off" or NO_TOOLS.search(text):
         return result
     head = text[:4000]
+    asks_web = bool(ASKS_WEB.search(head)) and not NO_WEB.search(head)
     code_task = programming_request(head, previous)
+    searcher = registry.tools.get("web_search")
+    if asks_web and searcher and not await unavailable(searcher, settings):
+        # The person asked for a lookup first. Writing code from the results comes after it.
+        allow_answer_check = False
     no_execution = excludes_execution(text)
     if code_task and not explicit and not independent_tests and (screen_program(head) or screen_program(previous[:4000])):
         # Only tkinter has a stand-in window. Nothing useful can run for other toolkits.
@@ -136,10 +155,17 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
             continue
         if tool.name == DISCOVER.name:
             continue
+        if tool.permission == "memory" and tool.name not in explicit and (not tool.permitted(settings) or (
+                tool.name == "remember" and settings.memory == "ask" and not ASKS_MEMORY.search(head))):
+            continue
+        web = tool.permission in WEB_PERMISSIONS
+        if web and tool.name not in explicit and (NO_WEB.search(head) or (code_task and not asks_web)):
+            continue
         automatic = (tool.answer_check and code_task and settings.auto_verify and allow_answer_check and
                      (not independent_tests or len(head)>=280) and not explicit)
         reason = (
             "Selected for this message" if tool.name in explicit else
+            "Web access is on" if web and tool.permitted(settings) else
             "Requested task files" if tool.name=="workspace" and workspace_task else
             "Agent capability check" if tool.name=="workspace" else
             "Check the proposed implementation" if automatic else
@@ -149,6 +175,8 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
             "Requested computation" if tool.answer_check and (
                 (not EXPLAIN_ONLY.match(head) and EXECUTION.search(head)) or route == "constrained_optimization"
             ) else
+            "Attached files" if tool.name in files else
+            "Always at hand" if basics and tool.name in BASICS else
             "Request matches tool capability" if (not tool.answer_check and not code_task and
                                                      not EXPLAIN_ONLY.match(head) and tool.hint and tool.hint.search(head)) else None
         )
@@ -170,7 +198,7 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
         # Verification runs after streaming the actual answer, even in always-offer mode.
         result.reasons = {result.answer_tool.name: "Check the proposed implementation"} if result.answer_tool else {}
         return result
-    if native_tools and (agent or DISCOVER.name in explicit or (selected and (
+    if native_tools and (agent or DISCOVER.name in explicit or ((explicit or any(tool.name not in (*BASICS, *files) for tool in selected)) and (
         explicit or route in {"structured_reasoning", "research", "complex_code", "constrained_optimization"}
     ))):
         if any(tool.name != DISCOVER.name and tool not in selected and tool.permitted(settings) and not (no_execution and tool.permission=="sandbox_python")

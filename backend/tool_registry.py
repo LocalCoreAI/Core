@@ -14,6 +14,7 @@ from .contracts import Contract, Settings, ToolRun, VerificationReport
 ToolName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 CallId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
 MAX_WIRE_ARGUMENTS = 100_000
+WEB_PERMISSIONS = ("web_search", "web_read")
 
 
 class ToolCall(Contract):
@@ -44,6 +45,7 @@ class ToolLimits:
     timeout: float = 0.5
     argument_bytes: int = 4096
     result_bytes: int = 512
+    feedback_bytes: int = 2400
     resources: tuple[str, ...] = ("bounded in-process computation",)
 
 
@@ -100,7 +102,11 @@ class Tool:
     title: str | None = None
     show_inputs: bool = True
     input_summary: Callable[[BaseModel], dict[str, JsonValue]] | None = None
-    feedback: Callable[[BaseModel], dict] | None = None
+    feedback: Callable[[BaseModel], dict | str] | None = None
+    # Rewrites arguments into what will really happen, before anyone is asked to approve it.
+    resolve: Callable[[BaseModel, ToolContext], BaseModel] | None = None
+    # With web_approval "auto", calls that fail this check still ask.
+    trusted: Callable[[BaseModel, ToolContext], bool] | None = None
     accepts_attached_tests: bool = False
     answer_check: Callable[[str], dict | None] | None = None
     answer_precheck: Callable[[dict, ToolContext], VerificationReport | None] | None = None
@@ -117,6 +123,12 @@ class Tool:
             settings.verification != "off" and not self.confirmation and
             (self.permission == "local_compute" or self.permission in settings.tool_permissions)
         )
+
+    def asks(self, args: BaseModel, context: ToolContext) -> bool:
+        if self.permission == "mcp":
+            return True
+        return self.permission in WEB_PERMISSIONS and not (
+            context.settings.web_approval == "auto" and (self.trusted is None or self.trusted(args, context)))
 
     def parse(self, raw: str) -> BaseModel:
         if len(raw.encode("utf-8")) > self.limits.argument_bytes:
@@ -212,6 +224,8 @@ async def execute(
             else:
                 hint = "Use a JSON object with unique keys and finite values."
             raise ToolFailure("invalid_arguments", f"{hint[:320]} {tool.invalid_input}") from None
+        if tool.resolve:
+            args = tool.resolve(args, context)
         if tool.show_inputs or tool.input_summary:
             inputs = tool.input_summary(args) if tool.input_summary else args.model_dump(mode="json")
             # Preserve bounded implementations for inspection after a correction.
@@ -219,7 +233,7 @@ async def execute(
             limit = tool.limits.argument_bytes if tool.answer_check else 4096
             run.inputs = inputs if len(compact(inputs).encode()) <= limit else {"preview": compact(inputs)[:1000]}
         sandbox_request = tool.permission == "sandbox_python" and context.state.get("ask_execution")
-        if sandbox_request or tool.permission in ("mcp","web_read","web_search"):
+        if sandbox_request or tool.asks(args, context):
             if sandbox_request and context.state.get("sandbox_denied"):
                 raise ToolFailure("denied", "Execution was declined. Finish without running more code.")
             approve = context.state.get("approve")
@@ -270,7 +284,9 @@ async def execute(
             run.status = "succeeded" if run.ok else "failed"
             if not run.ok:
                 run.error_code = "unsuccessful_result"
-            output = compact(tool.feedback(value)) if tool.feedback else run.output
+            output = tool.feedback(value) if tool.feedback else run.output
+            if not isinstance(output, str):
+                output = compact(output)
     except asyncio.CancelledError:
         failed(run, "cancelled", "Tool execution cancelled.")
         raise

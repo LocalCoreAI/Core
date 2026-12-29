@@ -39,7 +39,7 @@ async def run(row, store, harness, factory):
             model = next((m for m in models if not row["model"] or m.id == row["model"]), None)
             if not model:
                 return "unavailable"
-            settings = Settings(model=model.id,max_tokens=row["budget"],verification="off",tool_permissions=(),
+            settings = Settings(model=model.id,max_tokens=row["budget"],output="fixed",verification="off",tool_permissions=(),
                                 auto_verify=False,reasoning="instant" if "instant" in model.capabilities.reasoning else "default")
             messages = [PromptMessage(role="user",content=row["prompt"])]
             count = await provider.count_prompt(messages, settings)

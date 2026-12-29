@@ -1,0 +1,29 @@
+I have a Radeon RX 9070 XT 16 GB, Intel Core Ultra 7 270K Plus, and 32 GB of DDR5-6400 RAM. I'm running Qwen4-35B-A3B through PolyStrata on Windows 11.
+
+Determine the latest stable PolyStrata release as of today. Compare it against v0.2.20-poly.13 and identify the three most consequential changes for my specific hardware. Include release dates, relevant limitations, and supporting sources.
+
+Now consider these hypothetical inference configurations:
+
+| Metric | Configuration A | Configuration B | Configuration C |
+|---|---:|---:|---:|
+| Decode | 83 tok/s | 117 tok/s | 94 tok/s |
+| Prefill | 1,750 tok/s | 1,200 tok/s | 2,100 tok/s |
+| Reasoning tokens per task | 8,200 | 9,500 | 6,800 |
+| Task accuracy | 88% | 79% | 86% |
+| Power consumption | 145 W | 180 W | 165 W |
+
+Assume each task contains 12,000 input tokens and requires another 2,000 generated tokens after reasoning. Failed tasks must be repeated independently until successful.
+
+Calculate for each configuration:
+
+- Expected completion time per attempt.
+- Expected total time until a successful result.
+- Expected energy consumption per successful result in watt-hours.
+- The number of successful tasks expected over eight hours of continuous operation.
+- The minimum accuracy Configuration B would need to outperform Configuration C in expected time per successful task.
+
+Recommend the best configuration for my hardware, prioritizing intelligence and reliability without unnecessarily sacrificing speed.
+
+Finally, determine whether upgrading PolyStrata is actually justified based on documented improvements rather than assuming newer software is automatically better.
+
+Distinguish verified facts, mathematical conclusions, assumptions, and unverified claims. Explain your decision-making clearly enough that I can independently verify your conclusions.

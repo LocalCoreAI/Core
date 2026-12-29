@@ -142,11 +142,11 @@ class Lab:
             if spec.suite in ("needle","records") and (not model.context or spec.tokens + 640 > model.context):
                 raise AppError("Requested input plus output reserve exceeds the loaded context.", 422)
             settings = Settings(core_prompt=False, model=model.id, reasoning="instant" if "instant" in model.capabilities.reasoning else "default",
-                                tool_permissions=(), verification="auto" if spec.suite=="agent" else "off", max_tokens=512)
+                                tool_permissions=(), verification="auto" if spec.suite=="agent" else "off", max_tokens=512, output="fixed")
             if spec.suite=="records":
                 if spec.tokens<1024:
                     raise AppError("Choose a target of at least 1K.",422)
-                settings=settings.model_copy(update={"max_tokens":48,"temperature":0.0})
+                settings=settings.model_copy(update={"max_tokens":48,"output":"fixed","temperature":0.0})
             arms = [(spec,settings)]
             if spec.suite=="sweep":
                 arms = [(spec.model_copy(update={"suite":"needle","tokens":k*1024}),settings)
@@ -210,7 +210,7 @@ class Lab:
                     arm="core" if assisted else "stock"
                     self.progress=f"{case} · {arm} · {i+1}/{spec.repeats}"
                     budget=6400 if case=="orchard" else 2400 if checks else 512
-                    settings=Settings(core_prompt=False, model=model.id,reasoning="instant",max_tokens=budget,
+                    settings=Settings(core_prompt=False, model=model.id,reasoning="instant",max_tokens=budget,output="fixed",
                         temperature=0.2,seed=728+i if model.capabilities.seed else None,
                         tool_permissions=("sandbox_python",) if assisted and checks else (),
                         verification="auto" if assisted else "off")

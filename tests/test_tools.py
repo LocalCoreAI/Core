@@ -15,11 +15,11 @@ from backend.tool_registry import ToolCall, execute
 
 @pytest.mark.parametrize(("raw", "value"), [
     ('{"expression":"(0.37+0.19)/0.91"}', "8/13"),
-    ('{"expression":"2**-3 + -4 % 3"}', "17/8"),
-    ('{"expression":"0.1 + .20"}', "3/10"),
-    ('{"expression":"1e-9 + 2E-9"}', "3/1000000000"),
+    ('{"expression":"2**-3 + -4 % 3"}', "2.125"),
+    ('{"expression":"0.1 + .20"}', "0.3"),
+    ('{"expression":"1e-9 + 2E-9"}', "0.000000003"),
     ('{"expression":"1e9999999"}', None),
-    ('{"expression":"sqrt(9/16)"}', "3/4"),
+    ('{"expression":"sqrt(9/16)"}', "0.75"),
     ('{"expression":"sqrt(-9)"}', None),
     ('{"expression":"log10(-1)"}', None),
     ('{"expression":"ln(x=1)"}', None),

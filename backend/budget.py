@@ -3,13 +3,15 @@ import re
 from dataclasses import dataclass
 
 from .contracts import AppError, Message, Model, PromptMessage, Settings
+from .images import IMAGE_TOKENS
 from .providers import InferenceProvider
+from .recall import assemble, choose
 from .tool_registry import Tool, compact
 
 
 @dataclass(frozen=True)
 class PromptBudget:
-    messages: list[PromptMessage]
+    messages: list
     retained: list[Message]
     omitted: list[str]
     count: int
@@ -70,13 +72,14 @@ def recap_of(history):
     return "\n".join(reversed(result))
 
 
-def estimate_tokens(messages: list[PromptMessage]) -> int:
-    return sum(len(message.content.encode("utf-8")) + 16 for message in messages)
+def estimate_tokens(messages: list) -> int:
+    return sum(len((message.content if isinstance(message, PromptMessage) else
+                    getattr(message, "arguments", None) or getattr(message, "output", "")).encode("utf-8")) + 16 for message in messages)
 
 
 async def fit_prompt(provider: InferenceProvider, model: Model, settings: Settings, history: list[Message],
                      prefix: list[PromptMessage], tools: tuple[Tool, ...], extra: int,
-                     minimum_output: int, *, continuation: bool = False) -> PromptBudget:
+                     minimum_output: int, *, continuation: bool = False, web=None) -> PromptBudget:
     window = settings.context_window or model.context
     if model.context and window and window > model.context:
         raise AppError(f"The provider reports a maximum context of {model.context:,} tokens.", 422)
@@ -86,15 +89,19 @@ async def fit_prompt(provider: InferenceProvider, model: Model, settings: Settin
     specs = tuple(tool.spec() for tool in tools)
 
     counts = {}
-    async def measure(retained: list[Message]) -> tuple[list[PromptMessage], int, int]:
-        messages = [*prefix, *(PromptMessage(role=item.role, content=item.content) for item in retained)]
+    native = model.capabilities.tool_transport == "responses"
+
+    async def measure(retained: list[Message], records=None) -> tuple[list, int, int]:
+        messages = assemble(prefix, retained, records or {}, web, native)
+        # The engine counts text. Pictures have a known upper size.
+        pictures = sum(IMAGE_TOKENS(image) for item in retained for image in item.images)
         count = (await provider.count_with_tools(messages, settings, specs) if specs else
                  await provider.count_prompt(messages, settings))
         counts[id(messages)] = count is not None
         if count is None:
             schema_bytes = sum(len(compact([tool.name, tool.description, tool.parameters]).encode()) for tool in specs)
-            return messages, estimate_tokens(messages) + schema_bytes, 64 + extra
-        return messages, count, (64 if tools else 24) + extra
+            return messages, estimate_tokens(messages) + schema_bytes + pictures, 64 + extra
+        return messages, count + pictures, (64 if tools else 24) + extra
 
     messages, count, margin = await measure(history)
     original_count = count
@@ -151,6 +158,20 @@ async def fit_prompt(provider: InferenceProvider, model: Model, settings: Settin
                        "Increase the context limit, shorten the request, or start a new conversation.", 422)
     if continuation and window - count - margin < min(128, settings.max_tokens):
         raise AppError("Too little context remains for a continuation. Increase the server context or enable recent history in settings.", 422)
+    if web is not None and any(item.tool_runs for item in retained):
+        # Earlier tool results use spare room only. The answer and any new search keep theirs.
+        answer = min(settings.max_tokens, window // 4)
+        spare = window - count - margin - answer
+        room = spare * 3 // 5
+        for _ in range(3):
+            records = choose(retained, web, min(room, 48000))
+            if not records:
+                break
+            candidate, n, padding = await measure(retained, records)
+            if window - n - padding >= answer + spare // 4:
+                messages, count, margin = candidate, n, padding
+                break
+            room //= 3
     return PromptBudget(messages, retained, omitted, count, margin, window, max(0, original_count - count), excerpted, recap, counts[id(messages)])
 
 

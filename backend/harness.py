@@ -3,26 +3,35 @@ import json
 import logging
 from uuid import uuid4
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 
-from .agent import run_agent
-from .persona import compose, core_prompt, included
+from .agent import announces, run_agent
+from .persona import CALCULATING, THINKING, WEB_GUIDANCE, WEB_OFF, compose, core_prompt, included, today_line
 from .planning import task_steps
-from .budget import allocate_reasoning, fit_prompt
+from .budget import estimate_tokens, allocate_reasoning, fit_prompt
 from .contracts import (
-    AppError, ContextReport, Generate, GenerationEvent, InferenceRound, Message, Metric, Metrics, Model,
-    PolicyReport, PromptMessage, ProviderConfig, Settings, VerificationReport,
+    AnswerCheck, AppError, ContextReport, Generate, GenerationEvent, InferenceRound, Message, Metric, Metrics, Model,
+    PolicyReport, ProgressNote, PromptMessage, ProviderConfig, Settings, VerificationReport,
 )
 from .providers import InferenceProvider, ProviderEvent
+from .images import load as load_images
 from .optimization import OPTIMIZATION_REVISION, classify, optimize
-from .knowledge import load, retrieve
+from . import documents as documents_module, memory
+from .knowledge import load, retrieve, with_tables
 from .store import Store
-from .tool_registry import LocalRequest, Tool, ToolContext, ToolRegistry, execute, record_for
-from .tool_routing import DISPLAY_NOTICE, GUI_TARGET, excludes_execution, programming_request, screen_program, select_tools, WANTS_CHECK
+from .tool_registry import WEB_PERMISSIONS, LocalRequest, Tool, ToolContext, ToolRegistry, execute, record_for
+from .tool_routing import BASICS, DISPLAY_NOTICE, GUI_TARGET, excludes_execution, programming_request, screen_program, select_tools, WANTS_CHECK
 from .tools import REGISTRY
+from .memory import ordered
+from .recall import web_memory
+from .web_tools import SEARCH as WEB_SEARCH, WebTurn, cite
+from . import checks
+from .reasoning import LoopGuard, answer_now, go_on, light, stuck
 
 APPROVAL_SECONDS = 90
+LIGHT_THINKING = 640
+RETRY_SECONDS = 0.6
 
 
 log = logging.getLogger("uvicorn.error.workbench")
@@ -64,6 +73,12 @@ class Prepared:
     check_notice: str | None = None
     native_reasoning: bool = True
     can_use_instant: bool = True
+    # Sources from the whole chat, numbered as the model sees them.
+    web: WebTurn = field(default_factory=WebTurn)
+    # Thinking allowed in one request for a short everyday question. None means the usual limits.
+    light: int | None = None
+    # A tool that the message asks for in so many words. It runs before anything else.
+    first_tool: str | None = None
 
 
 def local_plan(current: Message, settings: Settings, request: LocalRequest) -> Prepared:
@@ -106,6 +121,7 @@ def combine_rounds(rounds: list[Metrics]) -> Metrics:
 async def prepare(
     provider: InferenceProvider, model: Model, history: list[Message], settings: Settings,
     local_request: LocalRequest | None = None, *, continuation: bool = False, resuming: bool = False, sources: bool = False, reference: str = "",
+    memories: str = "", files: tuple[str, ...] = (),
     registry: ToolRegistry = REGISTRY, explicit_tools: tuple[str, ...] = (), trusted_tests: str | None = None,
 ) -> Prepared:
     for name in ("top_k", "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "seed"):
@@ -116,6 +132,13 @@ async def prepare(
     if settings.reasoning_budget_tokens is not None and not model.capabilities.reasoning_budget:
         raise AppError("This model does not declare support for a native thinking budget.", 422)
 
+    settings = settings.sized_for(settings.context_window or model.context)
+    if any(message.images for message in history) and not model.capabilities.images:
+        if history[-1].images:
+            raise AppError("This model cannot see images yet. Add image support in the message box, or remove the image.", 422)
+        # Earlier pictures must not block a text question after the model changes.
+        history = [message.model_copy(update={"images": (), "content": message.content + "\n[An image was attached here. It is not visible to you.]"})
+                   if message.images else message for message in history]
     users = [message.content for message in history if message.role == "user"]
     current = users[-1] if users else ""
     optimization = optimize(settings, model.capabilities, current, is_followup=len(users) > 1,
@@ -127,13 +150,15 @@ async def prepare(
         model.capabilities.native_tools and model.capabilities.reasoning_budget and tuned.max_tokens >= 128,
         registry=registry, independent_tests=bool(trusted_tests and settings.auto_verify),
         previous=users[-2] if len(users) > 1 else "", allow_answer_check=not continuation,
+        basics=tuned.max_tokens >= 2048 and (settings.context_window or model.context or 0) >= 8192,
+        files=files,
     ) if not local_request else None
     tools = selection.offered if selection else ()
     answer_tool = selection.answer_tool if selection else None
     if answer_tool:
         tools = ()
     # A capability listing is not a request to create files.
-    planned_tools = {t.name for t in tools if t.name != "workspace" or selection.workspace_requested}
+    planned_tools = {t.name for t in tools if t.name not in BASICS and t.name != "workspace" or selection.workspace_requested}
     steps = task_steps(current, planned_tools, resuming=resuming, answer_check=bool(answer_tool),
                        tests=bool(trusted_tests), sources=sources) if settings.verification=="local" else []
     system = settings.system_prompt.strip()
@@ -183,11 +208,22 @@ async def prepare(
         system+="\nThe local checker uses standard library Python in WebAssembly. Flat relative text filenames via open or pathlib only. TemporaryDirectory supports basic text files. No host directories, native packages, subprocesses, network or GUI. These are limits on local checks, not on the requested deliverable. Preserve requested GUI, OS and library requirements. For terminal scripts, handle EOF cleanly."
     if steps and not answer_tool:
         system+="\nTask plan. "+" → ".join(step.label for step in steps)+". Follow the user's constraints. Distinguish unmet requirements."
-    if settings.verification=="local" and tools:
+    web = any(tool.permission in WEB_PERMISSIONS for tool in tools)
+    if web:
+        system = "\n\n".join(part for part in (system, "" if included(settings, model.context) else today_line(), WEB_GUIDANCE) if part)
+    elif (selection and "web_search" in selection.unavailable) or (
+            "web_search" in registry.tools and included(settings, model.context) and WEB_SEARCH.hint.search(current)):
+        system = "\n\n".join(part for part in (system, WEB_OFF) if part)
+    if settings.verification=="local" and any(tool.permission not in WEB_PERMISSIONS and tool.name not in ("request_tools", *BASICS) for tool in tools):
         system+="\nA successful calculation is execution only. Report the result directly. Never call it verified or tested without independent passing checks."
         if steps:
             system+="\nTrack the deliverable and acceptance criteria. Discover missing capabilities via request_tools. Execution can require operator approval. Stop on denial. Use real results to verify each change and report unmet requirements."
-    if tools:
+    names = {tool.name for tool in tools}
+    if included(settings, model.context) and tuned.reasoning != "instant" and not answer_tool:
+        system += "\n\n" + THINKING
+    if "calculate" in names:
+        system += "\n\n" + CALCULATING
+    if any(tool.permission not in WEB_PERMISSIONS and tool.name not in ("request_tools", *BASICS) for tool in tools):
         system = "\n\n".join(part for part in (system, TOOL_GUIDANCE) if part)
     if "workspace" in planned_tools:
         system+="\nUse workspace for project files. "
@@ -201,20 +237,21 @@ async def prepare(
         )
     selected = [message for message in history if message.role == "user" or
                 (message.status == "complete" and message.content)]
-    if reference:
-        selected[-1] = selected[-1].model_copy(update={"content": reference + "\n\nUser request:\n" + current})
+    if reference or memories:
+        selected[-1] = selected[-1].model_copy(update={"content": "\n\n".join(filter(None, (reference, memories, "User request:\n" + current)))})
     prefix = [PromptMessage(role="system", content=system)] if system else []
     selected_settings = tuned.model_copy(update={"model": model.id})
     extra = registry.tools[local_request.call.name].limits.result_bytes + 128 if local_request else 0
     complex_task = optimization.route in {"structured_reasoning", "constrained_optimization", "complex_code", "research"}
     budget = await fit_prompt(provider, model, selected_settings, selected, prefix, tools, extra,
                               min(tuned.max_tokens, max(1024 if complex_task else 512, settings.answer_reserve or 0)),
-                              continuation=continuation)
+                              continuation=continuation, web=(memory := web_memory(history)))
     max_tokens = min(tuned.max_tokens, budget.available)
     if tools and max_tokens < 128:
         raise AppError("Local verification needs at least 128 available output tokens. "
                        "Increase the output limit, free context, or turn verification off.", 422)
-    constrained = max_tokens < tuned.max_tokens
+    window = budget.window
+    constrained = max_tokens < (tuned.max_tokens if settings.output == "fixed" else min(tuned.max_tokens, window // 4))
     thinking_limit, answer_reserve, transition, notes = allocate_reasoning(
         tuned, model, max_tokens, constrained=constrained, complex_task=complex_task,
     )
@@ -222,7 +259,7 @@ async def prepare(
         notes.append("The local sandbox checks the completed Python answer. A correction can use the remaining budget.")
     if constrained:
         notes.insert(0, "Output limit reduced by the available context.")
-    elif max_tokens < settings.max_tokens:
+    elif max_tokens < settings.max_tokens and settings.output == "fixed":
         notes.insert(0, "Output limit reduced by the inference profile.")
     notes.insert(0,"Provider tokenizer · alternate template estimate" if budget.counted else "Conservative UTF-8 estimate · tokenizer unavailable")
     if budget.recap:
@@ -261,13 +298,24 @@ async def prepare(
             unavailable_tools=selection.unavailable if selection else {},
         ),
     )
+    # Everyday questions seldom gain from long thinking. A chosen budget, "xhigh" or the deep profile is left alone.
+    brief = LIGHT_THINKING if (
+        light(current) and not reference and not history[-1].images and settings.reasoning_budget_tokens is None and
+        settings.agent.reasoning_tokens is None and settings.reasoning != "xhigh" and settings.optimization != "deep" and
+        model.capabilities.reasoning_budget and effective_settings.reasoning != "instant" and max_tokens >= 2048
+    ) else None
+    if brief:
+        notes.append("Short everyday request. Thinking is kept brief.")
+        if not tools and not answer_tool:
+            effective_settings = effective_settings.model_copy(update={"reasoning_budget_tokens": min(brief, thinking_limit or brief)})
     required_tool = next((tool.name for tool in tools if tool.accepts_attached_tests), None) if (
         model.capabilities.named_tool_choice and trusted_tests and settings.auto_verify
     ) else None
     return Prepared(
         budget.messages, context, effective_settings, tools, local_request, trusted_tests, required_tool,
         answer_tool, selection.check_notice if selection else None,
-        model.capabilities.reasoning_budget, "instant" in model.capabilities.reasoning,
+        model.capabilities.reasoning_budget, "instant" in model.capabilities.reasoning, memory, brief,
+        "remember" if model.capabilities.named_tool_choice and ordered(current) and any(tool.name == "remember" for tool in tools) else None,
     )
 
 
@@ -282,6 +330,8 @@ class Job:
     entered: bool = False
     cancel_requested: bool = False
     documents: tuple = ()
+    memories: list = field(default_factory=list)
+    project: str | None = None
     pending: tuple | None = None
     resume: tuple | None = None
     ask_execution: bool = False
@@ -301,6 +351,8 @@ class Harness:
         self.job: Job | None = None
         self.preflighting = False
         self.maintenance = False
+        # Maintenance that only names a chat.
+        self.naming = False
 
     @property
     def busy(self):
@@ -325,11 +377,31 @@ class Harness:
             instructions, documents, denied = load(self.store, conversation_id, policy=True)
             if not action.include_sources or "documents" in denied:
                 documents = []
-            reference, citations = await asyncio.to_thread(retrieve, documents, current.content) if documents else ("", [])
+            # A continuation or a short follow-up is about what was asked before it.
+            asked = [item.content for item in history if item.role == "user"]
+            if action.mode == "continue" or len(current.content) < 60:
+                topic = "\n".join(asked[-2:])
+            else:
+                topic = current.content
+            sent = next((item for item in reversed(history) if item.role == "user" and (action.mode != "continue" or item is not current)), current)
+            room = int(min(60000, (settings.context_window or 32768) * .35 * 3.3))
+            reading = documents_module.Reading()
+            if documents:
+                documents = await asyncio.to_thread(with_tables, self.store, documents)
+                reading = await asyncio.to_thread(documents_module.read, documents, topic, room, {file.id for file in sent.files})
+            notes = [item for item in documents if item["kind"] == "memory"]
+            reference, citations = await asyncio.to_thread(retrieve, notes, topic) if notes else ("", [])
+            reference = "\n\n".join(filter(None, (reading.text, reference)))
+            citations = [*reading.citations, *citations]
+            with self.store.connection() as db:
+                project = memory.scope(db, conversation_id)
+            remembered = await asyncio.to_thread(memory.relevant, self.store, project, topic) if settings.memory != "off" and settings.verification != "off" else []
             original = settings
             permissions = tuple(p for p in settings.tool_permissions if p != "documents" and p not in denied)
             if documents:
                 permissions += ("documents",)
+            if settings.memory != "off":
+                permissions += ("memory",)
             combined = "\n\n".join(x for x in (settings.system_prompt, instructions) if x)
             settings = settings.model_copy(update={"tool_permissions": permissions, "system_prompt": combined})
             tests = action.verification_tests or current.verification_tests
@@ -368,9 +440,12 @@ class Harness:
                     raise AppError("The selected model is unavailable. Choose an available model in settings.", 422)
                 plan = await prepare(provider, model or models[0], history, settings, request,
                                      continuation=action.mode == "continue", reference=reference, registry=self.registry,
-                                     explicit_tools=explicit, trusted_tests=tests, resuming=bool(resume), sources=bool(citations))
+                                     explicit_tools=explicit, trusted_tests=tests, resuming=bool(resume), sources=bool(citations), memories=memory.block(remembered),
+                                     files=(("search_documents", "read_document") if reading.partial else ()) + (("query_table",) if reading.tables else ()))
             if resume and not any(t.name=="workspace" for t in plan.tools):
                 raise AppError("Workspace tools unavailable. Check the isolation installation and provider.",409)
+            if pictures := [image.id for item in plan.messages for image in getattr(item, "images", ())]:
+                provider.pictures = await asyncio.to_thread(load_images, self.store, pictures)
             if await disconnected():
                 raise AppError("The client disconnected during preparation.", 409)
             if plan.messages:
@@ -384,10 +459,12 @@ class Harness:
                 plan.context.budget_notes.append("Reference excerpts: " + ", ".join(citations))
             selected_settings = original.model_copy(update={"model": plan.settings.model})
             assistant = self.store.begin(conversation_id, history, plan.context, selected_settings, provider_config)
+            assistant.readings = reading.notes
             assistant.metrics["preparation_ms"] = Metric(value=round((monotonic() - started) * 1000, 1), source="app")
             job = Job(conversation_id, assistant, [*history, assistant.model_copy(deep=True)], asyncio.Queue(), plan)
             job.resume = resume
             job.documents = tuple(documents)
+            job.memories, job.project = remembered, project
             job.ask_execution = action.ask_execution and not action.allow_execution
             policy = plan.context.policy
             saved = self.store.settings()
@@ -400,7 +477,8 @@ class Harness:
                 elif not tool.permitted(settings):
                     state += " · no turn grant" if tool.permitted(saved) else " · disabled or out of scope"
                 else:
-                    ask = (job.ask_execution and tool.permission == "sandbox_python") or tool.permission in ("mcp","web_read","web_search")
+                    ask = (job.ask_execution and tool.permission == "sandbox_python") or tool.permission == "mcp" or (
+                        tool.permission in WEB_PERMISSIONS and settings.web_approval == "ask")
                     state += " · enabled · " + ("asks before use" if ask else "authorized")
                     if tool.name in policy.unavailable_tools:
                         state += " · unavailable"
@@ -430,6 +508,10 @@ class Harness:
         workspace=Workspace(self.store,message.id,objective,plan.trusted_tests,plan.settings)
         context.state["workspace"]=workspace
         context.state["documents"] = job.documents
+        context.state.update(store=self.store, project=job.project, chat=job.conversation_id, message=message.id, memories=list(job.memories))
+        # Pages from earlier replies and links the person sent may be opened again.
+        context.state["web"] = plan.web
+        approving = asyncio.Lock()
         verification_ms = 0.0
         tool_verification_ms = 0.0
         recorded_attempt = 0
@@ -482,6 +564,11 @@ class Harness:
             emit("metrics_update", metrics=message.metrics.copy())
 
         async def approve(run):
+            # Pages can load side by side, but a person answers one question at a time.
+            async with approving:
+                return await ask(run)
+
+        async def ask(run):
             if job.cancel_requested or job.pending or run.inputs is None:
                 return False
             key, decision = uuid4(), asyncio.get_running_loop().create_future()
@@ -526,8 +613,12 @@ class Harness:
             emit("answer_reset")
             emit("answer_delta", text=answer)
 
-        async def run_round(iterator, round_settings, *, tool_choice=None, replace_answer=False, auxiliary=False):
+        opening = message.content
+
+        async def run_round(iterator, round_settings, *, tool_choice=None, replace_answer=False, auxiliary=False, join=False):
             nonlocal checkpoint
+            guard = None if auxiliary or round_settings.reasoning == "instant" else LoopGuard()
+            before, thought = len(message.content), len(message.reasoning)
             metrics: Metrics = {}
             terminal = None
             params = provider.generation_parameters(round_settings)
@@ -546,7 +637,9 @@ class Harness:
             round_started = monotonic()
             first_visible = None
             answer_parts = []
-            separate_answer = bool(message.content)
+            separate_answer = bool(message.content) and not join
+            # A line such as "I'll search for that" gives way to the text that follows it.
+            passing = bool(samples) and announces(message.content[len(opening):])
             try:
                 async with aclosing(iterator) as stream:
                     async for event in stream:
@@ -564,13 +657,43 @@ class Harness:
                                 if replace_answer:
                                     # Keep the last usable draft visible until edits are complete.
                                     continue
+                                if passing and (event.text or "").strip():
+                                    passing = False
+                                    separate_answer = bool(opening)
+                                    message.content = opening
+                                    emit("answer_reset")
+                                    if opening:
+                                        emit("answer_delta", text=opening)
                                 text = ("\n\n" if separate_answer else "") + (event.text or "")
                                 separate_answer = False
                                 message.content += text
                                 emit("answer_delta", text=text)
+                                if (cut := stuck(message.content[before:], request)) is not None:
+                                    # The model repeats itself without end. A long answer before that point is kept and continued.
+                                    kept = message.content[before:before + cut].rstrip()
+                                    partial = len(kept) >= 600 and not auxiliary
+                                    message.content = message.content[:before] + (kept if partial else "")
+                                    emit("answer_reset")
+                                    if message.content:
+                                        emit("answer_delta", text=message.content)
+                                    answer_parts.clear()
+                                    if partial:
+                                        answer_parts.append(kept)
+                                    context.state["repeated"] = not partial
+                                    terminal = ProviderEvent("finished", finish_reason="length" if partial else "stalled")
+                                    metrics["output_tokens"] = Metric(value=max(1, len(message.content) // 4), source="estimate")
+                                    record.metrics = metrics
+                                    break
                             elif event.type == "reasoning":
                                 message.reasoning += event.text or ""
                                 emit("reasoning_delta", text=event.text)
+                                if guard and guard.feed(event.text or ""):
+                                    # Closing the stream stops the engine. The caller asks for the answer from the notes.
+                                    terminal = ProviderEvent("finished", finish_reason="stalled")
+                                    metrics["output_tokens"] = metrics["reasoning_tokens"] = Metric(
+                                        value=max(1, (len(message.reasoning) - thought) // 4), source="estimate")
+                                    record.metrics = metrics
+                                    break
                             else:
                                 message.metrics.setdefault("first_tool_request_ms", latency())
                         elif event.type == "metrics":
@@ -583,7 +706,12 @@ class Harness:
                         if monotonic() - checkpoint >= 0.75:
                             self.store.save_message(job.conversation_id, message)
                             checkpoint = monotonic()
+            except AppError as error:
+                # A caller may try again only while the reader has seen nothing of this round.
+                error.unseen = not answer_parts
+                raise
             finally:
+                context.state["round_reasoning"] = message.reasoning[thought:]
                 timing = "specialist_ms" if auxiliary else "primary_ms"
                 prior_round = message.metrics.get(timing)
                 message.metrics[timing] = Metric(value=round((monotonic()-round_started)*1000+(prior_round.value if prior_round else 0),2),source="app")
@@ -599,12 +727,115 @@ class Harness:
                 value=sum("input_tokens" in sample and "output_tokens" in sample for sample in samples),
                 source="app",
             )
+            said = message.content[before:].strip() if len(message.content) > before else ""
+            if terminal.replay and said and len(said) <= 400 and "```" not in said and not replace_answer:
+                # A line written before using tools tells the reader what is going on. It is not part of the answer.
+                message.updates.append(ProgressNote(text=said, tools=len(message.tool_runs)))
+                message.content = message.content[:before]
+                emit("answer_reset")
+                if message.content:
+                    emit("answer_delta", text=message.content)
+                emit("progress", updates=[note.model_copy() for note in message.updates])
             if first_visible and not terminal.replay and terminal.finish_reason != "unexpected_tool_call":
                 message.metrics.setdefault("first_meaningful_ms", first_visible)
             if metrics or tool_choice:
                 emit("metrics_update", metrics=message.metrics.copy())
             return terminal, metrics, "".join(answer_parts)
 
+        async def request_again(extra, limit, thinking=None, alone=False, **options):
+            """One more request, on top of the same transcript or on its own."""
+            items, specs = ([], ()) if alone else context.state.get("transcript") or (plan.messages, ())
+            items = [*items, *extra]
+            counted = await (provider.count_with_tools(items, plan.settings, specs) if specs else provider.count_prompt(items, plan.settings))
+            room = (plan.context.context_window or 0) - (counted if counted is not None else estimate_tokens(items)) - 96
+            if room < 256:
+                return None
+            limit = min(limit, room)
+            budget = min(thinking, limit // 2) if thinking and plan.native_reasoning else None
+            chosen = plan.settings.model_copy(update={
+                "max_tokens": limit, "reasoning_budget_tokens": budget,
+                "reasoning": plan.settings.reasoning if budget or not plan.can_use_instant else "instant"})
+            stream = (provider.stream_with_tools(items, chosen, specs, allow_calls=False) if specs else provider.stream(items, chosen))
+            return await run_round(stream, chosen, tool_choice="none" if specs else None, **options)
+
+        async def plain():
+            """A request without tools. A dropped connection or circular thinking gets one fresh start."""
+            try:
+                terminal, _, answer = await run_round(provider.stream(plan.messages, plan.settings), plan.settings)
+            except AppError as error:
+                if not getattr(error, "transient", False) or not getattr(error, "unseen", False):
+                    raise
+                await asyncio.sleep(RETRY_SECONDS)
+                terminal, _, answer = await run_round(provider.stream(plan.messages, plan.settings), plan.settings)
+            spent = terminal.finish_reason == "length" and not answer.strip() and plan.settings.output == "auto"
+            if (terminal.finish_reason == "stalled" or spent) and plan.can_use_instant:
+                note = go_on(False) if context.state.pop("repeated", False) else answer_now(context.state["round_reasoning"])
+                again = await request_again([PromptMessage(role="user", content=note)], plan.settings.max_tokens)
+                terminal = again[0] if again else ProviderEvent("finished", finish_reason="length")
+            return terminal
+
+        async def finish_answer(terminal):
+            """Complete an answer that was cut off, then check it against its own numbers and sources."""
+            if context.checked_answer or plan.answer_tool or plan.local_request or finished:
+                return terminal
+            for _ in range(2):
+                if terminal.finish_reason != "length" or not message.content.strip() or plan.settings.output != "auto" or not plan.can_use_instant:
+                    break
+                again = await request_again([
+                    PromptMessage(role="assistant", content=message.content[len(opening):]),
+                    PromptMessage(role="user", content="Your answer was cut off. Continue from the exact character where it stopped. "
+                                                       "Do not repeat anything and do not comment on the interruption.")], plan.settings.max_tokens, join=True)
+                if again is None or not again[2].strip():
+                    break
+                terminal = again[0]
+            if terminal.finish_reason != "stop" or plan.settings.verification == "off" or not plan.settings.auto_verify:
+                return terminal
+            answer = message.content[len(opening):]
+            known = "\n".join(item.content for item in job.visible_messages[:-1])
+            before = await asyncio.to_thread(checks.review, answer, request, message.tool_runs, known)
+            after = before
+            if before.findings:
+                message.checks = summary(before, before, False)
+                emit("checks_update", checks=message.checks)
+                try:
+                    # The findings carry the numbers and source facts they rely on, so the pages need not be read again.
+                    again = await request_again([PromptMessage(role="system", content=checks.EDITOR),
+                                                 PromptMessage(role="user", content=request[:8000]), PromptMessage(role="assistant", content=answer),
+                                                 PromptMessage(role="user", content=checks.instructions(before.findings))],
+                                                1600, thinking=600, alone=True, replace_answer=True)
+                except AppError as error:
+                    # The answer is complete. A failed second look must not take it away.
+                    log.warning(json.dumps({"event": "check_failed", "generation_id": message.id, "status": error.status}))
+                    again = None
+                fixed = checks.corrected(answer, again[2]) if again else None
+                if fixed:
+                    second = await asyncio.to_thread(checks.review, fixed, request, message.tool_runs, known)
+                    if len(second.findings) <= len(before.findings):
+                        after = second
+                        message.content = opening + fixed
+                        emit("answer_reset")
+                        emit("answer_delta", text=message.content)
+            message.checks = summary(before, after, after is not before)
+            if message.checks:
+                emit("checks_update", checks=message.checks)
+            return terminal
+
+        def summary(before, after, changed):
+            kinds = {found.kind for found in before.findings}
+            left = {found.kind for found in after.findings}
+            return [AnswerCheck(kind=kind, count=count, detail="; ".join(f.detail for f in before.findings if f.kind == kind)[:600],
+                                status="passed" if kind not in kinds else "corrected" if changed and kind not in left else "open")
+                    for kind, count in before.ran.items()]
+
+        def retract():
+            """Take back text that turned out to be untrue. The next round replaces it."""
+            message.content = opening
+            emit("answer_reset")
+            if opening:
+                emit("answer_delta", text=opening)
+
+        context.state["retract"] = retract
+        finished = False
         try:
             if job.cancel_requested:
                 raise asyncio.CancelledError
@@ -642,8 +873,9 @@ class Harness:
                         provider, plan.messages, plan.settings, plan.context, plan.tools, self.registry,
                         context, run_round, publish, required_tool=plan.required_tool, answer_tool=plan.answer_tool,
                         native_reasoning=plan.native_reasoning, can_use_instant=plan.can_use_instant,
-                        repair_started=repair_started, replace_draft=replace_draft,
+                        repair_started=repair_started, replace_draft=replace_draft, light=plan.light, first_tool=plan.first_tool,
                     )
+                    terminal = await finish_answer(terminal)
                     if context.verify_answer and not context.checked_answer and not plan.answer_tool:
                         await context.verify_answer(message.content)
                     publish_verification()
@@ -656,24 +888,32 @@ class Harness:
                                 candidate_sha256="", detail="Final synthesis was unavailable. Returning the last implementation.",
                             )
                             publish_verification()
+                    if message.content and context.state["web"].links:
+                        message.content = cite(message.content, context.state["web"], any(run.name in ("web_search", "read_page") for run in message.tool_runs))
+                    if context.state.get("memories") and memory.LABEL.search(message.content):
+                        # The labels only mean something to the model.
+                        message.content = memory.LABEL.sub("", message.content)
                     if context.checked_answer:
                         message.content = context.checked_answer
                         message.metrics.setdefault("first_answer_ms", latency())
                         message.metrics["first_meaningful_ms"] = latency()
                         terminal = ProviderEvent("finished", finish_reason="stop")
+                    finished = True
                 else:
-                    terminal, _, _ = await run_round(provider.stream(plan.messages, plan.settings), plan.settings)
+                    terminal = await plain()
+                terminal = await finish_answer(terminal)
                 if terminal.finish_reason == "unexpected_tool_call":
                     raise AppError("The model requested an unavailable tool. The request was not executed.", 502)
-                message.finish_reason = terminal.finish_reason
+                message.finish_reason = "length" if terminal.finish_reason == "stalled" else terminal.finish_reason
             finalizing = monotonic()
             message.metrics["total_ms"] = Metric(value=round((monotonic() - started) * 1000, 1), source="app")
             if not (plan.local_request and plan.context.policy.tool_mode == "direct"):
                 try:
                     async with asyncio.timeout(0.35):
                         message.metrics.update(await provider.hardware_sample())
-                except (AppError, TimeoutError):
-                    pass
+                except Exception as error:
+                    # The answer is complete. A failed reading of the graphics card must not turn it into an error.
+                    log.warning(json.dumps({"event": "hardware_sample_failed", "error_type": type(error).__name__}))
             message.metrics["finalization_ms"] = Metric(value=round((monotonic()-finalizing)*1000,2),source="app")
             message.status = "complete"
             outcome = "generation_finished"
