@@ -4,60 +4,66 @@
 
 # Core
 
-**A native Windows workspace for local AI**
+**Local AI for Windows that answers questions and works on your code**
 
-Talk to a local model in Thread. Let it work in your folders in Core.
+Runs with a model on your own PC. No account and no cloud model.
 
-[Download Core Alpha 7](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.7/Core-Setup-0.1.0-alpha.7-x64.exe) · [Setup guide](docs/SETUP.md) · [Benchmarks](docs/BENCHMARKS.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
+[Download Alpha 7](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.7/Core-Setup-0.1.0-alpha.7-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
 
 </div>
 
-![Core in dark mode with the chat composer, projects and local tasks](docs/images/home.png)
+![Core fixing a bug: a plan, a failing test, the edited lines and the tests running again](docs/images/core-run.png)
 
-> **Alpha · Windows x64**  
-> This build is unsigned. Back up your profile before upgrading. The installer includes the app, its local service and an isolated Python worker. Inference requires a separate local model server. No weights are included.
+> **Early alpha for Windows x64.** The build is unsigned, so Windows may show a warning. You need your own local model server. Core does not include a model. Back up your profile before you upgrade.
 
-## Try it
+## Two spaces
 
-1. Download the [setup executable and checksums](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.7). Run the installer under your normal Windows account.
-2. Start your trusted local server. Open **Core → Settings → Models** and confirm the endpoint. The default is `http://127.0.0.1:8080/v1`.
-3. Open a new chat with **Ctrl+N**. Attach a short document with **Ctrl+O**, then ask Core to identify open questions and quote the relevant lines.
-
-Core then offers to keep itself up to date. It downloads new versions from GitHub in the background, and you choose when to restart. [How updates work](docs/SETUP.md#updates)
-
-## Review the work
-
-| Inspect a source | Review a change |
+| **Thread** answers | **Core** does the work |
 | --- | --- |
-| ![Search inside a document](docs/images/reader.png) | ![Compare a candidate function to the last passing version](docs/images/changes.png) |
-| Open an attachment and search within its text. | Compare files, review checks and export a workspace. |
+| ![Thread with an empty message box](docs/images/home.png) | ![A finished Core task with its changed files, Undo and test result](docs/images/core-done.png) |
+| Ask questions, read documents, search the web and calculate. Thread never changes your files. | Choose a folder and describe a task. Core reads the project, edits files, runs commands and tests the result. |
 
-**Projects and tasks.** Keep related conversations together and schedule work while Core is running. **Ctrl+K** opens commands. **Ctrl+.** opens context controls.
+## What Core can do in a folder
 
-**Core.** Choose a folder and describe a task. Core reads the project, edits files, runs commands and shows every step in a timeline. Each reply says what was tested. Ask Core to double-check, and it reads its changes a second time. You choose what it may do without asking, and can undo its file changes, including those made by its commands. It needs Qwen 4 with PolyStrata.
+- **Show every step.** A timeline lists the files it read, the lines it changed and each command with its output.
+- **Ask first.** Choose Read only, Ask first, Edit files or Full access. By default, Core edits files in the folder and asks before it runs a command.
+- **Undo.** Each reply lists its changed files. Undo puts them back, including most files changed by a command. [What Undo leaves out](CHANGELOG.md#known-limits)
+- **Say what was tested.** A line under the reply tells you if tests passed, if the code only ran, or if nothing was checked. Ask for a double check and Core reads its changes a second time.
 
-**Web search.** Thread and Core search the web and read pages when a question needs it, with sources linked in the reply. It is built in and needs no account. Turn it off in Settings → Agents & tools. [What it sends](SECURITY.md)
+Commands run with your Windows account and are not isolated. Read them before you allow them. The Core space needs Qwen 4 with PolyStrata.
 
-**Files and images.** Drop PDF, Word, Excel, PowerPoint, text, code and pictures into the message box. Short files go to the model whole. From long ones Core picks the parts that fit your question, and the reply says how much it read.
+## What Thread can do
 
-**Dictation.** Press **Ctrl+D** and speak. Speech recognition runs on your processor after one 0.5 GB download, and nothing you say leaves the PC.
+- **Files and images.** Drop in PDF, Word, Excel, PowerPoint, text, code or pictures. The reply says how much of a long file it read.
+- **Web search.** Answers link their sources. It needs no account, and you can turn it off. [What it sends](SECURITY.md)
+- **Dictation.** Press **Ctrl+D** and speak. Your voice stays on the PC.
+- **Memory.** Core can remember facts between chats. You can see, change, export or delete them.
+- **Code checks.** Python runs in an isolated worker, and [the test result](docs/images/verified.png) is shown apart from what the model says.
 
-**Memory.** Core can remember facts and preferences between chats. You can see, change, export or delete them, or turn memory off.
+![An answer about an attached report that names the page and says how many pages were read](docs/images/files.png)
 
-**Code checks.** Run Python in the bundled WebAssembly worker. Review the recorded test result separately from the model’s explanation. [See the check view](docs/images/verified.png).
+Core also has projects, scheduled tasks and a Performance Lab for testing your own model setup. **Ctrl+K** opens all commands.
 
-**Performance Lab.** Run temporary provider, agent and retrieval trials. Inspect latency and token counts, then export results locally. The UI images above come from the native renderer with synthetic examples.
+## Get started
 
-## Performance on one RX 9070 XT
+1. Download the [installer and its checksum](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.7) and run it under your normal Windows account.
+2. Start your model server. In **Settings → Models**, check the address. The default is `http://127.0.0.1:8080/v1`.
+3. Press **Ctrl+1** for Thread or **Ctrl+2** for Core.
 
-![Decode and prefill medians for three local engine profiles](docs/images/throughput.svg)
+Thread also works with other OpenAI-compatible servers on your PC. Image support (0.9 GB) and dictation (0.5 GB) are optional downloads. Core can keep itself up to date if you turn that on. [More about setup](docs/SETUP.md)
 
-The everyday Swift profile measured **100.8 tokens/s** in short chat and **109.8 tokens/s** on agent follow-ups. These are engine measurements on one machine. The [benchmark notes](docs/BENCHMARKS.md) separate the 16-configuration sweep from tests run through Core itself.
+## Speed on one RX 9070 XT
 
-## Before sharing data
+![Median reading and writing speeds for three local engine profiles](docs/images/throughput.svg)
 
-Core uses a local SQLite profile. Chat history and backups are plaintext. A provider listening on localhost may still forward requests. Only use providers you trust. [Data and privacy](SECURITY.md)
+The everyday profile wrote **100.8 tokens/s** in short chats and **109.8 tokens/s** in agent follow-ups. These numbers measure the engine on one PC, not the quality of the answers. [How they were measured](docs/BENCHMARKS.md)
 
-## Development
+## Your data
 
-The desktop uses Rust and Iced. A private Python service handles conversations, providers and tools. See the [architecture](docs/ARCHITECTURE.md), [Windows build guide](docs/BUILD.md), [alpha release notes](CHANGELOG.md) and [known limitations](docs/SETUP.md#alpha-limits).
+Chats, memories and backups are stored on your PC as plain text, without encryption. Web search, update checks and optional downloads use the internet. A model server on your PC can still forward what it receives, so use one you trust. [Data and privacy](SECURITY.md)
+
+## Build it yourself
+
+The desktop app is written in Rust with Iced. A local Python service handles chats, models and tools. See the [build guide](docs/BUILD.md), [architecture](docs/ARCHITECTURE.md) and [known limits](docs/SETUP.md#alpha-limits).
+
+<sub>The screenshots are drawn by the Alpha 7 app itself with made-up examples.</sub>
