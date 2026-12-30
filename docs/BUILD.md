@@ -33,3 +33,5 @@ To rehearse an update, build two versions with `--features update-test` and set 
 - Run `node docs/charts.mjs` to regenerate the two SVG charts from the CSV files.
 
 The Rust app starts runtime.py as an isolated child process. The service owns the local database lock and creates a random authenticated loopback endpoint. The desktop and service share a lifetime. The inference server is a separate dependency.
+- Build.ps1 sets CORE_RELEASE=1, so About says "Release". Every other build says "Preview". The build ID is a fingerprint of `desktop/src`, `backend`, `runtime.py` and the build files, so two builds with the same ID have the same code.
+- `python benchmarks/behavior.py run` checks dates, tool claims, quoted output and the instruction about project promises with the real model. It starts its own engine, so close Core first. `validate` proves its rules without a model.

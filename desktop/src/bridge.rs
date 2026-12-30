@@ -267,12 +267,11 @@ impl Bridge {
         &self,
         text: String,
         project: Option<Uuid>,
-        archived: bool,
     ) -> Result<std::collections::HashMap<Uuid, SearchHit>, Error> {
         self.json(
             self.http
                 .post(self.endpoint("/api/history/search"))
-                .json(&serde_json::json!({"text":text,"project":project,"archived":archived})),
+                .json(&serde_json::json!({"text":text,"project":project,"archived":null})),
         )
         .await
     }

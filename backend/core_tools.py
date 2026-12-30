@@ -687,6 +687,7 @@ class CommandFile(Contract):
 class RunResult(Contract):
     exit_code: int | None
     output: str
+    errors: str = ""        # what went to the error stream. Many programs also report progress there.
     seconds: float
     timed_out: bool = False
     expected: bool = False
@@ -698,10 +699,12 @@ def told(value: RunResult) -> str:
     state = f"Stopped after {value.seconds:.0f} s without finishing" if value.timed_out else f"Exit code {value.exit_code}"
     if value.exit_code and value.expected:
         state += ", as expected"
-    text = f"{state}\n{value.output or 'No output.'}"
+    text = f"{state}\n{value.output or ('No normal output.' if value.errors else 'No output.')}"
+    if value.errors:
+        text += f"\n[Error stream]\n{value.errors}"
     if value.timed_out:
         text += "\n[Core: something in it hangs or waits. It was stopped with everything it had started, so there is nothing to clean up. Do not just run it again with more time. "
-        if not value.output.strip():
+        if not (value.output + value.errors).strip():
             text += "A pipe such as Select-Object -Last or Out-File holds everything back until the end, so leave it out: long output is shortened for you. "
         text += "Find the part that hangs with a short limit, such as 20 seconds: one test at a time, or with names shown.]"
     if value.files:
@@ -816,24 +819,38 @@ async def run_command(args, context):
     return result.model_copy(update={"files": files, "more_files": count - len(files)}) if context.state.get("touched") else result
 
 
+# Windows PowerShell wraps the first line of a program's error output in this when a command says 2>&1. Nothing failed.
+WRAPPED = re.compile(r"^[^\n:]{1,80} : ([^\n]*(?:\n(?!At )[^\n]*){0,6})\nAt [^\n]*:\d+ char:\d+\n(?:\+ [^\n]*\n){1,40}?[ ]+\+ CategoryInfo[^\n]*\n(?:[^\n]*\n){0,4}?"
+                     r"[ ]+\+ FullyQualifiedErrorId : NativeCommandError(?:Message)?[ ]*(?:\n[ ]*(?=\n|\Z))?", re.M)
+
+
+def unwrapped(text: str) -> str:
+    return WRAPPED.sub(r"\1", text.replace("\r\n", "\n")) if "NativeCommandError" in text else text
+
+
 async def run_shell(args, context):
     shell = shutil.which("powershell.exe") or "powershell.exe"
-    started, output = monotonic(), Tail()
+    # Two streams, each kept in its own order. What is shown while it runs is both as they arrive.
+    started, output, errors, both = monotonic(), Tail(), Tail(), Tail()
+    shown_at = 0.0
     live = context.state.get("live")
     process = await asyncio.create_subprocess_exec(
         shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", LAUNCH,
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         cwd=str(current(args.folder, space_of(context))), env=clean_environment() | {"CC_SCRIPT": PRELUDE + args.command + ENDING}, creationflags=subprocess.CREATE_NO_WINDOW)
 
-    async def listen():
+    async def listen(stream, kept):
         import codecs
-        decoder, shown_at = codecs.getincrementaldecoder("utf-8")("replace"), 0.0
-        while chunk := await process.stdout.read(65536):
-            output.add(decoder.decode(chunk))
+        nonlocal shown_at
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        while chunk := await stream.read(65536):
+            piece = decoder.decode(chunk)
+            kept.add(piece)
+            both.add(piece)
             if live and monotonic() - shown_at > .7:
                 shown_at = monotonic()
-                live(without_keys(output.text())[-1500:])
-    reader = asyncio.create_task(listen())
+                live(without_keys(unwrapped(both.text()))[-1500:])
+    readers = [asyncio.create_task(listen(process.stdout, output)), asyncio.create_task(listen(process.stderr, errors))]
     timed_out = False
     try:
         try:
@@ -842,14 +859,14 @@ async def run_shell(args, context):
             timed_out = True
             await end_tree(process)
         # A program left running in the background can hold the output open for as long as it lives.
-        await asyncio.wait({reader}, timeout=1.5)
+        await asyncio.wait(readers, timeout=1.5)
     finally:
         await asyncio.shield(end_tree(process))
-        reader.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await reader
+        for reader in readers:
+            reader.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
     code = None if timed_out else ctypes.c_int32(process.returncode or 0).value
-    return RunResult(exit_code=code, output=without_keys(output.text()), seconds=round(monotonic() - started, 1), timed_out=timed_out,
+    return RunResult(exit_code=code, output=without_keys(unwrapped(output.text())), errors=without_keys(unwrapped(errors.text())), seconds=round(monotonic() - started, 1), timed_out=timed_out,
                      expected=as_planned(args.command, code, args.expect))
 
 

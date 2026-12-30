@@ -82,6 +82,37 @@ def test_other_dates_are_left_alone(answer, asked):
     assert enforced(answer, asked, Settings(), TODAY) == (answer, [])
 
 
+FUTURE = "Friday, February 12, 2027"
+SENTENCE = "Now answer the same question in a complete sentence beginning \u201c45 days from today is\u201d."
+
+
+@pytest.mark.parametrize("answer", [
+    f"45 days from today is {FUTURE}.", f"**45 days from today is {FUTURE}.**", f"45 days from today is **{FUTURE}**.",
+    f"The sum is 171,700.\n\n**45 days from today is {FUTURE}.** Enjoy.", "45 days from\ntoday is February 12, 2027.",
+    "A week from today is Tuesday, January 5, 2027.", "The day after today is Wednesday, December 30, 2026.", "The day before today is Monday.",
+    "Two weeks ago today is December 15, 2026.", "Six weeks before today's date is November 17, 2026.", "45 days after the current date is 2027-02-12.",
+    "Forty-five days on from today is February 12.", "Counting forward, 45 days past today is Friday.", "- 45 days from today is February 12, 2027",
+    "| 45 days from today is | x |\n45 days from today is 2027-02-12", "The deadline counted from today is Friday, February 12, 2027.",
+    "So 45 days from today is Friday.", "Exactly one year from today is Wednesday, December 29, 2027.", f"Today is {RIGHT}, and 45 days from today is {FUTURE}.",
+    "Today is February 12, 2027 minus 45 days.",
+])
+@pytest.mark.parametrize("asked", [SENTENCE, "What date and weekday is 45 days from today?", "what is the date today", "Use Python to add numbers. Then tell me what day it is in 45 days."])
+def test_a_date_counted_from_today_is_not_today(answer, asked):
+    assert enforced(answer, asked, Settings(), TODAY) == (answer, [])
+
+
+@pytest.mark.parametrize(("answer", "fixed"), [
+    (f"Today is Thursday, July 9, 2026. 45 days from today is {FUTURE}.", f"Today is {RIGHT}. 45 days from today is {FUTURE}."),
+    (f"45 days from today is {FUTURE}, since today is Thursday, July 9, 2026.", f"45 days from today is {FUTURE}, since today is {RIGHT}."),
+    ("Because today is July 9, 2026, the deadline has passed.", "Because today is December 29, 2026, the deadline has passed."),
+    ("I can confirm that today is July 9, 2026.", "I can confirm that today is December 29, 2026."),
+    ("- Today is July 9, 2026", "- Today is December 29, 2026"), ("**Note:** today's date is 2026-07-09.", "**Note:** today's date is 2026-12-29."),
+])
+def test_a_wrong_today_next_to_another_date_is_still_put_right(answer, fixed):
+    text, changes = enforced(answer, SENTENCE, Settings(), TODAY)
+    assert text == fixed and len(changes) == 1
+
+
 def test_date_check_follows_its_switch_and_the_time_line_is_not_repeated():
     wrong = "Today is Thursday, July 9, 2026."
     assert enforced(wrong, "date", Settings(date_awareness=False), TODAY) == (wrong, [])
@@ -164,3 +195,28 @@ def test_the_whole_way_through_the_app(tmp_path):
     assert message["content"] == f"Hi. Today is {right}." and [check["kind"] for check in message["checks"]] == ["facts"]
     sent = [item for item in asked[0]["input"] if isinstance(item.get("content"), str)]
     assert right in json.dumps(asked[0]) and "Always true." in json.dumps(asked[0]) and sent[-1]["content"].startswith(f"[{right}, ")
+
+
+@pytest.mark.parametrize("text,right", [
+    ("45 days from today is Friday, February 13, 2027.", "45 days from today is Friday, February 12, 2027."),
+    ("45 days from today (December 29, 2026) is **February 11, 2027**.", "45 days from today (December 29, 2026) is **February 12, 2027**."),
+    ("In 45 days, it will be Saturday, February 12, 2027.", "In 45 days, it will be Friday, February 12, 2027."),
+])
+def test_a_wrong_sum_of_days_is_put_right(text, right):
+    day, on = date(2026, 12, 29), Settings(date_awareness=True)
+    fixed, changed = enforced(text, "What date is 45 days from today?", on, day)
+    assert fixed == right and len(changed) == 1
+    assert enforced(right, "What date is 45 days from today?", on, day) == (right, [])
+    assert enforced(text, "What date is 45 days from today?", Settings(date_awareness=False), day)[0] == text
+
+
+@pytest.mark.parametrize("text,asked", [
+    ("45 business days from today is Tuesday, March 2, 2027.", "What is 45 business days from today?"),
+    ("45 days from today is Tuesday, March 2, 2027.", "Count 45 working days from today."),
+    ("Two months and 45 days from today is April 14, 2027.", "What is 2 months and 45 days from today?"),
+    ("45 days from today is August 15, 2026.", "Pretend today is July 1, 2026. What is 45 days from today?"),
+    ("If 45 days from today is March 1, 2027, the plan slips.", "Check my plan."),
+    ("1,045 days from today is November 8, 2029.", "What is 1,045 days from today?"),
+])
+def test_other_ways_of_counting_stay(text, asked):
+    assert enforced(text, asked, Settings(date_awareness=True), date(2026, 12, 29)) == (text, [])

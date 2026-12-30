@@ -351,7 +351,7 @@ impl Widget<Message, Theme, Renderer> for Switch {
         let (feel, now, skin) = (&state.feel, state.feel.now(), self.skin);
         let b = layout.bounds();
         let on = feel.on.at(now);
-        let dim = 0.45 + 0.55 * feel.live.at(now);
+        let dim = SWITCH_DIM + (1. - SWITCH_DIM) * feel.live.at(now);
         let off = mix(skin.accent_bg, skin.line, 0.5 + 0.5 * feel.hover.at(now));
         let track = mix(off, skin.accent, on);
         quad(renderer, b, 13., track.scale_alpha(dim));
@@ -758,7 +758,7 @@ impl Widget<Message, Theme, Renderer> for Choice<'_> {
         if state.cells.is_empty() {
             return;
         }
-        let dim = 0.5 + 0.5 * state.live.at(now);
+        let dim = 0.65 + 0.35 * state.live.at(now);
         let track = self.shape == Shape::Track;
         if track {
             quad(renderer, b, 12., skin.panel);
@@ -825,7 +825,7 @@ impl Widget<Message, Theme, Renderer> for Choice<'_> {
             let near = (1. - (state.lead.at(now) - i as f32).abs()).max(0.) * shown;
             let hot = state.hover.get(i).map_or(0., |g| g.at(now));
             let style = renderer::Style {
-                text_color: mix(skin.muted, skin.ink, near.max(hot)).scale_alpha(dim.max(0.75)),
+                text_color: mix(skin.muted, skin.ink, near.max(hot)).scale_alpha(dim.max(OPTION_DIM)),
             };
             option
                 .as_widget()
@@ -1108,7 +1108,7 @@ impl Widget<Message, Theme, Renderer> for Press<'_> {
             text_color: if self.tone == Tone::Strong {
                 mix(skin.muted, ink, feel.live.at(now))
             } else {
-                ink.scale_alpha(dim.max(0.7))
+                ink.scale_alpha(dim.max(LABEL_DIM))
             },
         };
         let mut parts = layout.children();
@@ -1154,6 +1154,13 @@ impl<'a> From<Press<'a>> for El<'a> {
 // ---------------------------------------------------------------- Reveal
 
 /// Lets new content rise into place when its key changes. The first appearance is immediate.
+/// How far a control fades when it cannot be used. A test holds what is left to a readable contrast.
+pub const OPTION_DIM: f32 = 0.82;
+pub const LABEL_DIM: f32 = 0.8;
+pub const SWITCH_DIM: f32 = 0.75;
+
+const VEIL: f32 = 0.35;
+
 pub struct Reveal<'a> {
     key: String,
     content: El<'a>,
@@ -1258,6 +1265,13 @@ impl Widget<Message, Theme, Renderer> for Reveal<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if let Event::Window(window::Event::Unfocused) = event {
+            // Finish at once. Nobody may ask for the next frame.
+            let state = tree.state.downcast_mut::<RevealState>();
+            state.fresh = false;
+            state.shown = Glide::new(1., 260.);
+            shell.request_redraw();
+        }
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let state = tree.state.downcast_mut::<RevealState>();
             state.now = Some(*now);
@@ -1368,7 +1382,8 @@ impl Widget<Message, Theme, Renderer> for Reveal<'_> {
         });
         // There is no group opacity, so a veil of the background colour lifts instead.
         renderer.with_layer(clip, |renderer| {
-            quad(renderer, clip, 0., self.behind.scale_alpha(1. - shown));
+            // Never so dense that the page cannot be read. Windows may stop drawing a window in the background halfway.
+            quad(renderer, clip, 0., self.behind.scale_alpha(VEIL * (1. - shown)));
         });
     }
 
@@ -1896,7 +1911,7 @@ impl Widget<Message, Theme, Renderer> for Halo<'_> {
             layout.bounds(),
             self.radius,
             Color::TRANSPARENT,
-            mix(self.skin.line, self.skin.muted, lit),
+            mix(self.skin.edge, self.skin.muted, lit),
             1.,
         );
     }

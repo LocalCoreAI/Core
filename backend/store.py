@@ -172,22 +172,23 @@ class Store:
 
     def search_history(self, text, project, archived):
         """Search visible text without indexing reasoning, tests, tool inputs or files."""
-        hits = {}
+        hits, sides = {}, {}
         needle = text.lower()
         with self.connection() as db:
-            rows = db.execute("""SELECT c.id, m.id, json_extract(m.document,'$.content')
+            rows = db.execute("""SELECT c.id, m.id, json_extract(m.document,'$.content'), c.archived
                 FROM conversations c JOIN messages m ON c.id=m.conversation_id
-                WHERE c.project_id IS ? AND c.archived=?
+                WHERE c.project_id IS ? AND c.archived=coalesce(?,c.archived)
                 ORDER BY c.updated_at DESC, c.id, m.position DESC""", (project,archived))
-            for chat, message, body in rows:
+            for chat, message, body, side in rows:
                 if chat in hits and len(hits[chat]["messages"])>=100:
                     continue
                 pos = (body or "").lower().find(needle)
                 if pos<0:
                     continue
                 if chat not in hits:
-                    if len(hits)>=100:
-                        break
+                    if sides.get(side,0)>=100:
+                        continue
+                    sides[side] = sides.get(side,0)+1
                     excerpt = ("…" if pos>12 else "")+" ".join(body[max(0,pos-12):pos+80].split())
                     hits[chat] = dict(snippet=excerpt, messages=[])
                 hits[chat]["messages"].append(message)

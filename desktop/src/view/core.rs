@@ -125,7 +125,7 @@ fn step_line<'a>(app: &'a CoreApp, id: uuid::Uuid, step: &'a Step, skin: Skin) -
     // Only the first line of a command. All of it is in the detail of the approval and the log.
     let target = target.lines().next().unwrap_or_default();
     let room = if app.width < 740. { 44 } else { 82 };
-    let can_open = !matches!(step.detail, Detail::None);
+    let can_open = !matches!(step.detail, Detail::None) || step.script.is_some() || step.errors.is_some();
     let mut head = row![
         text(step.verb).size(14.5).font(semibold()).color(if step.state == State::Failed { skin.bad } else { skin.ink }),
         container(mono(ellipsize(target, room)).color(skin.muted).wrapping(text::Wrapping::None)).width(Fill).clip(true),
@@ -157,7 +157,22 @@ fn step_line<'a>(app: &'a CoreApp, id: uuid::Uuid, step: &'a Step, skin: Skin) -
         });
     rail(
         Some((code, tint)),
-        column![head, if open { detail(step, skin) } else { None }].spacing(6),
+        column![
+            head,
+            step.script.as_deref().filter(|_| open && !running).map(|script| sheet(
+                container(mono(script).color(skin.ink).wrapping(text::Wrapping::WordOrGlyph)).padding([0, 12]),
+                220.,
+                skin
+            )),
+            if open { detail(step, skin) } else { None },
+            // The error stream is not always about errors. Test runners report there too.
+            step.errors.as_deref().filter(|_| open).map(|errors| column![
+                container(text("Error stream").size(13).color(skin.muted)).padding([0, 12]),
+                sheet(container(mono(errors).color(skin.muted).wrapping(text::Wrapping::WordOrGlyph)).padding([0, 12]), 300., skin)
+            ]
+            .spacing(4))
+        ]
+        .spacing(6),
     )
 }
 
@@ -165,7 +180,11 @@ fn group_line<'a>(app: &'a CoreApp, id: uuid::Uuid, group: &'a [Step], skin: Ski
     let key = usize::MAX - group[0].run;
     let open = app.core.toggled.contains(&(id, key));
     let count = |kinds: &[Kind]| group.iter().filter(|s| kinds.contains(&s.kind)).count();
-    let files = count(&[Kind::Read]);
+    // A long file read in parts is still one file.
+    let mut read: Vec<_> = group.iter().filter(|s| s.kind == Kind::Read).map(|s| s.target.to_lowercase()).collect();
+    read.sort();
+    read.dedup();
+    let files = read.len();
     let looks = count(&[Kind::Search, Kind::Folder]);
     let mut words = Vec::new();
     if files > 0 {
@@ -180,7 +199,8 @@ fn group_line<'a>(app: &'a CoreApp, id: uuid::Uuid, group: &'a [Step], skin: Ski
         .filter(|s| s.kind == Kind::Read)
         .map(|s| s.target.rsplit('\\').next().unwrap_or(&s.target))
         .collect();
-    names.dedup();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|name| seen.insert(*name));
     let head = row![
         text(words.join(" and ")).size(14.5).font(semibold()),
         container(mono(ellipsize(&names.join(", "), 64).into_owned()).color(skin.muted).wrapping(text::Wrapping::None))
@@ -796,7 +816,7 @@ pub fn ideas<'a>(app: &'a CoreApp, skin: Skin) -> Element<'a, Message> {
                     .align_y(Alignment::Center),
             )
             .padding([11, 15])
-            .on_press_maybe((!app.busy() && !app.switching()).then_some(Message::UsePrompt(prompt)))
+            .on_press_maybe((!app.busy_here() && !app.switching()).then_some(Message::UsePrompt(prompt)))
             .style(move |_, state| button::Style {
                 border: border::rounded(10).width(1).color(skin.line.scale_alpha(0.7)),
                 text_color: skin.ink,

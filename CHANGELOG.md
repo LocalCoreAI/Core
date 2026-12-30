@@ -1,5 +1,49 @@
 # Release notes
 
+## 0.1.0-alpha.8 · December 29, 2026
+
+### Improved
+
+- Explicit requests such as "Use Python to compute …" now offer Python, also when the message asks for other things too. "How do I use Python …" and "without Python" still do not run anything.
+- The calculator adds up series such as `sum(n**2 for n in range(2, 101, 2))` and knows whole division (`//`). When it cannot read something, it says what and why.
+- In Core, a command that hands over a script shows what runs it and how long the script is. The opened step shows the whole command above its output. Finished commands always show their exit code.
+- "Read 4 files" counts files. A file read in several parts counts once.
+- Light theme: darker secondary text and lines, clear outlines around fields and lists, larger small print, and disabled controls that are easier to read. A test holds text to a contrast of 4.5 and outlines to 3 in both themes.
+- You can read other chats, switch between Thread and Core and start a draft while a reply is being written. The sidebar names the chat that is being answered, says when it waits for your answer, and has buttons to go there or stop it. New messages still wait until the reply is done.
+- When you name Python for a calculation, only Python is offered for it, not the calculator as well.
+- In Core, normal output and the error stream of a command are kept and shown separately, each in the order it was printed.
+- About names the build: Preview or Release, an ID that changes with any source file, the time and the commit. Copy puts it on the clipboard.
+- The limits in Settings say that they belong to Thread, what Core uses and what each one means. Token totals say that they add up all requests.
+- Recent connections show when something happened and what it was, in words.
+- Searching Settings for "context" finds the engine's context window too.
+- Core checks what a project promises before it calls something a bug.
+
+### Fixed
+
+- A page could stay pale when its window went to the background while the page was fading in.
+- Passing commands no longer show PowerShell's "NativeCommandError" around ordinary output. Real errors stay as they are.
+- Details named Core's work "Thread".
+- The date check changed right answers such as "45 days from today is Friday, February 12, 2027" to today's date, because it read "today is" in the middle of the sentence.
+- A reply that credits Python with a result from the calculator, or the other way round, now ends with a line that says what really ran. So does a reply that passes over a request for Python.
+- With Date and time on, a reply that names the wrong day for "45 days from today" is put right from the PC's clock.
+- Steps between dates in an explanation, such as "Dec 29 → 2 days → Dec 31", are checked against the calendar and put right, also for a day that you or a story made up. Core no longer draws the steps of a calculation unless you ask.
+- A wrong weekday on the way, such as "Thursday + 4 days = Sunday", is put right as well.
+- "45 days from today" goes by the day you name in your message, if you name one, and by the PC's clock otherwise.
+- Search covers Thread and Core together. The number of matches, the list and Enter agree, matches in the archive are named, and the words stay when you switch to the archive.
+- A reply in another chat that is ready, stopped or failed is named as such, with a button to go there. An empty chat no longer says "Preparing your request" for another one.
+- In Core, corrections of names and dates now appear in Details and stay in the working context.
+- Quoted output that mixes both streams, or that comes from output Core shortened, says so.
+- Dark theme: clear outlines around fields and lists.
+- Core judges a project by its own docs and tests. When you ask for an audit or a review, documented behavior is no longer called a bug because a common convention differs.
+- Output that a reply quotes in another order gets the printed order back. When exact output was asked for, changed lines are put right too.
+
+### Known limits
+
+- The date and output checks go by patterns. Unusual wording can get past them, and a reply that you stop halfway is not checked.
+- Core shows normal output and errors apart, and cannot tell in which order lines of the two were printed.
+- Qwen sometimes sends errors to temporary files to keep them apart.
+- Commands still run with your Windows account and are not isolated. The other limits of Alpha 7 apply too.
+
 ## 0.1.0-alpha.7 · December 29, 2026
 
 ### New

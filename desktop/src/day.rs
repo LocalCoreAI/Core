@@ -27,7 +27,7 @@ fn number(year: i64, month: u32, day: u32) -> i64 {
 /// Uses the Windows rules for that date, so chats from the other side of a
 /// daylight saving change keep their own offset.
 #[cfg(windows)]
-fn local((year, month, day, hour, minute): Stamp) -> Option<(i64, u32, u32)> {
+fn clock((year, month, day, hour, minute): Stamp) -> Option<Stamp> {
     #[repr(C)]
     #[derive(Default)]
     struct SystemTime([u16; 8]);
@@ -52,12 +52,16 @@ fn local((year, month, day, hour, minute): Stamp) -> Option<(i64, u32, u32)> {
     let mut out = SystemTime::default();
     // SAFETY: both pointers refer to live SYSTEMTIME-sized values. A null zone means the current one.
     let ok = unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut out) };
-    (ok != 0).then(|| (out.0[0].into(), out.0[1].into(), out.0[3].into()))
+    (ok != 0).then(|| (out.0[0].into(), out.0[1].into(), out.0[3].into(), out.0[4].into(), out.0[5].into()))
 }
 
 #[cfg(not(windows))]
-fn local((year, month, day, _, _): Stamp) -> Option<(i64, u32, u32)> {
-    Some((year, month, day))
+fn clock(stamp: Stamp) -> Option<Stamp> {
+    Some(stamp)
+}
+
+fn local(stamp: Stamp) -> Option<(i64, u32, u32)> {
+    clock(stamp).map(|(year, month, day, _, _)| (year, month, day))
 }
 
 fn name((year, month, day): (i64, u32, u32), today: i64, this_year: i64) -> String {
@@ -112,6 +116,14 @@ pub fn today() -> (i64, u32, u32) {
     let (year, month, day) = civil((seconds / 86_400) as i64);
     let (hour, minute) = ((seconds / 3600 % 24) as u32, (seconds / 60 % 60) as u32);
     local((year, month, day, hour, minute)).unwrap_or((year, month, day))
+}
+
+/// A moment in local time, such as "2026-12-29 17:05".
+pub fn stamp(seconds: u64) -> String {
+    let (year, month, day) = civil((seconds / 86_400) as i64);
+    let utc = (year, month, day, (seconds / 3600 % 24) as u32, (seconds / 60 % 60) as u32);
+    let (year, month, day, hour, minute) = clock(utc).unwrap_or(utc);
+    format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}")
 }
 
 /// Heading for a chat last changed at an ISO 8601 UTC time.

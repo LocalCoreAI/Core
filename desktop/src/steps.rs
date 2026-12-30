@@ -41,6 +41,10 @@ pub struct Step {
     pub verb: &'static str,
     pub target: String,
     pub stat: String,
+    /// The whole command, when the line cannot show it.
+    pub script: Option<String>,
+    /// What a command wrote to its error stream.
+    pub errors: Option<String>,
     pub detail: Detail,
 }
 
@@ -72,6 +76,23 @@ pub struct Work {
     /// Changed files that a command left out of its list because there were too many.
     pub more_files: u64,
     pub steps: usize,
+}
+
+/// One line that says what a command is. A script handed over in quotes starts with "@'", which tells nobody anything.
+pub fn headline(command: &str) -> String {
+    let command = command.trim();
+    let first = command.lines().next().unwrap_or_default().trim();
+    let more = command.lines().count().saturating_sub(1);
+    let Some(quote) = ["'", "\""].into_iter().find(|q| first.ends_with(&format!("@{q}"))) else {
+        return if more > 0 { format!("{first}  (+{more} {})", if more == 1 { "line" } else { "lines" }) } else { first.to_owned() };
+    };
+    let end = format!("{quote}@");
+    let inner = command.lines().skip(1).take_while(|line| !line.starts_with(&end)).count();
+    let mut rest = command.lines().skip(1 + inner);
+    let runner = rest.next().unwrap_or_default().trim_start_matches(&end).trim().trim_start_matches('|').trim();
+    let runner = if runner.is_empty() { rest.map(str::trim).find(|line| !line.is_empty()).unwrap_or_default() } else { runner };
+    let size = if inner == 1 { "1-line script".to_owned() } else { format!("{inner}-line script") };
+    if runner.is_empty() { size } else { format!("{runner}  ·  {size}") }
 }
 
 fn field<'a>(value: &'a Value, name: &str) -> &'a str {
@@ -162,7 +183,7 @@ impl Step {
             State::Declined => "You declined",
         };
         let mut target = match run.name.as_str() {
-            "run_command" => field(inputs, "command").to_owned(),
+            "run_command" => headline(field(inputs, "command")),
             "search_text" => field(inputs, "text").to_owned(),
             "find_files" => field(inputs, "pattern").to_owned(),
             "web_search" => field(inputs, "query").to_owned(),
@@ -192,9 +213,7 @@ impl Step {
                 detail = text("output");
                 if let Some(code) = output["exit_code"].as_i64() {
                     verb = verbs[2];
-                    if code != 0 {
-                        stat = if output["expected"].as_bool() == Some(true) { format!("exit {code}, as expected") } else { format!("exit {code}") };
-                    }
+                    stat = if code != 0 && output["expected"].as_bool() == Some(true) { format!("exit {code}, as expected") } else { format!("exit {code}") };
                 } else if output["timed_out"].as_bool() == Some(true) {
                     verb = "Stopped at the time limit";
                 }
@@ -258,7 +277,11 @@ impl Step {
                 detail = Detail::Text(reason);
             }
         }
-        Self { run: index, kind, state, verb, target, stat, detail }
+        // What ran can be read in full whenever the line does not show all of it.
+        let command = if run.name == "run_command" { field(inputs, "command").trim() } else { "" };
+        let script = (command.contains('\n') || command.chars().count() > 40).then(|| command.to_owned());
+        let errors = Some(field(&output, "errors")).filter(|e| run.name == "run_command" && !e.is_empty()).map(str::to_owned);
+        Self { run: index, kind, state, verb, target, stat, script, errors, detail }
     }
 
     fn quiet(&self) -> bool {
@@ -412,6 +435,23 @@ mod tests {
         let work = Work::of(&turn);
         let Some(Line::Step(run)) = work.lines.last() else { panic!("{:?}", work.lines) };
         assert_eq!((run.state, run.stat.as_str()), (State::Done, "exit 2, as expected"));
+    }
+
+    #[test]
+    fn commands_say_what_they_are() {
+        assert_eq!(headline("pytest -q"), "pytest -q");
+        assert_eq!(headline("cd app\npytest"), "cd app  (+1 line)");
+        assert_eq!(headline("@'\nimport sys\nprint(1)\n'@ | python -"), "python -  ·  2-line script");
+        assert_eq!(headline("$code = @\"\nprint(1)\n\"@\n$code | python -"), "$code | python -  ·  1-line script");
+        assert_eq!(headline("@'\nx"), "1-line script");
+        let turn = turn(
+            serde_json::json!([{"name":"run_command","ok":true,"status":"succeeded","duration_ms":100,"inputs":{"command":"@'\nprint(1)\n'@ | python -"},"output":"{\"exit_code\":0,\"output\":\"\",\"errors\":\"Ran 2 tests\"}"}]),
+            serde_json::json!([]),
+        );
+        let work = Work::of(&turn);
+        let Some(Line::Step(run)) = work.lines.last() else { panic!("{:?}", work.lines) };
+        assert_eq!((run.stat.as_str(), run.script.as_deref()), ("exit 0", Some("@'\nprint(1)\n'@ | python -")));
+        assert_eq!(run.errors.as_deref(), Some("Ran 2 tests"));
     }
 
     #[test]

@@ -3,9 +3,10 @@
 Local models lose a single line in a long prompt. So these facts close the system prompt, every message carries the time it
 was sent, the clock answers plain questions about today by itself, and the finished reply is compared with the calendar."""
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from .contracts import Settings
+from .spans import OTHER_CALENDAR, stated_day
 
 DEFAULT_NAME = "Core"
 PERSONALITIES = {
@@ -106,6 +107,25 @@ CODE = re.compile(r"^(`{3,}|~{3,}).*?(?:^\1[^\n]*$|\Z)|`[^`\n]*`|^>[^\n]*$", re.
 ECHO = re.compile(rf"\A\s*\[(?:{_day}), (?:{_month}) \d{{1,2}}, \d{{4}}, \d{{1,2}}:\d\d [AP]M\]\s*")
 
 
+# "Today is" states today's date only when it opens the sentence. In "45 days from today is Friday" it belongs to another day.
+# So the words in front of it, back to the start of the clause, must all be harmless. An unknown lead-in means hands off:
+# a slip that stays is better than a right answer made wrong.
+CLAUSE = re.compile(r"[.!?;:,()\n\u2013\u2014\u2192|\"\u201c\u201d]|(?:^|\s)-\s")
+HARMLESS = set("so and but since because as that yes no nope hi hey hello sure okay ok well oh ah right now actually currently here correction sorry again for the record "
+               "i i'm can confirm tell you know we remember note reminder also just then answer short clock pc your".split())
+BINDS = re.compile(r"\b(?:from|after|before|until|till|than|of|past|following|preceding|to|between|ago|plus|minus|by|relative)\W*$", re.I)
+SHIFTED = re.compile(r"[\s*_,(]*(?:(?:in|after|plus|minus|\+)\s+(?:\d+|an?|one|two|three)\b|from (?:now|today)\b)", re.I)
+
+
+def _about_today(answer: str, start: int, end: int) -> bool:
+    lead = answer[:start]
+    if BINDS.search(lead) or SHIFTED.match(answer[end:end + 40]):
+        return False
+    cuts = [match.end() for match in CLAUSE.finditer(lead)]
+    words = re.findall(r"[\w']+", lead[cuts[-1] if cuts else 0:].casefold().replace("\u2019", "'"))
+    return all(word in HARMLESS for word in words)
+
+
 def _written(found: re.Match, today: date) -> str | None:
     """The same kind of date for today, or None when the date in the reply is right."""
     if found["only"]:
@@ -121,7 +141,20 @@ def _written(found: re.Match, today: date) -> str | None:
     return text + "**" * (found["date"].count("**") % 2)
 
 
-def wrong_dates(answer: str, request: str, today: date) -> list[tuple[int, int, str]]:
+def said_before(messages) -> list[tuple[str, date]]:
+    """The user's messages before the last one, each with the local day it was sent."""
+    asked = [item for item in messages if item.role == "user"][:-1]
+    return [(item.content, datetime.fromisoformat(item.created_at).astimezone().date()) for item in asked]
+
+
+def set_days(request: str, earlier=()) -> tuple[date | None, date | None]:
+    """The day that this request takes as today, and the one that an earlier message of the chat made up.
+    `earlier` holds the user's messages before this one, each with the day it was sent."""
+    made_up = next((day for text, sent in reversed(list(earlier)) if (day := stated_day(text, sent)) and day != sent), None)
+    return stated_day(request, date.today()), made_up
+
+
+def wrong_dates(answer: str, request: str, today: date, others=()) -> list[tuple[int, int, str]]:
     """Places where a reply names another day as today, with the right words for each."""
     if MADE_UP.search(request):
         return []
@@ -132,11 +165,40 @@ def wrong_dates(answer: str, request: str, today: date) -> list[tuple[int, int, 
             start, end = match.span("date")
             if any(a <= start < b for a, b in hidden) or CONDITION.search(answer[:match.start()]):
                 continue
+            if not _about_today(answer, match.start(), end):
+                continue
             if new := _written(match, today):
+                if any(day and not _written(match, day) for day in others):
+                    continue    # The user set this day.
                 if ELSEWHERE.search(request) or ELSEWHERE.search(answer[end:end + 40]):
                     continue    # Another place can already have the next day.
                 found[start] = (start, end, new)
     return sorted(found.values())
+
+
+# A sum that the clock settles. Only whole days from today, in so many words.
+COUNTED = re.compile(rf"(?<![\d.,\-])(?:(?P<n>\d{{1,4}}) days from (?:today|now)|\bin (?P<m>\d{{1,4}}) days)[*_]*(?: ?\([^()\n]{{1,60}}\))?,?[\s*_]+"
+                     rf"(?:(?:it|that)(?:['’]s| is| will be)|is|will be|falls on|lands on)[\s*_]+(?:on )?[*_]*(?P<date>{_dates})", re.I)
+OTHER_COUNT = re.compile(r"\b(?:business|working|work|school|trading|banking) ?days?\b|\bweek ?days\b|\b(?:excluding|without|skipping|not counting|inclusive|counting today)\b", re.I)
+
+
+def wrong_sums(answer: str, request: str, today: date, stated: date | None = None, made_up: date | None = None) -> list[tuple[int, int, str, int]]:
+    """Places where a reply names the wrong day for "N days from today", with the right words and N."""
+    if ELSEWHERE.search(request) or OTHER_COUNT.search(request) or OTHER_COUNT.search(answer) or OTHER_CALENDAR.search(request):
+        return []
+    if stated and stated != today and re.search(r"\b(?:real|actual|really|actually)\b(?! date)", request, re.I) or not stated and (made_up or MADE_UP.search(request)):
+        return []    # Two days could be meant.
+    today = stated or today
+    hidden = [match.span() for match in CODE.finditer(answer)]
+    found = []
+    for match in COUNTED.finditer(answer):
+        lead = answer[:match.start()]
+        if any(a <= match.start() < b for a, b in hidden) or CONDITION.search(lead) or re.search(r"\b(?:years?|months?|weeks?|hours?|plus|minus)\b\W*(?:and\W*)?$", lead, re.I):
+            continue
+        days = int(match["n"] or match["m"])
+        if new := _written(match, today + timedelta(days=days)):
+            found.append((*match.span("date"), new, days))
+    return found
 
 
 IDENTITY = re.compile(r"\b(?:who|what) (?:exactly )?(?:are|r) (?:you|u)\b|\byour name\b|\bintroduce yourself\b|\bare you (?:chatgpt|gpt|claude|gemini|qwen|copilot|an? (?:ai|bot|model))\b", re.I)
@@ -157,13 +219,17 @@ def right_name(answer: str, request: str, settings: Settings) -> str:
     return re.sub(rf"{lead}{others}(?=[*_]*(?:[.,!\n]|\Z))", rf"\g<1>{name}", answer, flags=re.I)
 
 
-def enforced(answer: str, request: str, settings: Settings, today: date) -> tuple[str, list[str]]:
+def enforced(answer: str, request: str, settings: Settings, today: date, earlier=()) -> tuple[str, list[str]]:
     """The reply with the facts put right, and what was changed."""
     changed = []
+    stated, made_up = set_days(request, earlier)
     if settings.date_awareness:
         answer = ECHO.sub("", answer)
-        for start, end, new in reversed(wrong_dates(answer, request, today)):
+        for start, end, new in reversed(wrong_dates(answer, request, today, (stated, made_up))):
             changed.append(f"The reply named {answer[start:end].replace('*', '')} as today. The PC's clock says {day_text(today)}.")
+            answer = answer[:start] + new + answer[end:]
+        for start, end, new, days in reversed(wrong_sums(answer, request, today, stated, made_up)):
+            changed.append(f"The reply named {answer[start:end].replace('*', '')} as {days} days from today. It is {day_text((stated or today) + timedelta(days=days))}.")
             answer = answer[:start] + new + answer[end:]
     named = right_name(answer, request, settings)
     if named != answer:

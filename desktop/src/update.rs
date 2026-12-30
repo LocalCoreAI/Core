@@ -10,6 +10,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// "Release" only for builds made by Build.ps1.
+pub const KIND: &str = env!("CORE_BUILD_KIND");
+/// Differs as soon as any source file of the app or its service differs.
+pub const BUILD: &str = env!("CORE_BUILD_ID");
+const COMMIT: &str = env!("CORE_BUILD_COMMIT");
+
+/// Which build this is, in one line that can be copied into a report.
+pub fn build() -> String {
+    let time = env!("CORE_BUILD_TIME").parse().map(crate::day::stamp).unwrap_or_default();
+    let from = if COMMIT.is_empty() { String::new() } else { format!(" · from {COMMIT}") };
+    format!("{KIND} build {BUILD} · {time}{from}")
+}
 const LARGEST: u64 = 400 * 1024 * 1024;
 
 /// Where releases come from. Fixed in shipped builds.

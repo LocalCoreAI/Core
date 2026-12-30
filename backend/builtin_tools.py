@@ -40,6 +40,7 @@ LOGARITHMS = {"log10": Decimal.log10, "ln": Decimal.ln}
 OPERATORS = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
     ast.Div: operator.truediv, ast.Mod: operator.mod,
+    ast.FloorDiv: lambda left, right: Fraction(left // right),
 }
 
 
@@ -81,8 +82,10 @@ def evaluated(expression: str, names: dict[str, Fraction | Decimal]) -> Fraction
             if operation := OPERATORS.get(type(node.op)):
                 if isinstance(left, Fraction) and isinstance(right, Fraction):
                     return bounded(operation(left, right))
-                if not isinstance(node.op, ast.Mod):
+                if not isinstance(node.op, (ast.Mod, ast.FloorDiv)):
                     return operation(as_decimal(left), as_decimal(right))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "sum" and len(node.args) == 1 and isinstance(node.args[0], ast.GeneratorExp):
+            return series(node.args[0])
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.args and not node.keywords:
             name, values = node.func.id, [evaluate(item) for item in node.args]
             if name in ("min", "max", "sum") and len(values) <= 40:
@@ -120,7 +123,35 @@ def evaluated(expression: str, names: dict[str, Fraction | Decimal]) -> Fraction
                     value = as_decimal(value)
                     if value > 0:
                         return logarithm(value)
-        raise ValueError("Unsupported arithmetic expression")
+        raise ValueError(f"{(ast.get_source_segment(expression, node) or 'This')[:60]} is not supported here. Use numbers, + - * / // % **, the listed functions "
+                         "or sum(n**2 for n in range(1, 101)). Anything else needs Python")
+
+    def series(node: ast.GeneratorExp) -> Fraction | Decimal:
+        """sum(... for n in range(...)), which is how a model writes a sum over many terms."""
+        nonlocal names
+        loop = node.generators[0]
+        reach = loop.iter
+        if (len(node.generators) != 1 or loop.ifs or not isinstance(loop.target, ast.Name) or not isinstance(reach, ast.Call) or
+                not isinstance(reach.func, ast.Name) or reach.func.id != "range" or not 1 <= len(reach.args) <= 3 or reach.keywords or
+                any(isinstance(part, ast.GeneratorExp) for part in ast.walk(node.elt))):
+            raise ValueError("A sum over many terms must look like sum(n**2 for n in range(1, 101)), with one loop and no condition")
+        limits = [evaluate(part) for part in reach.args]
+        if any(not isinstance(limit, Fraction) or limit.denominator != 1 for limit in limits) or (len(limits) == 3 and limits[2] == 0):
+            raise ValueError("range needs whole numbers and a step other than 0")
+        terms = range(*map(int, limits))
+        if abs(terms.stop - terms.start) // abs(terms.step) > 5000:
+            raise ValueError("A sum can have at most 5,000 terms")
+        outer, total = names, Fraction(0)
+        try:
+            for term in terms:
+                names = outer | {loop.target.id: Fraction(term)}
+                value = evaluate(node.elt)
+                total = total + value if isinstance(total, Fraction) and isinstance(value, Fraction) else as_decimal(total) + as_decimal(value)
+                if isinstance(total, Fraction):
+                    bounded(total)
+        finally:
+            names = outer
+        return total
 
     return evaluate(tree.body)
 
@@ -177,7 +208,7 @@ def worksheet(steps: list[str]) -> str:
             if isinstance(value, Decimal) and not value.is_finite():
                 raise ValueError("Non-finite result")
         except (ValueError, ArithmeticError, SyntaxError, RecursionError, TypeError) as error:
-            unknown = [word for word in re.findall(r"[A-Za-z_]\w*", expression) if word not in names and word not in FUNCTIONS]
+            unknown = [] if " for " in expression else [word for word in re.findall(r"[A-Za-z_]\w*", expression) if word not in names and word not in FUNCTIONS]
             reason = f"Unknown name {unknown[0]}" if unknown else "Division by zero" if isinstance(error, ZeroDivisionError) else (
                 str(error) if type(error) is ValueError else "Not a valid expression")
             raise ToolFailure("invalid_arguments", f"Step {index} ({step[:80]}): {reason}. Correct it and send every step again.") from None
@@ -212,8 +243,14 @@ def calculate(arguments: CalculatorArguments) -> str | Decimal:
             return worksheet(steps)
         expression = percentages(expression)
         if not ARITHMETIC.fullmatch(expression):
-            raise ValueError("Use decimal numbers and arithmetic operators")
-        value = evaluated(expression, {})
+            raise ToolFailure("invalid_arguments", "Use numbers, arithmetic operators and the listed functions, or sum(n**2 for n in range(1, 101)). Lists, text and conditions need Python.")
+        try:
+            value = evaluated(expression, {})
+        except ValueError as error:
+            # Say what is wrong. A model that only reads "invalid" tries the same thing again.
+            raise ToolFailure("invalid_arguments", f"{error}.") from None
+        except ZeroDivisionError:
+            raise ToolFailure("invalid_arguments", "Division by zero.") from None
         if isinstance(value, Decimal):
             if value.is_finite():
                 return value.normalize()
@@ -435,7 +472,7 @@ CALCULATOR = Tool(
     "calculate", "Calculator",
     "Exact arithmetic. Send one expression, or a whole calculation as named steps on separate lines that reuse earlier names, for example "
     "rate = 0.064/12\\npay = 18500*rate/(1-(1+rate)**-48)\\ninterest = round(pay*48-18500, 2). Put every step you need in one call. "
-    "Operators + - * / % **. Functions sqrt, exp, ln, log10, factorial, comb(n, k), perm(n, k), abs, min, max, sum, round(x, places).",
+    "Operators + - * / // % **. Functions sqrt, exp, ln, log10, factorial, comb(n, k), perm(n, k), abs, min, max, sum, round(x, places). A series: sum(n**2 for n in range(1, 101)).",
     CalculatorArguments, TextResult,
     text_result(calculate),
     "Invalid or out-of-range arithmetic expression.",

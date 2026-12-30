@@ -16,7 +16,14 @@ PYTHON_REQUEST = re.compile(
     r"^\s*(?:a\s+)?python\s+(?:function|program|script|class|module|code)\s+(?:to|for|that|which)\b", re.I,
 )
 EXPLAIN_ONLY = re.compile(r"^\s*(?:(?:please|can you)\s+)*(?:explain|describe|discuss|compare|what (?:is|are)|how does)\b", re.I)
-EXECUTION = re.compile(r"\b(?:simulate|(?:run|execute) (?:python|(?:this|the|my|these) (?:python|code|script|program|tests?)))\b", re.I)
+EXECUTION = re.compile(
+    r"\b(?:simulate|(?:run|execute) (?:python|(?:this|the|my|these) (?:python|code|script|program|tests?)))\b"
+    # "Use Python to compute ...", "Calculate ... with Python", "in your Python sandbox"
+    r"|\buse (?:the |your |a )?(?:local )?(?:python|sandbox)(?: sandbox)?\s*(?:,|and|to)\s+(?!(?:write|build|create|make|learn)\b)\w+"
+    r"|\b(?:comput|calculat|evaluat|solv|find|count|check|verif|work out|add up)\w*\b[^.!?\n]{0,120}\b(?:in|with|using|via) (?:the |your |a )?python\b(?! (?:script|code|file|program|list|dict|string|function|class|module|project)s?\b)"
+    r"|\b(?:in|with|using|via) (?:the |your |a )?(?:python |code )?sandbox\b", re.I)
+PYTHON_NAMED = re.compile(r"\b(?:python|sandbox)\b", re.I)
+HOW_TO = re.compile(r"^\s*(?:how (?:do|can|could|should|would|to)|what(?:'s| is| are)|why|when|is it|should i)\b", re.I)
 NO_TOOLS = re.compile(r"\b(?:no|without(?: using)?|(?:do not|don['’]t|never)\s+(?:use|call))\s+(?:any\s+)?tools?\b", re.I)
 NO_EXECUTION = re.compile(
     r"\b(?:do\s+not|don['’]t|without|never|no|avoid|skip)\s+"
@@ -37,6 +44,13 @@ ASKS_WEB = re.compile(
 
 def excludes_execution(text):
     return bool(NO_TOOLS.search(text) or NO_EXECUTION.search(text) or re.search(r"\bno python\b", text, re.I))
+
+
+def asks_for_python(text: str) -> bool:
+    """The person named Python as the tool for this message."""
+    head = text[:4000]
+    return bool(not excludes_execution(text) and not EXPLAIN_ONLY.match(head) and not HOW_TO.match(head) and not programming_request(head) and
+                any(PYTHON_NAMED.search(match[0]) for match in EXECUTION.finditer(head)))
 
 
 GUI_TARGET = re.compile(r"\b(?:tkinter|pygame|pyqt\d*|pyside\d*|GUI|desktop app|graphical interface|game window)\b",re.I)
@@ -147,7 +161,7 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
             "Asked about running code" if capability_question and tool.name=="python" else
             "Attached tests" if independent_tests and tool.accepts_attached_tests else
             "Requested computation" if tool.answer_check and (
-                (not EXPLAIN_ONLY.match(head) and EXECUTION.search(head)) or route == "constrained_optimization"
+                (not EXPLAIN_ONLY.match(head) and not HOW_TO.match(head) and EXECUTION.search(head)) or route == "constrained_optimization"
             ) else
             "Attached files" if tool.name in files else
             "Always at hand" if basics and tool.name in BASICS else
@@ -172,6 +186,10 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
         # Verification runs after streaming the actual answer, even in always-offer mode.
         result.reasons = {result.answer_tool.name: "Check the proposed implementation"} if result.answer_tool else {}
         return result
+    if any(tool.name == "python" for tool in selected) and "calculate" not in explicit and asks_for_python(text):
+        # With both on offer the model takes the calculator and then says it was Python.
+        selected = [tool for tool in selected if tool.name != "calculate"]
+        result.reasons.pop("calculate", None)
     if native_tools and (DISCOVER.name in explicit or ((explicit or any(tool.name not in (*BASICS, *files) for tool in selected)) and (
         explicit or route in {"structured_reasoning", "research", "complex_code", "constrained_optimization"}
     ))):

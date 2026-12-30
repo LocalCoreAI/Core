@@ -30,6 +30,8 @@ pub enum SetupTab {
 pub const TRANSCRIPT: &str = "transcript";
 pub const COMPOSER: &str = "composer";
 pub const SELECT_TEXT: &str = "select-text";
+/// What the service calls a chat before it has a name.
+const UNNAMED: &str = "New conversation";
 pub const SEARCH_HISTORY: &str = "search-history";
 pub const SETTINGS_BODY: &str = "settings-body";
 
@@ -98,6 +100,8 @@ struct Active {
     handle: task::Handle,
     stopping: bool,
     consumes_draft: bool,
+    /// The chat it answers in, once the service has accepted it.
+    chat: Option<Uuid>,
 }
 
 pub struct Selection {
@@ -192,6 +196,21 @@ impl Preferences {
     }
 }
 
+/// A reply that ended out of sight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ended {
+    pub chat: Option<Uuid>,
+    title: String,
+    pub how: Ending,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ending {
+    Done,
+    Stopped,
+    Failed(String),
+}
+
 pub struct CoreApp {
     pub update: update::State,
     pub updatable: bool,
@@ -226,6 +245,10 @@ pub struct CoreApp {
     pub task_edit: Option<Uuid>,
     pub task_wait: bool,
     pub task_delete: Option<Uuid>,
+    /// The chat that is being answered, while another one is on screen.
+    parked: Option<Vec<Presented>>,
+    /// How a reply ended while another chat was on screen, until that chat is opened or the note is closed.
+    pub ended: Option<Ended>,
     pub network: Vec<serde_json::Value>,
     pub lab_wait: bool,
     pub lab_input: String,
@@ -286,6 +309,8 @@ pub struct CoreApp {
     pub command_index: usize,
     pub hits: HashMap<Uuid, crate::domain::SearchHit>,
     pub searching: bool,
+    /// Messages could not be searched, so only titles are compared.
+    pub search_failed: bool,
     query_epoch: u64,
     pub found: Option<usize>,
     pub history_query: String,
@@ -483,6 +508,7 @@ pub enum Message {
     CancelEdit,
     Stop,
     StopResult(u64, Result<(), String>),
+    DismissEnded,
     Approve(Uuid, Uuid, bool),
     Approved(Result<(), String>),
     Stream(u64, Result<Change, String>),
@@ -677,6 +703,7 @@ impl CoreApp {
             task_wait: false,
             task_delete: None,
             network: vec![],
+            parked: None,
             lab_wait: false,
             lab_input: String::new(),
             lab_answer: String::new(),
@@ -738,6 +765,8 @@ impl CoreApp {
             hits: HashMap::new(),
             query_epoch: 0,
             searching: false,
+            search_failed: false,
+            ended: None,
             found: None,
             selected: None,
             transcript: Vec::new(),
@@ -1170,21 +1199,136 @@ impl CoreApp {
         self.active.is_some()
     }
 
+    /// Other chats can be read while a reply is written, as soon as the service has started it.
+    pub fn can_browse(&self) -> bool {
+        self.connected()
+            && !self.saving
+            && !self.switching()
+            && self.active.as_ref().is_none_or(|job| job.chat.is_some())
+    }
+
+    /// A reply is being written in a chat that is not on screen.
+    pub fn away(&self) -> bool {
+        self.parked.is_some()
+    }
+
+    /// The chat that is being answered.
+    pub fn working_chat(&self) -> Option<Uuid> {
+        self.active.as_ref().and_then(|job| job.chat)
+    }
+
+    /// The name of a chat. One that has none yet goes by its first message, so it is not mistaken for an empty one.
+    pub fn chat_title(&self, id: Option<Uuid>) -> String {
+        let row = id.and_then(|id| self.conversations.iter().find(|row| row.id == id));
+        match row {
+            Some(row) if row.title != UNNAMED => row.title.clone(),
+            _ => self
+                .parked
+                .as_ref()
+                .filter(|_| id == self.working_chat())
+                .and_then(|turns| turns.iter().find(|entry| entry.turn.role == Role::User))
+                .map(|entry| entry.turn.content.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "another chat".into()),
+        }
+    }
+
+    /// The name of the chat whose reply ended out of sight. The service may have given it one since.
+    pub fn ended_title(&self, ended: &Ended) -> String {
+        let now = self.chat_title(ended.chat);
+        if now == "another chat" { ended.title.clone() } else { now }
+    }
+
+    fn end_away(&mut self, chat: Option<Uuid>, title: String, how: Ending) {
+        self.ended = Some(Ended { chat, title, how });
+    }
+
+    /// A reply is being written in the chat on screen.
+    pub fn busy_here(&self) -> bool {
+        self.busy() && !self.away()
+    }
+
+    /// Whether the running reply waits for a yes or no.
+    pub fn asks(&self) -> bool {
+        self.busy()
+            && self
+                .parked
+                .as_ref()
+                .unwrap_or(&self.transcript)
+                .last()
+                .is_some_and(|entry| entry.turn.tool_runs.iter().any(|run| run.approval.is_some()))
+    }
+
+    fn live(&mut self) -> Option<&mut Presented> {
+        self.parked.as_mut().unwrap_or(&mut self.transcript).last_mut()
+    }
+
+    /// Keeps the running reply, which goes on in the background, before another chat takes its place on screen.
+    pub(crate) fn park(&mut self) {
+        if self.busy() && self.parked.is_none() {
+            self.parked = Some(std::mem::take(&mut self.transcript));
+            self.review_key = None;
+        }
+    }
+
+    /// Shows the chat that is being answered again, as far as it is.
+    fn come_back(&mut self) -> Task<Message> {
+        let (Some(live), Some(chat)) = (self.parked.take(), self.working_chat()) else {
+            return Task::none();
+        };
+        self.switch_chat(Some(chat));
+        if let Some(row) = self.conversations.iter().find(|row| row.id == chat).cloned() {
+            self.enter(row.kind);
+            self.project = self.projects.iter().find(|p| Some(p.id) == row.project_id).cloned();
+        }
+        self.transcript = live;
+        self.error = None;
+        let load = match self.bridge.clone() {
+            Some(b) => {
+                let epoch = self.source_epoch;
+                Task::perform(
+                    async move { b.sources(chat, None, None).await.unwrap_or_default() },
+                    move |rows| Message::SourceSync(epoch, chat, rows),
+                )
+            }
+            None => Task::none(),
+        };
+        Task::batch([load, bottom(), focus_box()])
+    }
+
     pub fn stopping(&self) -> bool {
         self.active.as_ref().is_some_and(|job| job.stopping)
     }
 
-    pub fn search_result(&self) -> Option<Uuid> {
+    fn matching(&self, archived: bool) -> impl Iterator<Item = &Conversation> {
         let query = self.history_query.trim().to_lowercase();
+        let project = self.project.as_ref().map(|p| p.id);
+        self.conversations.iter().filter(move |c| {
+            c.archived == archived
+                && c.project_id == project
+                && (c.title.to_lowercase().contains(&query) || self.hits.contains_key(&c.id))
+        })
+    }
+
+    /// The chats a search shows, Thread and Core together. The count, the list and Enter all go by this.
+    pub fn matches(&self) -> Vec<&Conversation> {
+        let mut rows: Vec<_> = self.matching(self.archived).collect();
+        rows.sort_by_key(|c| (c.kind != self.core.space, !self.is_favorite(c.id)));
+        rows
+    }
+
+    /// Matches on the other side of the archive.
+    pub fn matches_elsewhere(&self) -> usize {
+        self.matching(!self.archived).count()
+    }
+
+    pub fn search_result(&self) -> Option<Uuid> {
+        if !self.history_query.trim().is_empty() {
+            return self.matches().first().map(|c| c.id);
+        }
         self.conversations
             .iter()
-            .filter(|c| {
-                c.archived == self.archived
-                    && self.listed(c)
-                    && (query.is_empty()
-                        || c.title.to_lowercase().contains(&query)
-                        || self.hits.contains_key(&c.id))
-            })
+            .filter(|c| c.archived == self.archived && self.listed(c))
             .min_by_key(|c| !self.is_favorite(c.id))
             .map(|c| c.id)
     }
@@ -1403,6 +1547,7 @@ impl CoreApp {
         self.hits.clear();
         self.history_query.clear();
         self.searching = false;
+        self.search_failed = false;
         self.found = None;
     }
 
@@ -1710,7 +1855,8 @@ impl CoreApp {
                 return operation::focus("core-effort-navigation");
             }
             Message::AttachMenu | Message::Sources if self.busy() => {
-                self.flash("Wait for the reply to finish or press Stop to continue.")
+                self.flash("Files can be added when this reply is done, or after Stop.");
+                self.notice_until = Some(self.now + Duration::from_secs(6));
             }
             Message::Escape if self.project_form && !self.saving => {
                 self.project_form = false;
@@ -2451,8 +2597,9 @@ impl CoreApp {
             }
             Message::ArchivedList => {
                 self.search_open = true;
+                // The words stay, and so do the matches. They cover both sides.
                 self.archived = !self.archived;
-                self.clear_search();
+                self.found = None;
                 return operation::focus(SEARCH_HISTORY);
             }
             Message::Archive(id, value) if self.settings_editable() => {
@@ -2905,6 +3052,8 @@ impl CoreApp {
                 match result {
                     Ok(history) => {
                         let id = history.summary.id;
+                        self.park();
+                        self.ended = self.ended.take().filter(|ended| ended.chat != Some(id));
                         self.apply_history(history);
                         let epoch = self.source_epoch;
                         let load = if let Some(b) = self.bridge.clone() {
@@ -2926,8 +3075,9 @@ impl CoreApp {
                 }
             }
             Message::Create
-                if self.connected() && !self.saving && !self.busy() && !self.switching() =>
+                if self.can_browse() =>
             {
+                self.park();
                 self.clear_search();
                 self.archived = false;
                 if self.width < 880.0 {
@@ -2941,7 +3091,7 @@ impl CoreApp {
                 self.error = None;
                 return focus_box();
             }
-            Message::Open(id) if !self.saving && !self.busy() && !self.switching() => {
+            Message::Open(id) if self.can_browse() => {
                 if self.width < 880.0 {
                     self.sidebar_override = Some(false);
                 }
@@ -2950,6 +3100,9 @@ impl CoreApp {
                 }
                 self.search_open = false;
                 self.archived = false;
+                if self.busy() && !self.away() && self.selected == Some(id) {
+                    return focus_box();
+                }
                 return self.load(id);
             }
             Message::FilterHistory(value) => {
@@ -2967,11 +3120,10 @@ impl CoreApp {
             Message::SearchDue(epoch) if epoch == self.query_epoch => {
                 if let Some(b) = self.bridge.clone() {
                     let project = self.project.as_ref().map(|p| p.id);
-                    let archived = self.archived;
                     let text = self.history_query.trim().to_owned();
                     return Task::perform(
                         async move {
-                            b.search_history(text, project, archived)
+                            b.search_history(text, project)
                                 .await
                                 .map_err(|e| e.to_string())
                         },
@@ -2984,10 +3136,13 @@ impl CoreApp {
                 self.searching = false;
                 match result {
                     Ok(hits) => self.hits = hits,
-                    Err(e) => self.error = Some(e),
+                    Err(error) => {
+                        tracing::warn!(%error, "search failed");
+                        self.search_failed = true;
+                    }
                 }
             }
-            Message::MatchAt(i) if !self.busy() => {
+            Message::MatchAt(i) if !self.busy() || self.away() => {
                 if let Some(id) = self
                     .selected
                     .and_then(|id| self.hits.get(&id))
@@ -3019,7 +3174,7 @@ impl CoreApp {
                 self.clear_search();
                 return operation::focus(SEARCH_HISTORY);
             }
-            Message::UsePrompt(prompt) if !self.busy() && !self.switching() => {
+            Message::UsePrompt(prompt) if !self.busy_here() && !self.switching() => {
                 self.composer = text_editor::Content::with_text(prompt);
                 self.draft_due = Some(self.now + Duration::from_millis(480));
                 self.composer
@@ -3050,7 +3205,7 @@ impl CoreApp {
             }
             Message::FocusComposer => return focus_box(),
             Message::Send if self.busy() && self.has_message() => {
-                self.flash("Core is still replying. Your message is kept here.")
+                self.flash(if self.away() { "Core is still replying in another chat. Your message is kept here." } else { "Core is still replying. Your message is kept here." })
             }
             Message::Send if self.may_generate() => {
                 let mut draft = self.composer.text();
@@ -3132,6 +3287,7 @@ impl CoreApp {
                 }
             }
             Message::Approved(Err(e)) => self.error = Some(e),
+            Message::DismissEnded => self.ended = None,
             Message::StopResult(epoch, Err(error))
                 if self.active.as_ref().is_some_and(|job| job.epoch == epoch) =>
             {
@@ -3462,7 +3618,8 @@ impl CoreApp {
             Message::Escape if self.edit.is_some() && !self.busy() => {
                 return self.handle(Message::CancelEdit);
             }
-            Message::Escape => return self.stop(),
+            // Escape stops the reply on screen, never one in another chat.
+            Message::Escape if !self.away() => return self.stop(),
 
             Message::ToggleInspector => {
                 self.endpoint_edit = None;
@@ -3914,6 +4071,9 @@ impl CoreApp {
     }
 
     pub(crate) fn load(&mut self, id: Uuid) -> Task<Message> {
+        if self.away() && self.working_chat() == Some(id) {
+            return self.come_back();
+        }
         let Some(bridge) = self.bridge.clone() else {
             return Task::none();
         };
@@ -4055,12 +4215,14 @@ impl CoreApp {
             move |change| Message::Stream(epoch, change.map_err(|e| e.to_string())),
         )
         .abortable();
+        self.ended = None;
         self.active = Some(Active {
             epoch,
             id: None,
             handle,
             stopping: false,
             consumes_draft,
+            chat: None,
         });
         task
     }
@@ -4075,8 +4237,10 @@ impl CoreApp {
                 self.apply_history(history);
             }
             Ok(Change::Started { id, messages }) => {
+                let chat = self.selected;
                 if let Some(job) = self.active.as_mut() {
                     job.id = Some(id);
+                    job.chat = chat;
                 }
                 self.core.since = Some(self.now);
                 self.core.tidied = None;
@@ -4099,12 +4263,12 @@ impl CoreApp {
             }
             Ok(Change::Delta { id, text }) => {
                 let sourced = self
-                    .transcript
+                    .parked
+                    .as_ref()
+                    .unwrap_or(&self.transcript)
                     .iter()
                     .any(|entry| entry.turn.tool_runs.iter().any(crate::view::web_run));
-                if let Some(entry) = self
-                    .transcript
-                    .last_mut()
+                if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == id)
                 {
                     entry.grow(&text.answer, sourced);
@@ -4113,9 +4277,7 @@ impl CoreApp {
                 }
             }
             Ok(Change::Metrics { id, metrics }) => {
-                if let Some(entry) = self
-                    .transcript
-                    .last_mut()
+                if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == id)
                 {
                     entry.turn.metrics = metrics;
@@ -4123,9 +4285,7 @@ impl CoreApp {
                 return Task::none();
             }
             Ok(Change::AnswerReset { id }) => {
-                if let Some(entry) = self
-                    .transcript
-                    .last_mut()
+                if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == id)
                 {
                     entry.turn.content.clear();
@@ -4134,24 +4294,21 @@ impl CoreApp {
                 }
             }
             Ok(Change::Tools { id, runs }) => {
-                if let Some(entry) = self
-                    .transcript
-                    .last_mut()
+                let asks = runs.iter().any(|r| r.approval.is_some());
+                if !asks {
+                    self.review_key = None;
+                } else if self.parked.is_none() {
+                    self.task_open = false;
+                }
+                if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == id)
                 {
-                    if runs.iter().any(|r| r.approval.is_some()) {
-                        self.task_open = false;
-                    } else {
-                        self.review_key = None;
-                    }
                     entry.turn.tool_runs = runs;
                     entry.work = crate::steps::Work::of(&entry.turn);
                 }
             }
             Ok(Change::Progress { id, updates }) => {
-                if let Some(entry) = self
-                    .transcript
-                    .last_mut()
+                if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == id)
                 {
                     entry.turn.updates = updates;
@@ -4159,27 +4316,21 @@ impl CoreApp {
                 }
             }
             Ok(Change::Work { id, work }) => {
-                if let Some(entry) = self
-                    .transcript
-                    .last_mut()
+                if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == id)
                 {
                     entry.turn.work = Some(work);
                 }
             }
             Ok(Change::Checks { id, checks }) => {
-                if let Some(entry) = self
-                    .transcript
-                    .last_mut()
+                if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == id)
                 {
                     entry.turn.checks = checks;
                 }
             }
             Ok(Change::Verification { id, report }) => {
-                if let Some(entry) = self
-                    .transcript
-                    .last_mut()
+                if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == id)
                 {
                     entry.turn.verification_report = Some(report);
@@ -4187,14 +4338,24 @@ impl CoreApp {
             }
             Ok(Change::Finished(turn)) => {
                 tracing::info!(generation_id = %turn.id, status = ?turn.status, "generation ended");
-                if let Some(entry) = self
-                    .transcript
-                    .last_mut()
+                let ending = match turn.status {
+                    Status::Complete => Ending::Done,
+                    Status::Error => Ending::Failed(turn.error.clone().unwrap_or_default()),
+                    Status::Cancelled | Status::Running => Ending::Stopped,
+                };
+                if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == turn.id)
                 {
                     *entry = Presented::new(*turn);
                 }
+                let away = self.away();
+                let chat = self.working_chat();
+                let title = self.chat_title(chat);
+                self.parked = None;
                 self.active = None;
+                if away {
+                    self.end_away(chat, title, ending);
+                }
                 if let Some(bridge) = self.bridge.clone() {
                     let refresh = bridge.clone();
                     let later = Task::perform(
@@ -4208,6 +4369,10 @@ impl CoreApp {
                         async move { bridge.conversations().await.map_err(|e| e.to_string()) },
                         Message::HistoryUpdated,
                     );
+                    if away {
+                        // The reader is in another chat. Nothing there moves.
+                        return Task::batch([task, later]);
+                    }
                     return Task::batch([task, later, self.follow(), focus_box()]);
                 }
             }
@@ -4237,11 +4402,20 @@ impl CoreApp {
     }
 
     fn abort_stream(&mut self, error: Option<String>) {
+        if self.away() {
+            // The chat on screen has nothing to do with it, so it gets no error message either.
+            let chat = self.working_chat();
+            let title = self.chat_title(chat);
+            if let Some(job) = self.active.take() {
+                job.handle.abort();
+            }
+            self.parked = None;
+            self.end_away(chat, title, error.map_or(Ending::Stopped, Ending::Failed));
+            return;
+        }
         if let Some(job) = self.active.take() {
             job.handle.abort();
-            if let Some(entry) = self
-                .transcript
-                .last_mut()
+            if let Some(entry) = self.live()
                 .filter(|entry| Some(entry.turn.id) == job.id)
             {
                 entry.turn.status = if error.is_some() {
@@ -4251,12 +4425,13 @@ impl CoreApp {
                 };
                 entry.turn.error.clone_from(&error);
             }
+            self.parked = None;
         }
         self.error = error;
     }
 
     fn follow(&self) -> Task<Message> {
-        if self.pinned { bottom() } else { Task::none() }
+        if self.pinned && self.parked.is_none() { bottom() } else { Task::none() }
     }
 }
 
@@ -4410,6 +4585,20 @@ mod tests {
             ("core-done", 1190, 860, 1.),
             ("core-done-light", 1190, 860, 1.),
             ("core-open", 1000, 1300, 1.),
+            ("core-open-light", 1000, 1300, 1.),
+            ("core-run-light", 1190, 1000, 1.),
+            ("core-away-light", 1190, 800, 1.),
+            ("core-away-small", 640, 700, 1.),
+            ("away-new", 1190, 800, 1.),
+            ("away-new-light", 1190, 800, 1.),
+            ("away-stopped", 1190, 800, 1.),
+            ("away-stopped-small", 640, 700, 1.),
+            ("search-both", 1100, 760, 1.),
+            ("search-both-light", 1100, 760, 1.),
+            ("search-archive", 1100, 760, 1.),
+            ("limits-light", 1100, 1500, 1.),
+            ("privacy", 1100, 1600, 1.),
+            ("core-settings-light", 1200, 1000, 1.),
             ("core-context", 1100, 760, 1.),
             ("core-settings", 1200, 1000, 1.),
         ] {
@@ -4431,6 +4620,13 @@ mod tests {
                 "light-bubbles"
                     | "skim-light"
                     | "core-done-light"
+                    | "core-open-light"
+                    | "core-run-light"
+                    | "core-away-light"
+                    | "away-new-light"
+                    | "search-both-light"
+                    | "core-settings-light"
+                    | "limits-light"
                     | "assist-files-light"
                     | "assist-listen-light"
                     | "light-pictures"
@@ -4507,9 +4703,14 @@ mod tests {
             app.sidebar_motion = Animation::new(w >= 880);
             app.inspector_open = matches!(
                 scene,
-                "settings" | "profile" | "appearance" | "privacy" | "models" | "web-settings"
+                "settings" | "profile" | "appearance" | "privacy" | "models" | "web-settings" | "limits-light"
             );
-            app.settings_section = if scene == "privacy" {
+            app.settings_section = if scene == "limits-light" {
+                "Advanced"
+            } else if scene == "privacy" {
+                app.network = [("socket.connect", true, 5), ("socket.getaddrinfo", false, 700)]
+                    .map(|(event, ok, before)| serde_json::json!({"at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() - before,"event":event,"allowed":ok,"local":ok,"port":if ok {Some(8080)} else {None}}))
+                    .into();
                 "Privacy"
             } else if scene == "models" {
                 "Models"
@@ -4677,6 +4878,7 @@ size: 0,
                         handle,
                         stopping: false,
                         consumes_draft: false,
+                        chat: None,
                     });
                     chat.messages[1].status = crate::domain::Status::Running;
                     if scene.starts_with("web") {
@@ -4841,7 +5043,7 @@ size: 0,
                 }
                 _ => {}
             }
-            if scene.starts_with("core") {
+            if scene.starts_with("core") || scene.starts_with("away-") || scene.starts_with("search-") {
                 core_scene(&mut app, scene);
             }
             if scene == "options" {
@@ -5028,6 +5230,212 @@ size: 0,
         assert!(app.quick_setup && app.setup_tab == SetupTab::Context);
     }
 
+    fn at_work() -> CoreApp {
+        let mut app = connected_for_test();
+        let row = |id: u128, title: &str, kind: &str| serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(id),"title":title,"kind":kind,"folder":"C:\\\\work"})).unwrap();
+        app.conversations = vec![row(1, "Fix the parser", "core"), row(2, "Holiday ideas", "thread"), row(3, "Old work", "core")];
+        app.enter(Space::Core);
+        app.selected = Some(Uuid::from_u128(1));
+        let (_, handle) = Task::<Message>::none().abortable();
+        app.active = Some(Active { epoch: 1, id: None, handle, stopping: false, consumes_draft: true, chat: None });
+        app
+    }
+
+    fn opened(id: u128, text: &str) -> History {
+        serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(id),"title":"Chat","kind":if id == 2 {"thread"} else {"core"},"folder":"C:\\\\work","messages":[
+            {"id":Uuid::from_u128(id * 10),"role":"user","status":"complete","content":text}]})).unwrap()
+    }
+
+    fn begin(app: &mut CoreApp) {
+        let messages = serde_json::from_value(serde_json::json!([{"id":Uuid::from_u128(100),"role":"user","status":"complete","content":"Fix it"},
+            {"id":Uuid::from_u128(101),"role":"assistant","status":"running","content":""}])).unwrap();
+        let _ = app.stream(Ok(Change::Started { id: Uuid::from_u128(101), messages }));
+    }
+
+    fn delta(text: &str) -> Change {
+        Change::Delta { id: Uuid::from_u128(101), text: crate::bridge::Delta { answer: text.into(), reasoning: String::new() } }
+    }
+
+    #[test]
+    fn other_chats_can_be_read_while_a_reply_goes_on() {
+        let mut app = at_work();
+        assert!(!app.can_browse(), "not before the service knows the chat");
+        begin(&mut app);
+        assert!(app.can_browse() && !app.settings_editable());
+        let _ = app.stream(Ok(delta("One")));
+        // The running chat stays as it is when it is chosen again.
+        let _ = app.update(Message::Open(Uuid::from_u128(1)));
+        assert!(!app.away() && app.transcript.len() == 2);
+        let _ = app.update(Message::Opened(Ok(opened(3, "Old question"))));
+        assert!(app.away() && app.busy() && app.selected == Some(Uuid::from_u128(3)));
+        let _ = app.stream(Ok(delta(" two")));
+        assert_eq!(app.transcript.len(), 1);
+        assert_eq!(app.transcript[0].turn.content, "Old question");
+        // A question from the running reply is announced, and nothing is sent to the wrong chat.
+        let ask = serde_json::from_value(serde_json::json!([{"name":"run_command","ok":false,"status":"running","approval":Uuid::nil(),"duration_ms":0,"output":""}])).unwrap();
+        let _ = app.stream(Ok(Change::Tools { id: Uuid::from_u128(101), runs: ask }));
+        assert!(app.asks() && app.transcript[0].turn.tool_runs.is_empty());
+        app.composer = text_editor::Content::with_text("for the old chat");
+        let _ = app.update(Message::Send);
+        assert!(app.composer.text().contains("for the old chat") && app.notice.is_some());
+        let _ = app.update(Message::Escape);
+        assert!(app.busy() && !app.stopping());
+        // Other space, new chat, and back again.
+        let _ = app.update(Message::Core(crate::space::Act::Go(Space::Thread)));
+        assert!(!app.in_core() && app.away() && app.transcript.is_empty() && app.selected.is_none());
+        let _ = app.update(Message::Create);
+        assert!(app.away());
+        let _ = app.update(Message::Open(Uuid::from_u128(1)));
+        assert!(!app.away() && app.in_core() && app.busy() && app.selected == Some(Uuid::from_u128(1)));
+        assert_eq!(app.transcript[1].turn.content, "One two");
+        let _ = app.update(Message::Opened(Ok(opened(3, "Old question"))));
+        assert!(app.composer.text().contains("for the old chat"), "each chat keeps its draft");
+    }
+
+    #[test]
+    fn a_reply_that_ends_elsewhere_leaves_the_chat_on_screen_alone() {
+        let done: Turn = serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(101),"role":"assistant","status":"complete","content":"Fixed"})).unwrap();
+        for ending in 0..2 {
+            let mut app = at_work();
+            begin(&mut app);
+            let _ = app.update(Message::Opened(Ok(opened(3, "Old question"))));
+            let _ = app.stream(if ending == 0 { Ok(Change::Finished(Box::new(done.clone()))) } else { Err("The engine stopped".into()) });
+            assert!(!app.busy() && !app.away() && app.selected == Some(Uuid::from_u128(3)));
+            assert_eq!(app.transcript.len(), 1);
+            assert_eq!(app.transcript[0].turn.content, "Old question");
+            let note = crate::view::note_line(&app).unwrap();
+            assert_eq!(note, if ending == 0 { "The reply in “Fix the parser” is ready." } else { "The reply in “Fix the parser” ended with an error: The engine stopped" });
+            // Neither the empty composer nor the chat on screen says anything about it.
+            assert!(app.notice.is_none() && app.error.is_none() && !app.busy_here());
+        }
+        // On screen it ends as before.
+        let mut app = at_work();
+        begin(&mut app);
+        let _ = app.stream(Ok(Change::Finished(Box::new(done))));
+        assert_eq!(app.transcript[1].turn.content, "Fixed");
+    }
+
+    #[test]
+    fn a_stopped_reply_is_not_called_ready() {
+        let mut app = at_work();
+        app.conversations[0].title = UNNAMED.into();
+        begin(&mut app);
+        let _ = app.update(Message::Create);
+        assert!(app.away() && !app.busy_here() && app.transcript.is_empty() && app.selected.is_none());
+        // Without a name of its own the chat goes by its first message. The empty chat on screen is unnamed too.
+        assert_eq!(crate::view::note_line(&app).unwrap(), "Core is working in “Fix it”.");
+        app.composer = text_editor::Content::with_text("next idea");
+        app.active.as_mut().unwrap().stopping = true;
+        assert_eq!(crate::view::note_line(&app).unwrap(), "Stopping the reply in “Fix it”…");
+        let part: Turn = serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(101),"role":"assistant","status":"cancelled","content":"Half"})).unwrap();
+        let _ = app.stream(Ok(Change::Finished(Box::new(part))));
+        assert_eq!(crate::view::note_line(&app).unwrap(), "The reply in “Fix it” was stopped.");
+        assert!(app.notice.is_none() && app.error.is_none() && app.transcript.is_empty() && app.composer.text().contains("next idea"));
+        // The note stays while other chats are read, takes the name the chat gets, and goes once it is opened.
+        let _ = app.update(Message::Opened(Ok(opened(3, "Old question"))));
+        app.conversations[0].title = "Parser repair".into();
+        assert_eq!(crate::view::note_line(&app).unwrap(), "The reply in “Parser repair” was stopped.");
+        let _ = app.update(Message::Opened(Ok(opened(1, "Fix it"))));
+        assert!(crate::view::note_line(&app).is_none());
+        let _ = app.update(Message::Create);
+        assert!(app.composer.text().contains("next idea"), "the draft waits in the new chat");
+    }
+
+    #[test]
+    fn a_reply_that_fails_or_cannot_be_stopped_elsewhere_says_so_with_its_name() {
+        for (turn, text) in [
+            (serde_json::json!({"id":Uuid::from_u128(101),"role":"assistant","status":"error","error":"Out of memory","content":""}), "The reply in “Fix the parser” ended with an error: Out of memory"),
+            (serde_json::json!({"id":Uuid::from_u128(101),"role":"assistant","status":"error","content":""}), "The reply in “Fix the parser” ended with an error."),
+        ] {
+            let mut app = at_work();
+            begin(&mut app);
+            let _ = app.update(Message::Create);
+            let _ = app.stream(Ok(Change::Finished(Box::new(serde_json::from_value(turn).unwrap()))));
+            assert_eq!(crate::view::note_line(&app).unwrap(), text);
+            let _ = app.update(Message::DismissEnded);
+            assert!(crate::view::note_line(&app).is_none());
+        }
+        let mut app = at_work();
+        begin(&mut app);
+        let _ = app.update(Message::Create);
+        let _ = app.update(Message::StopResult(1, Err("No answer".into())));
+        assert!(app.error.is_none() && crate::view::note_line(&app).unwrap().ends_with("No answer"));
+        // In its own chat an ending needs no note.
+        let mut app = at_work();
+        begin(&mut app);
+        assert!(app.busy_here());
+        app.abort_stream(None);
+        assert!(app.ended.is_none() && app.transcript[1].turn.status == Status::Cancelled);
+    }
+
+    /// Two modes, an archive and a project, as in the independent test.
+    fn library() -> CoreApp {
+        let mut app = connected_for_test();
+        let row = |id: u128, title: &str, kind: &str, archived: bool, project: Option<u128>| {
+            serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(id),"title":title,"kind":kind,"archived":archived,"project_id":project.map(Uuid::from_u128)})).unwrap()
+        };
+        app.conversations = vec![
+            row(1, "Python Bounded Output Test", "core", false, None), row(2, "Calculating Future Date Within Story", "thread", false, None),
+            row(3, "Old dates", "thread", true, None), row(4, "Old probe", "core", true, None), row(5, "Budget", "thread", false, Some(9)),
+        ];
+        app
+    }
+
+    fn look(app: &mut CoreApp, text: &str, hits: &[u128]) -> (String, Vec<u128>, usize) {
+        let _ = app.update(Message::FilterHistory(text.into()));
+        let found = hits.iter().map(|id| (Uuid::from_u128(*id), crate::domain::SearchHit { snippet: text.into(), messages: vec![Uuid::from_u128(id * 10)] })).collect();
+        let _ = app.update(Message::Found(app.query_epoch, Ok(found)));
+        (crate::view::found_line(app), app.matches().iter().map(|c| c.id.as_u128()).collect(), app.matches_elsewhere())
+    }
+
+    #[test]
+    fn a_search_counts_what_it_lists_in_both_modes() {
+        for space in [Space::Core, Space::Thread] {
+            let mut app = library();
+            app.enter(space);
+            let _ = app.update(Message::SearchHistory);
+            assert_eq!(look(&mut app, "February 15", &[2]), ("1 chat in Thread".into(), vec![2], 0));
+            assert_eq!(app.search_result(), Some(Uuid::from_u128(2)));
+            assert_eq!(look(&mut app, "ERR-one", &[1]), ("1 chat in Core".into(), vec![1], 0));
+            assert_eq!(app.search_result(), Some(Uuid::from_u128(1)));
+            // A title counts as much as a message, and the current mode comes first.
+            let (line, ids, _) = look(&mut app, "at", &[1, 2]);
+            assert_eq!(line, "2 chats: 1 in Thread, 1 in Core");
+            assert_eq!(ids, if space == Space::Core { [1, 2] } else { [2, 1] });
+            // Nothing here, but something in the archive. The words stay on the way there.
+            assert_eq!(look(&mut app, "leap", &[3, 4]), ("No matches in active chats".into(), vec![], 2));
+            assert_eq!(app.search_result(), None);
+            let _ = app.update(Message::ArchivedList);
+            assert_eq!((app.history_query.as_str(), crate::view::found_line(&app).as_str()), ("leap", "2 chats: 1 in Thread, 1 in Core"));
+            assert_eq!(look(&mut app, "zzz", &[]), ("No matches in archived chats".into(), vec![], 0));
+            // A chat that is only in a project, or that is gone, is neither counted nor promised.
+            let _ = app.update(Message::ArchivedList);
+            assert_eq!(look(&mut app, "budget", &[77]), ("No matches in active chats".into(), vec![], 0));
+        }
+    }
+
+    #[test]
+    fn a_match_from_the_other_mode_opens_there() {
+        let mut app = library();
+        app.enter(Space::Core);
+        let _ = app.update(Message::SearchHistory);
+        look(&mut app, "February 15", &[2]);
+        let _ = app.update(Message::Opened(Ok(opened(2, "February 15"))));
+        assert!(!app.in_core() && app.selected == Some(Uuid::from_u128(2)));
+        let _ = app.update(Message::SearchHistory);
+        look(&mut app, "ERR-one", &[1]);
+        let _ = app.update(Message::Opened(Ok(opened(1, "ERR-one"))));
+        assert!(app.in_core() && app.selected == Some(Uuid::from_u128(1)));
+        let _ = app.update(Message::Found(app.query_epoch, Err("offline".into())));
+        assert!(app.search_failed && app.error.is_none());
+    }
+
+    #[test]
+    fn the_build_is_named() {
+        let line = crate::update::build();
+        assert!(line.starts_with(crate::update::KIND) && line.contains(crate::update::BUILD) && crate::update::BUILD.len() == 10, "{line}");
+    }
+
     #[test]
     fn mono_navigation_and_busy_feedback() {
         let (mut app, _) = CoreApp::boot();
@@ -5053,6 +5461,7 @@ size: 0,
             handle,
             stopping: false,
             consumes_draft: false,
+            chat: None,
         });
         let _ = app.update(Message::SearchHistory);
         assert!(app.search_open && app.busy());
@@ -5095,6 +5504,7 @@ size: 0,
             handle,
             stopping: false,
             consumes_draft: true,
+            chat: None,
         });
         let _ = app.update(typed('x'));
         assert_eq!(app.composer.text(), "sent", "still being sent");
@@ -5176,7 +5586,7 @@ size: 0,
         if matches!(scene, "core-home" | "core-start" | "core-folders") {
             return;
         }
-        if scene == "core-settings" {
+        if scene.starts_with("core-settings") {
             app.inspector_open = true;
             app.inspector_settings = true;
             app.settings_section = "Agents & tools";
@@ -5192,9 +5602,14 @@ size: 0,
             ok("search_text", 40, serde_json::json!({"text":"discount","path":folder}), serde_json::json!({"text":"shop/cart.py:12: discount","count":4})),
             ok("read_file", 4, serde_json::json!({"path":file}), serde_json::json!({"path":file,"text":"def total(items):","start":1,"end":60,"total":60})),
             ok("read_file", 4, serde_json::json!({"path":format!("{folder}\\tests\\test_cart.py")}), serde_json::json!({"path":"","text":"","start":1,"end":60,"total":60})),
-            serde_json::json!({"name":"run_command","ok":false,"status":"failed","error_code":"unsuccessful_result","duration_ms":2900,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"exit_code\":1,\"output\":\"F..                                      [100%]\\nE   assert 92.0 == 90.0\\n1 failed, 2 passed in 0.31s\",\"timed_out\":false}"}),
+            serde_json::json!({"name":"run_command","ok":false,"status":"failed","error_code":"unsuccessful_result","duration_ms":2900,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"exit_code\":1,\"output\":\"F..                                      [100%]\\nE   assert 92.0 == 90.0\\n1 failed, 2 passed in 0.31s\",\"errors\":\"cart.py:9: DeprecationWarning: use total()\",\"timed_out\":false}"}),
             ok("edit_file", 6, serde_json::json!({"path":file}), serde_json::json!({"path":file,"added":2,"removed":1,"created":false,"diff":"@@ -10,5 +10,6 @@\n def total(items, discount=0):\n     subtotal = sum(i.price * i.count for i in items)\n-    return subtotal * (1 - discount) + shipping(items)\n+    # Shipping is part of the discount since version 2.\n+    return (subtotal + shipping(items)) * (1 - discount)\n"})),
         ];
+        if scene.ends_with("-light") {
+            // The same file in two parts, and a script handed over in quotes.
+            runs.insert(3, ok("read_file", 4, serde_json::json!({"path":file}), serde_json::json!({"path":file,"text":"","start":61,"end":90,"total":90})));
+            runs.push(ok("run_command", 400, serde_json::json!({"command":"@'\nfrom shop.cart import total\nprint(total([], 0.1))\n'@ | python -","folder":folder}), serde_json::json!({"exit_code":0,"output":"0.0"})));
+        }
         let mut turn = serde_json::json!({"id":Uuid::from_u128(2),"role":"assistant","status":"running","content":"","reasoning":"x",
             "updates":[{"text":"I’ll look at how totals are calculated first.","tools":1},{"text":"The discount leaves out shipping. A test shows it, so I’m fixing that line.","tools":5}],
             "metrics":{"core_context_tokens":{"value":11840,"source":"estimate"},"core_context_budget":{"value":22937,"source":"app"},"total_ms":{"value":74000,"source":"app"}}});
@@ -5203,7 +5618,7 @@ size: 0,
                 turn["updates"].as_array_mut().unwrap().push(serde_json::json!({"text":"The work is ready. Now a second reading, by someone who only knows your request and the result.","tools":6}));
                 turn["work"] = serde_json::json!({"stage":"checking","verification":"own_tests","tests":{"command":"pytest","passed":3,"failed":0,"ok":true}});
             }
-            "core-run" | "core-run-small" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"output\":\"collected 3 items\\n..\"}"})),
+            "core-run" | "core-run-small" | "core-run-light" | "core-away-light" | "core-away-small" | "away-new" | "away-new-light" | "away-stopped" | "away-stopped-small" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"output\":\"collected 3 items\\n..\"}"})),
             "core-ask" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","approval":Uuid::nil(),"duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder,"seconds":120},"output":""})),
             "core-ask-edit" => runs.push(serde_json::json!({"name":"edit_file","ok":false,"status":"running","approval":Uuid::nil(),"duration_ms":0,"inputs":{"path":file,"old":"def shipping(items):\n    return 5","new":"def shipping(items):\n    return 0 if len(items) > 3 else 5","all":false},"output":""})),
             _ => {
@@ -5221,13 +5636,51 @@ size: 0,
         turn["tool_runs"] = runs.into();
         if turn["status"] == "running" {
             let (_, handle) = Task::<Message>::none().abortable();
-            app.active = Some(Active { epoch: 1, id: Some(Uuid::from_u128(2)), handle, stopping: false, consumes_draft: false });
+            app.active = Some(Active { epoch: 1, id: Some(Uuid::from_u128(2)), handle, stopping: false, consumes_draft: false, chat: None });
             app.core.since = app.now.checked_sub(Duration::from_secs(41));
         }
         app.apply_history(serde_json::from_value(serde_json::json!({"id":Uuid::nil(),"title":"Totals are wrong with a discount","kind":"core","folder":folder,"access":"edit","messages":[
             {"id":Uuid::from_u128(1),"role":"user","status":"complete","content":"The total is too high when I use a discount code. Find out why and fix it."}, turn]})).unwrap());
-        if scene == "core-open" {
+        if scene == "core-open-light" {
+            app.core.toggled.insert((Uuid::from_u128(2), 7));
+        }
+        if scene.starts_with("core-open") {
             app.core.opened.insert(Uuid::from_u128(2));
+        }
+        if scene.starts_with("search-") {
+            let row = |id: u128, title: &str, kind: &str, archived: bool| {
+                serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(id),"title":title,"kind":kind,"archived":archived})).unwrap()
+            };
+            app.conversations = vec![
+                row(31, "Python bounded output test", "core", false), row(32, "Calculating a future date within a story", "thread", false),
+                row(33, "Version comparison probe", "core", false), row(34, "Older probe", "core", true),
+            ];
+            let _ = app.update(Message::SearchHistory);
+            let _ = app.update(Message::FilterHistory("probe".into()));
+            let ids: &[u128] = if scene == "search-archive" { &[34] } else { &[31, 32, 33, 34] };
+            let hits = ids.iter().map(|id| (Uuid::from_u128(*id), crate::domain::SearchHit { snippet: "…a small probe that prints".into(), messages: vec![Uuid::nil()] })).collect();
+            let _ = app.update(Message::Found(app.query_epoch, Ok(hits)));
+            if scene == "search-archive" {
+                app.history_query = "small".into();
+            }
+        }
+        if scene.starts_with("away-") {
+            if let Some(job) = app.active.as_mut() {
+                job.chat = Some(Uuid::nil());
+            }
+            let _ = app.update(Message::Create);
+            if scene.starts_with("away-stopped") {
+                app.abort_stream(None);
+            }
+        }
+        if scene.starts_with("core-away") {
+            if let Some(job) = app.active.as_mut() {
+                job.chat = Some(Uuid::nil());
+            }
+            app.park();
+            app.apply_history(serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(5),"title":"Add a health check","kind":"core","folder":folder,"access":"edit","messages":[
+                {"id":Uuid::from_u128(11),"role":"user","status":"complete","content":"Add a health check to the service."},
+                {"id":Uuid::from_u128(12),"role":"assistant","status":"complete","content":"`GET /health` now answers with the version and how long the service has been running."}]})).unwrap());
         }
         if scene == "core-context" {
             app.quick_setup = true;
@@ -5343,7 +5796,7 @@ size: 0,
         let _ = app.update(Message::Found(epoch, Ok(hits.clone())));
         let _ = app.update(Message::MatchAt(0));
         assert_eq!(app.found, Some(0));
-        let _ = app.update(Message::ArchivedList);
+        let _ = app.update(Message::FilterHistory("Other".into()));
         let _ = app.update(Message::Found(epoch, Ok(hits)));
         assert!(app.hits.is_empty() && app.found.is_none());
     }

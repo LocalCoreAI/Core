@@ -29,7 +29,7 @@ from backend.tool_registry import ToolCall, execute
     ('{"expression":"__import__(\"os\")"}', None),
     ('{"expression":"1","expression":"2"}', None),
     ('{"expression":"1","other":"2"}', None),
-    ('{"expression":"1//2"}', None),
+    ('{"expression":"7//2"}', "3"),
     ('{"expression":3}', None),
 ])
 def test_calculator_is_exact_and_rejects_out_of_scope_arguments(raw, value):

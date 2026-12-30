@@ -156,9 +156,10 @@ impl CoreApp {
     }
 
     fn go(&mut self, space: Space) -> Task<Message> {
-        if self.core.space == space || !self.connected() || self.busy() || self.switching() || self.saving {
+        if self.core.space == space || !self.can_browse() {
             return Task::none();
         }
+        self.park();
         self.remember_draft();
         self.clear_search();
         let back = self.core.left.take();

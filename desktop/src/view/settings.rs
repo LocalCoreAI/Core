@@ -43,7 +43,7 @@ const SECTIONS: [(&str, &str, &str, &str); 10] = [
         "Models",
         "\u{e950}",
         "Which model answers, how much it can read, and how hard it thinks.",
-        "provider local inference connect reasoning optimization effort engine memory",
+        "provider local inference connect reasoning optimization effort engine memory context window size",
     ),
     (
         "Agents & tools",
@@ -96,6 +96,18 @@ pub fn matching_sections(query: &str) -> Vec<&'static str> {
         .filter(|(name, _, _, words)| format!("{} {words}", name.to_lowercase()).contains(&search))
         .map(|(name, ..)| *name)
         .collect()
+}
+
+/// When something happened, in words. The service sends seconds since 1970.
+fn ago(at: Option<u64>) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    match at.map(|at| now.saturating_sub(at)) {
+        None => "Time unknown".into(),
+        Some(0..10) => "Just now".into(),
+        Some(s @ 10..60) => format!("{s} s ago"),
+        Some(s @ 60..3600) => format!("{} min ago", s / 60),
+        Some(s) => format!("{} h {} min ago", s / 3600, s % 3600 / 60),
+    }
 }
 
 fn wants_context(search: &str) -> bool {
@@ -347,7 +359,7 @@ fn editor<'a>(
                 if matches!(state, text_editor::Status::Focused { .. }) {
                     skin.accent
                 } else {
-                    skin.line
+                    skin.edge
                 },
             ),
         })
@@ -1379,29 +1391,18 @@ fn privacy<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
         let mut list = column![].spacing(7);
         for e in app.network.iter().take(6) {
             let target = if e["allowed"].as_bool().unwrap_or(false) {
-                format!(
-                    "{} {}",
-                    if e["local"] == true {
-                        "loopback"
-                    } else {
-                        "external"
-                    },
-                    e["port"]
-                        .as_u64()
-                        .map(|p| p.to_string())
-                        .unwrap_or_default()
-                )
+                let place = if e["local"] == true { "on this PC" } else { "internet" };
+                e["port"].as_u64().map_or_else(|| place.to_owned(), |port| format!("{place}, port {port}"))
             } else {
-                "blocked".to_string()
+                "blocked by Core".to_string()
             };
-            let at = e["at"]
-                .as_str()
-                .map_or_else(|| e["at"].to_string(), str::to_owned);
+            let what = match e["event"].as_str().unwrap_or("") {
+                "socket.getaddrinfo" | "socket.gethostbyname" => "Looked up an address",
+                "socket.sendto" | "socket.sendmsg" => "Sent data",
+                _ => "Opened a connection",
+            };
             list = list.push(
-                text(format!(
-                    "{at}   {}   {target}",
-                    e["event"].as_str().unwrap_or("")
-                ))
+                text(format!("{}  ·  {what}  ·  {target}", ago(e["at"].as_u64())))
                 .size(13)
                 .color(skin.muted),
             );
@@ -1689,9 +1690,14 @@ fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
             crate::update::CURRENT
         ),
     ));
+    let build = kit.row(
+        if crate::update::KIND == "Release" { "Release build" } else { "Preview build" },
+        crate::update::build(),
+        kit.button("Copy", Some(Message::CopyDiagnostics(format!("Core {} · {}", crate::update::CURRENT, crate::update::build()))), Tone::Soft),
+    );
     if !app.updatable {
         return vec![
-            kit.card([version]),
+            kit.card([version, build]),
             kit.group(
                 "Updates",
                 [padded(subtitle(
@@ -1769,7 +1775,7 @@ fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
             .spacing(8),
         ));
     }
-    vec![kit.card([version]), kit.group("Updates", updates)]
+    vec![kit.card([version, build]), kit.group("Updates", updates)]
 }
 
 fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &str) -> Vec<El<'a>> {
@@ -1802,10 +1808,9 @@ fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &st
     };
     let found = wants_context(search);
     let mut groups = Vec::new();
-    if found {
-        groups.push(kit.group("Matching setting", [cap()]));
-    }
+    // How much the engine loaded and how much of it a chat may use answer the same search.
     let mut context = engine_window(app, kit);
+    context.push(cap());
     context.push(kit.wide(
         "Conversation context",
         "What to keep when a chat grows long.",
@@ -1816,10 +1821,7 @@ fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &st
             Message::PickContextPolicy,
         ),
     ));
-    if !found {
-        context.push(cap());
-    }
-    groups.push(kit.group("Context", context));
+    groups.push(kit.group(if found { "Matching settings" } else { "Context" }, context));
 
     let mut answers = vec![limit(
         app,
@@ -1852,7 +1854,7 @@ fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &st
         groups.push(
             column![
                 kit.group(
-                    "Agent budget",
+                    "Limits for one Thread reply",
                     [
                         (TokenLimit::ToolCalls, Some(agent.calls)),
                         (TokenLimit::AgentRounds, Some(agent.rounds)),
@@ -1865,7 +1867,7 @@ fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &st
                     ]
                     .map(|(field, value)| limit(app, kit, field, value))
                 ),
-                subtitle("Work stops at the first limit it reaches. With Web on, 6 or more calls get 8 extra for looking things up.", skin)
+                subtitle("Thread stops at the first limit it reaches. With Web on, 6 or more calls get 8 extra for looking things up. A Core task has its own limit of 80 model requests. From this page it uses the chat cap, the output limit, the thinking threshold and the deadline.", skin)
             ]
             .spacing(11)
             .into(),
@@ -1892,7 +1894,7 @@ fn limit<'a>(app: &'a CoreApp, kit: &Kit, field: TokenLimit, saved: Option<u32>)
         TokenLimit::Thinking => (
             "Thinking threshold",
             "Automatic",
-            "1–32,767 tokens. Must be below the output limit.",
+            "1–32,767 tokens for each model request, in Thread and Core. A task with many requests adds up to more. Must be below the output limit.",
         ),
         TokenLimit::AnswerReserve => (
             "Answer reserve",
@@ -1906,9 +1908,9 @@ fn limit<'a>(app: &'a CoreApp, kit: &Kit, field: TokenLimit, saved: Option<u32>)
         ),
         TokenLimit::ToolCalls => ("Tool call limit", "Calls", "1–16 per run · default 6."),
         TokenLimit::AgentRounds => (
-            "Inference round limit",
-            "Rounds",
-            "2–12 model requests per run · default 5.",
+            "Model request limit",
+            "Requests",
+            "How often the model is asked for one reply. Looking something up and then answering takes 2. 2–12 · default 5.",
         ),
         TokenLimit::WallTime => (
             "Run deadline in seconds",
@@ -1918,12 +1920,12 @@ fn limit<'a>(app: &'a CoreApp, kit: &Kit, field: TokenLimit, saved: Option<u32>)
         TokenLimit::AgentThinking => (
             "Total reasoning limit",
             "Automatic",
-            "0–32,768 tokens across all rounds.",
+            "0–32,768 tokens for all requests of one Thread reply together.",
         ),
         TokenLimit::VerificationAttempts => (
             "Verification attempts",
             "Attempts",
-            "1–6 tries at passing a check · default 3.",
+            "How often Core checks code in a reply. 3 means one check and up to two repairs. 1–6 · default 3.",
         ),
     };
     let draft = app.token_limit_edits.get(&field);

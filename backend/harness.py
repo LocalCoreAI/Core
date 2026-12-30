@@ -9,7 +9,9 @@ from dataclasses import dataclass, field
 from time import monotonic
 
 from .agent import announces, run_agent
-from .identity import enforced, name_of, stamped, wrong_dates
+from .identity import enforced, name_of, said_before, set_days, stamped, wrong_dates
+from .record import settled, streams
+from .spans import right_steps
 from .persona import CALCULATING, THINKING, WEB_GUIDANCE, WEB_OFF, closing, compose, core_prompt, included, today_line
 from .budget import estimate_tokens, allocate_reasoning, fit_prompt
 from .contracts import (
@@ -23,7 +25,7 @@ from . import documents as documents_module, memory
 from .knowledge import load, retrieve, with_tables
 from .store import Store
 from .tool_registry import WEB_PERMISSIONS, LocalRequest, Tool, ToolContext, ToolRegistry, execute, record_for
-from .tool_routing import BASICS, DISPLAY_NOTICE, excludes_execution, programming_request, screen_program, select_tools, WANTS_CHECK
+from .tool_routing import BASICS, EXPLAIN_ONLY, HOW_TO, asks_for_python, DISPLAY_NOTICE, excludes_execution, programming_request, screen_program, select_tools, WANTS_CHECK
 from .tools import REGISTRY
 from .memory import ordered
 from .recall import web_memory
@@ -486,6 +488,7 @@ class Harness:
         outcome = "generation_error"
         samples: list[Metrics] = []
         request = next((item.content for item in reversed(job.visible_messages) if item.role == "user"), "")
+        earlier = said_before(job.visible_messages)
         context = ToolContext(plan.settings, trusted_tests=plan.trusted_tests, request=request)
         context.state["documents"] = job.documents
         context.state.update(store=self.store, project=job.project, chat=job.conversation_id, message=message.id, memories=list(job.memories))
@@ -759,6 +762,8 @@ class Harness:
                 hold_to_facts()
             terminal = await finish_answer(terminal)
             hold_to_facts()
+            hold_to_record()
+            hold_to_steps()
             return terminal
 
         async def finish_answer(terminal):
@@ -812,7 +817,7 @@ class Harness:
         def look(answer, known):
             found = checks.review(answer, request, message.tool_runs, known)
             if plan.settings.date_awareness and included(plan.settings, plan.context.provider_context_window):
-                for start, end, new in wrong_dates(answer, request, date.today()):
+                for start, end, new in wrong_dates(answer, request, date.today(), set_days(request, earlier)):
                     found.count("facts")
                     found.add("facts", answer[max(0, start - 60):end + 60], f"Today is {today_line()[9:-1]}. Correct the date and everything you worked out from it.")
             return found
@@ -822,7 +827,7 @@ class Harness:
             if not included(plan.settings, plan.context.provider_context_window):
                 return
             answer = message.content[len(opening):]
-            fixed, changes = enforced(answer, request, plan.settings, date.today())
+            fixed, changes = enforced(answer, request, plan.settings, date.today(), earlier)
             facts_fixed.extend(changes)
             if fixed != answer:
                 message.content = opening + fixed
@@ -830,6 +835,36 @@ class Harness:
                 emit("answer_delta", text=message.content)
             if facts_fixed:
                 message.checks = [*(check for check in message.checks if check.kind != "facts"), AnswerCheck(kind="facts", count=len(facts_fixed), status="corrected", detail=" ".join(facts_fixed)[:600])]
+                emit("checks_update", checks=message.checks)
+
+        def hold_to_record():
+            """What ran is on record, so a wrong word about it or a retyped output is put right too."""
+            if plan.answer_tool or plan.local_request:
+                return
+            blocked = plan.context.policy.unavailable_tools.get("python", "") if plan.context.policy else ""
+            answer = message.content[len(opening):]
+            asked = bool(answer.strip()) and plan.settings.verification != "off" and asks_for_python(request)
+            lesson = bool(programming_request(request) or EXPLAIN_ONLY.match(request) or HOW_TO.match(request))
+            fixed, changes = settled(answer, request, message.tool_runs, asked, blocked, lesson)
+            if fixed != answer:
+                message.content = opening + fixed
+                emit("answer_reset")
+                emit("answer_delta", text=message.content)
+                message.checks = [*message.checks, AnswerCheck(kind="facts", count=len(changes), status="corrected", detail=" ".join(changes)[:600])]
+                emit("checks_update", checks=message.checks)
+
+        def hold_to_steps():
+            """The final date can come from a tool while the steps to it are made up. The calendar settles both."""
+            if plan.answer_tool or plan.local_request:
+                return
+            stated, made_up = set_days(request, earlier)
+            answer = message.content[len(opening):]
+            fixed, changes = right_steps(answer, request, stated or made_up or date.today(), streams(message.tool_runs))
+            if fixed != answer:
+                message.content = opening + fixed
+                emit("answer_reset")
+                emit("answer_delta", text=message.content)
+                message.checks = [*message.checks, AnswerCheck(kind="facts", count=len(changes), status="corrected", detail=" ".join(changes)[:600])]
                 emit("checks_update", checks=message.checks)
 
         def summary(before, after, changed):

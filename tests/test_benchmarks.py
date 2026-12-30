@@ -38,6 +38,13 @@ def test_manual_grades_are_separate_from_completion_and_truncations_still_cost()
     assert pareto_frontier(stats | {"costlier": stats["a"] | {"tokens_per_success": 125}}) == ["a"]
 
 
+def test_behavior_rules_tell_right_from_wrong_and_test_the_shipped_instruction():
+    from backend.core_agent import PROMPT
+    from benchmarks import behavior
+    assert behavior.validate() == 0
+    assert behavior.PROMISE in PROMPT
+
+
 def test_structured_and_schedule_grades_validate_types_and_capacity():
     assert grade('{"count": 1}', {"expected_json": {"count": 1}})
     assert not grade('{"count": true}', {"expected_json": {"count": 1}})

@@ -229,7 +229,7 @@ class PromptMessage(Contract):
 class HistorySearch(Contract):
     text: Annotated[str, StringConstraints(strip_whitespace=True,min_length=2,max_length=150)]
     project: UUID | None = None
-    archived: bool = False
+    archived: bool | None = False    # None looks in both
 
 
 class ConversationTitle(Contract):

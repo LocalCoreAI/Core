@@ -17,7 +17,9 @@ if(!$version -or !$fileVersion){throw 'Version not found'}
 $env:CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=/build"
 $flags=@("build","--locked","--release")
 if($Offline){$flags+="--offline"}
+$env:CORE_RELEASE="1"
 cargo @flags
+Remove-Item Env:CORE_RELEASE
 if($LASTEXITCODE){throw 'Desktop build failed'}
 $target=if($env:CARGO_TARGET_DIR){$env:CARGO_TARGET_DIR}else{"target"}
 $Output=(New-Item -ItemType Directory -Force $Output).FullName

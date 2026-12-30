@@ -103,6 +103,8 @@ pub struct Skin {
     surface: Color,
     hover: Color,
     line: Color,
+    /// The outline of something to type in or pick from. Clear enough to find in the light theme.
+    edge: Color,
     ink: Color,
     muted: Color,
     accent: Color,
@@ -121,9 +123,10 @@ impl Skin {
                 panel: rgb(238, 238, 235),
                 surface: Color::WHITE,
                 hover: rgb(230, 230, 226),
-                line: rgb(208, 208, 203),
+                line: rgb(188, 188, 182),
+                edge: rgb(126, 126, 121),
                 ink: rgb(23, 23, 22),
-                muted: rgb(82, 82, 79),
+                muted: rgb(68, 68, 65),
                 accent: rgb(23, 23, 22),
                 accent_ink: Color::WHITE,
                 accent_bg: rgb(214, 214, 209),
@@ -137,6 +140,7 @@ impl Skin {
             surface: rgb(33, 33, 35),
             hover: rgb(44, 44, 46),
             line: rgb(60, 60, 63),
+            edge: rgb(122, 122, 126),
             ink: rgb(243, 243, 241),
             muted: rgb(178, 178, 174),
             accent: rgb(243, 243, 241),
@@ -224,7 +228,7 @@ fn input<'a>(skin: Skin, placeholder: &str, value: &str) -> iced::widget::TextIn
                 if matches!(status, text_input::Status::Focused { .. }) {
                     skin.accent
                 } else {
-                    skin.line
+                    skin.edge
                 },
             ),
             ..text_input::default(theme, status)
@@ -284,7 +288,7 @@ fn icon<'a>(code: &'static str, size: f32) -> iced::widget::Text<'a> {
 fn hint<'a>(widget: impl Into<Element<'a, Message>>, label: &'a str) -> Element<'a, Message> {
     tooltip(
         widget,
-        text(label).size(12).color(Color::WHITE),
+        text(label).size(13).color(Color::WHITE),
         tooltip::Position::Bottom,
     )
     .delay(std::time::Duration::from_millis(400))
@@ -633,7 +637,7 @@ fn project_editor(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         subtitle("Project name",skin),
         input(skin,"Name",&app.project_name).id("project-name").on_input(Message::ProjectName).on_submit(Message::SaveProject),
         subtitle("Instructions for every chat in this project (optional)",skin),
-text_editor(&app.instructions).placeholder("Add conventions, constraints or goals…").height(105).padding(12).on_action(Message::Instructions).style(move |_,status|text_editor::Style{background:skin.surface.into(),border:border::rounded(10).width(1).color(if matches!(status,text_editor::Status::Focused{..}){skin.accent}else{skin.line}),placeholder:skin.muted,value:skin.ink,selection:skin.accent_bg}),
+text_editor(&app.instructions).placeholder("Add conventions, constraints or goals…").height(105).padding(12).on_action(Message::Instructions).style(move |_,status|text_editor::Style{background:skin.surface.into(),border:border::rounded(10).width(1).color(if matches!(status,text_editor::Status::Focused{..}){skin.accent}else{skin.edge}),placeholder:skin.muted,value:skin.ink,selection:skin.accent_bg}),
         divider(skin),text("Project access").font(semibold()),
 subtitle("Inherit follows global permissions, including any approval prompts. It grants nothing new. Block always denies access here. Alt+1–6 toggles each row.",skin)
     ].spacing(10).padding(iced::Padding::ZERO.right(16));
@@ -726,32 +730,62 @@ fn project_permission(k: &str) -> &str {
     }
 }
 
+fn space_chats(space: crate::domain::Space) -> &'static str {
+    match space {
+        crate::domain::Space::Thread => "Thread chats",
+        crate::domain::Space::Core => "Core chats",
+    }
+}
+
+fn chats(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "chat" } else { "chats" })
+}
+
+/// What a search found, in numbers that agree with the list below it.
+fn search_line(app: &CoreApp, found: &[&crate::domain::Conversation]) -> String {
+    let place = if app.archived { "archived chats" } else { "active chats" };
+    let core = found.iter().filter(|c| c.kind == crate::domain::Space::Core).count();
+    let more = if found.iter().filter(|c| app.hits.contains_key(&c.id)).count() >= 100 { "+" } else { "" };
+    match (found.len(), core) {
+        (0, _) => format!("No matches in {place}"),
+        (n, 0) => format!("{}{more} in Thread", chats(n)),
+        (n, core) if n == core => format!("{}{more} in Core", chats(n)),
+        (n, core) => format!("{}{more}: {} in Thread, {core} in Core", chats(n), n - core),
+    }
+}
+
+fn search_summary<'a>(app: &'a CoreApp, found: &[&crate::domain::Conversation], skin: Skin) -> Element<'a, Message> {
+    let other = app.matches_elsewhere();
+    let short = app.history_query.trim().chars().count() < 2;
+    container(
+        column![
+            subtitle(if app.searching { "Searching messages…".to_owned() } else { search_line(app, found) }, skin),
+            (app.search_failed && !app.searching).then(|| subtitle("Messages could not be searched. Only titles are compared.", skin)),
+            short.then(|| subtitle("Titles only. Type two characters to search messages too.", skin)),
+            (other > 0 && !app.searching).then(|| action(
+                if app.archived { format!("Show {} not in the archive", chats(other)) } else { format!("Show {} in the archive", chats(other)) },
+                Some(Message::ArchivedList),
+                skin,
+                ButtonLook::Line
+            )),
+        ]
+        .spacing(6),
+    )
+    .padding([4, 12])
+    .into()
+}
+
 fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column<'_, Message> {
-    let available = app.connected() && !app.busy() && !app.switching();
     let mut history = column![].spacing(1).width(Fill);
     let query = if dialog {
         app.history_query.trim().to_lowercase()
     } else {
         String::new()
     };
-    if dialog && (app.searching || !app.hits.is_empty()) {
-        history = history.push(
-            container(subtitle(
-                if app.searching {
-                    "Searching messages…".to_owned()
-                } else if app.hits.len() == 1 {
-                    "1 chat with matching text".to_owned()
-                } else {
-                    format!(
-                        "{}{} chats with matching text",
-                        app.hits.len(),
-                        if app.hits.len() == 100 { "+" } else { "" }
-                    )
-                },
-                skin,
-            ))
-            .padding([4, 12]),
-        );
+    let looking = !query.is_empty();
+    let found = if looking { app.matches() } else { vec![] };
+    if looking {
+        history = history.push(search_summary(app, &found, skin));
     }
     let first = if dialog {
         app.search_result()
@@ -770,20 +804,22 @@ fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column
     }
     for pinned in [true, false] {
         let mut group = String::new();
-        let mut rows: Vec<_> = app.conversations.iter().filter(|c| {
-            c.archived == (dialog && app.archived)
-                && app.listed(c)
-                && app.is_favorite(c.id) == pinned
-                && (query.is_empty()
-                    || c.title.to_lowercase().contains(&query)
-                    || app.hits.contains_key(&c.id))
-        })
-        .collect();
-        if app.in_core() && !pinned {
+        // A search shows exactly what it counted.
+        let mut rows: Vec<_> = if looking {
+            if pinned { vec![] } else { found.clone() }
+        } else {
+            app.conversations
+                .iter()
+                .filter(|c| c.archived == (dialog && app.archived) && app.listed(c) && app.is_favorite(c.id) == pinned)
+                .collect()
+        };
+        if app.in_core() && !pinned && !looking {
             rows.sort_by_key(|c| folders.iter().position(|f| *f == c.folder.as_deref().unwrap_or_default()));
         }
         for item in rows {
-            let date = if pinned {
+            let date = if looking {
+                space_chats(item.kind).to_owned()
+            } else if pinned {
                 "Pinned".into()
             } else if app.in_core() {
                 item.folder.as_deref().map_or("No folder", core::folder_name).to_owned()
@@ -807,7 +843,9 @@ fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column
             let hit = if dialog { app.hits.get(&item.id) } else { None };
             let chat_button = button(column![
                 container(
-                    text(if app.has_draft(item.id) {
+                    text(if app.working_chat() == Some(item.id) {
+                        Cow::Owned(format!("{} · {}", if app.asks() { "Waiting" } else { "Working" }, ellipsize(&item.title, 16)))
+                    } else if app.has_draft(item.id) {
                         Cow::Owned(format!("Draft · {}", ellipsize(&item.title, 18)))
                     } else {
                         ellipsize(&item.title, if dialog { 62 } else { 25 })
@@ -830,7 +868,7 @@ fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column
             ])
             .width(Fill)
             .padding([9, 12])
-            .on_press_maybe(available.then_some(Message::Open(item.id)))
+            .on_press_maybe(app.can_browse().then_some(Message::Open(item.id)))
             .style(move |_, status| button::Style {
                 text_color: skin.ink,
                 ..styled(
@@ -846,12 +884,10 @@ fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column
             history = history.push(hint(chat_button, item.title.as_str()));
         }
     }
-    if !any && !(dialog && app.searching) {
+    if !any && !looking {
         history = history.push(
             container(subtitle(
-                if !query.is_empty() {
-                    "No matches"
-                } else if app.checking {
+                if app.checking {
                     "Loading chats…"
                 } else {
                     if app.connected() {
@@ -888,7 +924,7 @@ fn nav<'a>(
         row![
             icon(glyph, 17.),
             text(title).size(15).width(Fill),
-            text(shortcut).size(12)
+            text(shortcut).size(13)
         ]
         .align_y(Alignment::Center)
         .spacing(12),
@@ -942,10 +978,13 @@ fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Eleme
     } else if !app.source_list.is_empty() {
         pictures::source_list(app, skin)
     } else if app.search_open {
-        let scope = app
-            .project
-            .as_ref()
-            .map_or("Personal chats", |p| p.name.as_str());
+        // A search covers both modes. Without one this is the list of the current mode.
+        let scope = match &app.project {
+            Some(p) => format!("Chats in {}", ellipsize(&p.name, 30)),
+            None if app.history_query.trim().is_empty() => space_chats(app.core.space).to_owned(),
+            None if app.projects.is_empty() => "Thread and Core chats".to_owned(),
+            None => "Thread and Core chats outside projects".to_owned(),
+        };
         let heading = if app.archived {
             "Archived chats"
         } else {
@@ -963,7 +1002,7 @@ fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Eleme
                     subtitle(scope, skin).width(Fill),
                     action(
                         if app.archived {
-                            "Search active chats"
+                            "Active chats"
                         } else {
                             "Archived chats"
                         },
@@ -1069,6 +1108,61 @@ fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Eleme
     .on_press(Message::ClosePopup);
     iced::widget::stack![body, iced::widget::opaque(dismiss), menu].into()
 }
+/// What a reply in another chat came to.
+fn ended_line(app: &CoreApp, ended: &crate::app::Ended) -> String {
+    use crate::app::Ending;
+    let title = app.ended_title(ended);
+    let title = ellipsize(&title, 30);
+    match &ended.how {
+        Ending::Done => format!("The reply in “{title}” is ready."),
+        Ending::Stopped => format!("The reply in “{title}” was stopped."),
+        Ending::Failed(error) if error.trim().is_empty() => format!("The reply in “{title}” ended with an error."),
+        Ending::Failed(error) => format!("The reply in “{title}” ended with an error: {}", ellipsize(error.trim(), 120)),
+    }
+}
+
+/// What is running, where, and the way to it.
+fn working_line(app: &CoreApp) -> String {
+    let title = app.chat_title(app.working_chat());
+    let title = ellipsize(&title, 30);
+    if app.stopping() && app.away() {
+        format!("Stopping the reply in “{title}”…")
+    } else if app.stopping() {
+        "Stopping…".to_owned()
+    } else if app.asks() && app.away() {
+        format!("“{title}” waits for your answer.")
+    } else if app.asks() {
+        "Core waits for your answer.".to_owned()
+    } else if app.away() {
+        format!("Core is working in “{title}”.")
+    } else {
+        "Core is working. You can read other chats meanwhile. New messages wait until it is done.".to_owned()
+    }
+}
+
+/// The note about a reply that runs, or that ended out of sight.
+fn working_note(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
+    let go = |chat: Option<uuid::Uuid>| action("Go there", chat.filter(|_| app.can_browse()).map(Message::Open), skin, ButtonLook::Primary);
+    let (line, buttons) = if app.busy() {
+        (
+            working_line(app),
+            row![
+                app.away().then(|| go(app.working_chat())),
+                (!app.stopping()).then(|| action("Stop", Some(Message::Stop), skin, ButtonLook::Line)),
+            ],
+        )
+    } else {
+        let ended = app.ended.as_ref()?;
+        (ended_line(app, ended), row![go(ended.chat), action("Close", Some(Message::DismissEnded), skin, ButtonLook::Line)])
+    };
+    Some(
+        container(column![text(line).size(14).color(skin.ink).width(Fill), buttons.spacing(8)].spacing(8))
+            .padding([10, 12])
+            .width(Fill)
+            .style(move |_| flat(skin.accent_bg, 12.))
+            .into(),
+    )
+}
 fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let available = app.connected() && !app.busy() && !app.switching();
     let history = history_list(app, skin, false);
@@ -1095,7 +1189,7 @@ fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 app.reduced(),
             )
             .height(34.)
-            .on_pick(available && !app.saving, |i| {
+            .on_pick(app.can_browse(), |i| {
                 Message::Core(crate::space::Act::Go(crate::domain::Space::ALL[i]))
             })
         )
@@ -1162,7 +1256,7 @@ fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             "",
             "New chat",
             "Ctrl+N",
-            available.then_some(Message::Create),
+            app.can_browse().then_some(Message::Create),
             false
         ),
         nav(
@@ -1222,9 +1316,8 @@ fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     container(
         column![
             top,
-            (app.busy() && app.width < 740.)
-                .then(|| app.notice.as_deref().map(|n| subtitle(n, skin)))
-                .flatten(),
+            // Said here, next to the entries that cannot be used, and for as long as that is so.
+            working_note(app, skin),
             scrollable(links)
                 .height(Fill)
                 .direction(scrollable::Direction::Vertical(
@@ -2002,7 +2095,7 @@ fn core_mark(skin: Skin, scale: f32, progress: f32) -> Element<'static, Message>
 
 fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let has_file = app.include_sources && app.sources.iter().any(|d| d.kind == "file");
-    let intro = text(if app.busy() {
+    let intro = text(if app.busy_here() {
         "Preparing your request…".to_string()
     } else if has_file {
         "What would you like to find?".to_owned()
@@ -2075,7 +2168,7 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 .align_y(Alignment::Center),
             )
             .padding([12, if app.width < 600. { 9 } else { 21 }])
-            .on_press_maybe((!app.busy() && !app.switching()).then_some(Message::UsePrompt(prompt)))
+            .on_press_maybe((!app.busy_here() && !app.switching()).then_some(Message::UsePrompt(prompt)))
             .style(move |_, status| button::Style {
                 border: border::rounded(12)
                     .width(1)
@@ -2092,14 +2185,14 @@ fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     ));
     let expanded = app.source_panel || app.quick_setup;
     let compact = app.height < 600. || expanded;
-    let empty = app.composer.text().is_empty() && !app.busy() && !app.listening();
+    let empty = app.composer.text().is_empty() && !app.busy_here() && !app.listening();
 
     let progress = if app.reduced() {
         1.
     } else {
         app.entrance.interpolate(0., 1., app.now)
     };
-    let agent = app.in_core() && !app.busy();
+    let agent = app.in_core() && !app.busy_here();
     let stage = column![
         (!compact && !agent).then(|| container(core_mark(skin, 1.12, progress))
             .center_x(Fill)
@@ -2801,7 +2894,7 @@ fn source_manager(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
 
 fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> {
     let mut content = column![].spacing(6).width(Fill);
-    if app.busy()
+    if app.busy_here()
         && let Some(last) = app.transcript.last()
     {
         if !app.stopping()
@@ -3434,7 +3527,8 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             )
         });
     }
-    let (glyph, label, message): (Element<Message>, _, _) = if app.busy() {
+    // Stop belongs to the reply on screen. For another chat it is in the note about that chat.
+    let (glyph, label, message): (Element<Message>, _, _) = if app.busy() && !app.away() {
         let tint = if app.stopping() {
             skin.muted
         } else {
@@ -3450,7 +3544,9 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
     } else {
         (
             icon("\u{e74a}", 16.).into(),
-            if app.edit.is_some() {
+            if app.away() {
+                "You can send this when the other reply is done"
+            } else if app.edit.is_some() {
                 "Resend  ·  Enter"
             } else {
                 "Send  ·  Enter"
@@ -3486,10 +3582,10 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
     };
     let (line, tint) = if let Some(notice) = app.notice.as_deref() {
         (notice, skin.ink)
-    } else if app.stopping() {
+    } else if app.stopping() && !app.away() {
         ("Stopping…", skin.muted)
     } else if app.busy() && ready {
-        ("You can send this when the reply finishes.", skin.muted)
+        (if app.away() { "You can send this when the reply in the other chat is done." } else { "You can send this when the reply finishes." }, skin.muted)
     } else {
         let seen = if still {
             f32::from(ready)
@@ -3503,9 +3599,10 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
     };
     container(
         column![
+            (!app.busy_here() && !app.sidebar_open()).then(|| working_note(app, skin)).flatten(),
             form,
             (app.notice.is_some() || (show_hint && app.height > 610.))
-                .then(|| container(text(line).size(12).color(tint)).center_x(Fill))
+                .then(|| container(text(line).size(13).color(tint)).center_x(Fill))
         ]
         .spacing(9)
         .width(Fill)
@@ -3540,7 +3637,7 @@ fn field_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
             skin.hover
         }
         .into(),
-        border: border::rounded(10).width(1).color(skin.line),
+        border: border::rounded(10).width(1).color(skin.edge),
     }
 }
 
@@ -3579,6 +3676,62 @@ fn endpoint_form<'a>(app: &'a CoreApp, skin: Skin, endpoint: &str) -> Element<'a
 
     connection.into()
 }
+/// Every small text and control on every surface it is drawn on, at its weakest. Set CORE_CONTRAST to a file for the numbers.
+#[test]
+fn light_text_and_controls_can_be_read() {
+    fn luminance(c: Color) -> f32 {
+        let [r, g, b, _] = c.into_linear();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    fn over(front: Color, back: Color) -> Color {
+        let mix = |a: f32, b: f32| a * front.a + b * (1. - front.a);
+        Color::from_rgb(mix(front.r, back.r), mix(front.g, back.g), mix(front.b, back.b))
+    }
+    let ratio = |a: Color, b: Color| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    let mut report = String::new();
+    for light in [true, false] {
+        let s = Skin::new(light);
+        let surfaces = [("page", s.base), ("panel", s.panel), ("card", s.surface), ("hover", s.hover), ("selected", s.accent_bg)];
+        let tinted = |c: Color, by: f32| surfaces.iter().map(|(name, back)| (*name, over(c.scale_alpha(by), *back))).collect::<Vec<_>>();
+        let mut rows = vec![
+            ("secondary text, hints, placeholders", s.muted, surfaces.to_vec(), 4.5),
+            ("text", s.ink, surfaces.to_vec(), 4.5),
+            ("inline code", s.ink.scale_alpha(0.8), surfaces.to_vec(), 4.5),
+            ("added lines", s.good, tinted(s.good, 0.13)[..3].to_vec(), 4.5),
+            ("removed lines", s.bad, tinted(s.bad, 0.13)[..3].to_vec(), 4.5),
+            ("icons in a step badge", s.muted, tinted(s.muted, 0.15), 3.0),
+            ("disabled choice", s.muted.scale_alpha(controls::OPTION_DIM), surfaces[..3].to_vec(), 4.5),
+            ("disabled button label", s.ink.scale_alpha(controls::LABEL_DIM), surfaces.to_vec(), 4.5),
+            ("disabled switch knob on its track", s.muted.scale_alpha(controls::SWITCH_DIM), tinted(s.accent_bg, controls::SWITCH_DIM), 3.0),
+        ];
+        rows.push(("outline of fields and lists", s.edge, surfaces[..4].to_vec(), 3.0));
+        for (what, front, backs, least) in rows {
+            let (place, worst) = backs
+                .into_iter()
+                .map(|(place, back)| (place, ratio(over(front, back), back)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap();
+            report += &format!("{} | {what} | {worst:.1} | {place} | {least}\n", if light { "light" } else { "dark" });
+            assert!(worst >= least, "{what} on {place}: {worst:.2}");
+        }
+    }
+    if let Some(path) = std::env::var_os("CORE_CONTRAST") {
+        std::fs::write(path, report).unwrap();
+    }
+}
+#[cfg(test)]
+pub(crate) fn note_line(app: &CoreApp) -> Option<String> {
+    if app.busy() { Some(working_line(app)) } else { app.ended.as_ref().map(|ended| ended_line(app, ended)) }
+}
+
+#[cfg(test)]
+pub(crate) fn found_line(app: &CoreApp) -> String {
+    search_line(app, &app.matches())
+}
+
 #[test]
 fn mono_theme_contrast() {
     fn luminance(c: Color) -> f32 {
@@ -3777,11 +3930,11 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         }
     }
     for (key, name, unit) in [
-        ("input_tokens", "Input tokens", ""),
+        ("input_tokens", "Input tokens, all requests added up", ""),
         ("cached_tokens", "Cached input", ""),
         ("uncached_tokens", "Uncached input", ""),
-        ("output_tokens", "Output tokens", ""),
-        ("reasoning_tokens", "Reasoning tokens", ""),
+        ("output_tokens", "Output tokens, all requests added up", ""),
+        ("reasoning_tokens", "Reasoning tokens, all requests added up", ""),
         ("answer_tokens", "Final-answer tokens", ""),
         ("draft_tokens", "Speculative draft tokens", ""),
         ("accepted_draft_tokens", "Accepted draft tokens", ""),
@@ -3795,7 +3948,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         ("total_ms", "Generation and tools", "ms"),
         ("prefill_tokens_per_second", "Prefill", "t/s"),
         ("decode_tokens_per_second", "Decode", "t/s"),
-        ("context_utilization", "Context used", "%"),
+        ("context_utilization", "Context used by the last request", "%"),
     ] {
         if local_only && turn.is_some_and(|t| !t.metrics.contains_key(key)) {
             continue;
@@ -3865,7 +4018,10 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 ),
             };
             metrics = metrics
-                .push(subtitle(policy.verification.to_string(), skin))
+                .push(subtitle(
+                    if turn.is_some_and(|t| t.work.is_some()) { "Core".to_owned() } else { policy.verification.to_string() },
+                    skin,
+                ))
                 .push(subtitle(tools, skin));
             if !policy.speed_components.is_empty() {
                 metrics = metrics.push(subtitle(
@@ -3953,7 +4109,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         if !context.provider_parameters.is_empty() {
             metrics = metrics.push(subtitle("Sent to provider", skin));
             for (key, value) in &context.provider_parameters {
-                metrics = metrics.push(text(format!("{key}  {value}")).size(12));
+                metrics = metrics.push(text(format!("{key}  {value}")).size(13));
             }
         }
     } else if let Some(limit) = app.model().and_then(|model| model.context) {
@@ -4189,7 +4345,7 @@ fn metric_row<'a>(
     );
     column![
         row![subtitle(label, skin).width(Fill), text(value).size(13)].align_y(Alignment::Center),
-        metric.map(|metric| text(metric.source.label()).size(10).color(skin.muted)),
+        metric.map(|metric| text(metric.source.label()).size(12).color(skin.muted)),
     ]
     .spacing(2)
     .width(Fill)

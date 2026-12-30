@@ -8,7 +8,7 @@
 
 Runs with a model on your own PC. No account and no cloud model.
 
-[Download Alpha 7](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.7/Core-Setup-0.1.0-alpha.7-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
+[Download Alpha 8](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.8/Core-Setup-0.1.0-alpha.8-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
 
 </div>
 
@@ -27,7 +27,7 @@ Runs with a model on your own PC. No account and no cloud model.
 
 - **Show every step.** A timeline lists the files it read, the lines it changed and each command with its output.
 - **Ask first.** Choose Read only, Ask first, Edit files or Full access. By default, Core edits files in the folder and asks before it runs a command.
-- **Undo.** Each reply lists its changed files. Undo puts them back, including most files changed by a command. [What Undo leaves out](CHANGELOG.md#known-limits)
+- **Undo.** Each reply lists its changed files. Undo puts them back, including most files changed by a command. [What Undo leaves out](SECURITY.md)
 - **Say what was tested.** A line under the reply tells you if tests passed, if the code only ran, or if nothing was checked. Ask for a double check and Core reads its changes a second time.
 
 Commands run with your Windows account and are not isolated. Read them before you allow them. The Core space needs Qwen 4 with PolyStrata.
@@ -46,7 +46,7 @@ Core also has projects, scheduled tasks and a Performance Lab for testing your o
 
 ## Get started
 
-1. Download the [installer and its checksum](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.7) and run it under your normal Windows account.
+1. Download the [installer and its checksum](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.8) and run it under your normal Windows account.
 2. Start your model server. In **Settings → Models**, check the address. The default is `http://127.0.0.1:8080/v1`.
 3. Press **Ctrl+1** for Thread or **Ctrl+2** for Core.
 
@@ -66,4 +66,4 @@ Chats, memories and backups are stored on your PC as plain text, without encrypt
 
 The desktop app is written in Rust with Iced. A local Python service handles chats, models and tools. See the [build guide](docs/BUILD.md), [architecture](docs/ARCHITECTURE.md) and [known limits](docs/SETUP.md#alpha-limits).
 
-<sub>The screenshots are drawn by the Alpha 7 app itself with made-up examples.</sub>
+<sub>The screenshots are drawn by the Alpha 8 app itself with made-up examples.</sub>

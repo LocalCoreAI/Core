@@ -252,6 +252,8 @@ pub fn evidence<'a>(turn: &'a Turn, skin: Skin) -> Option<Element<'a, Message>> 
                 "arithmetic" => "calculations",
                 "conclusions" => "conclusions against the numbers",
                 "sources" => "facts against their sources",
+                "facts" if check.detail.starts_with("The tool record") => "what the tools did",
+                "facts" if check.detail.starts_with("The calendar") => "the steps between dates",
                 "facts" => "the date and name",
                 _ => "your setup",
             })
