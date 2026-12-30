@@ -82,4 +82,8 @@ Chats, memories and backups are stored on your PC as plain text, without encrypt
 
 The desktop app is written in Rust with Iced. A local Python service handles chats, models and tools. See the [build guide](docs/BUILD.md), [architecture](docs/ARCHITECTURE.md) and [known limits](docs/SETUP.md#alpha-limits).
 
+## License
+
+Core is free to use, change and share under the [MIT License](LICENSE). Third-party parts keep their own licenses, which Setup installs in the `notices` folder. Models have their own terms.
+
 <sub>The screenshots are drawn by the Alpha 9 app itself with made-up examples.</sub>
