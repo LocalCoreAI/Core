@@ -8,7 +8,7 @@
 
 Runs with a model on your own PC. No account and no cloud model.
 
-[Download Alpha 9](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.9/Core-Setup-0.1.0-alpha.9-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
+[Download Alpha 10](https://github.com/LocalCoreAI/Core/releases/download/v0.1.0-alpha.10/Core-Setup-0.1.0-alpha.10-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/LocalCoreAI/Core/issues/new)
 
 </div>
 
@@ -62,11 +62,11 @@ Core also has projects, token usage counted on your PC and a Performance Lab for
 
 ## Get started
 
-1. Download the [installer and its checksum](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.9) and run it under your normal Windows account.
+1. Download the [installer and its checksum](https://github.com/LocalCoreAI/Core/releases/tag/v0.1.0-alpha.10) and run it under your normal Windows account.
 2. Start a model on your PC, for example with Ollama, LM Studio, llama.cpp or PolyStrata. Core finds it and shows a **Connect** button. [Step by step](docs/SETUP.md#connect-a-model)
 3. Press **Ctrl+1** for Thread, **Ctrl+2** for Core or **Ctrl+3** for Pilot.
 
-You need Windows x64. How much memory and which graphics card you need depends on the model. So far Core has only been tested on one PC, so [tell me](https://github.com/jeremymhayes/Core/issues/new) what breaks on yours. Image support for PolyStrata (0.9 GB) and dictation (0.5 GB) are optional downloads. Talking to Pilot needs dictation. Core can keep itself up to date if you turn that on. [More about setup](docs/SETUP.md)
+You need Windows x64. How much memory and which graphics card you need depends on the model. So far Core has only been tested on one PC, so [tell me](https://github.com/LocalCoreAI/Core/issues/new) what breaks on yours. Image support for PolyStrata (0.9 GB) and dictation (0.5 GB) are optional downloads. Talking to Pilot needs dictation. Core can keep itself up to date if you turn that on. [More about setup](docs/SETUP.md)
 
 ## Speed on one RX 9070 XT
 

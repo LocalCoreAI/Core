@@ -1511,7 +1511,7 @@ fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         row![
             servers.is_empty().then(|| link("Get Ollama", "https://ollama.com/download/windows")),
             servers.is_empty().then(|| link("Get LM Studio", "https://lmstudio.ai/download")),
-            link("Setup guide", "https://github.com/jeremymhayes/Core/blob/main/docs/SETUP.md#connect-a-model"),
+            link("Setup guide", "https://github.com/LocalCoreAI/Core/blob/main/docs/SETUP.md#connect-a-model"),
             action("Enter an address", live.then_some(Message::EditEndpoint), skin, ButtonLook::Quiet),
         ]
         .spacing(8)

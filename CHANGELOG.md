@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.1.0-alpha.10 · December 30, 2026
+
+### Fixed
+
+- **Updates:** Core moved to [LocalCoreAI](https://github.com/LocalCoreAI) on GitHub. The updater, the setup guide button and the links in Windows' app list now use the new address. Alpha 9 and older only accept files from the old one, so they say they are up to date. Install this version once by hand. Chats and settings stay.
+
+### Changed
+
+- **License:** Core is now under the MIT License, and Setup installs its text.
+
+
 ## 0.1.0-alpha.9 · December 30, 2026
 
 ### Added

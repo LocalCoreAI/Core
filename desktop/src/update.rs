@@ -42,8 +42,8 @@ fn source() -> Source {
         };
     }
     Source {
-        feed: "https://api.github.com/repos/jeremymhayes/Core/releases?per_page=20".into(),
-        files: "https://github.com/jeremymhayes/Core/releases/download/".into(),
+        feed: "https://api.github.com/repos/LocalCoreAI/Core/releases?per_page=20".into(),
+        files: "https://github.com/LocalCoreAI/Core/releases/download/".into(),
         secure: true,
     }
 }
@@ -500,6 +500,19 @@ mod tests {
         ] {
             assert!(Version::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    /// Asks the real release page. Run it after publishing, or after moving the repository.
+    #[tokio::test]
+    #[ignore = "uses the internet"]
+    async fn the_published_release_can_be_found_and_downloaded() {
+        let source = source();
+        let offer = look(&source, version("0.1.0-alpha.1")).await.unwrap().expect("an update");
+        println!("found {} at {}", offer.version, offer.url);
+        let folder = std::env::temp_dir().join(format!("core-live-update-{}", std::process::id()));
+        let result = fetch(&source, &folder, &offer).await;
+        let _ = std::fs::remove_dir_all(&folder);
+        result.unwrap();
     }
 
     /// A release whose files disagree on the version would offer itself forever.

@@ -2,7 +2,7 @@
 
 Use Windows x64 with Visual Studio C++ Build Tools, the Windows SDK including rc.exe, Rust 1.100.1 MSVC, PowerShell 7 and Inno Setup 6.7.3. Use a developer shell. The checked-in lockfile pins Rust dependencies.
 
-1. Download **Core-Runtime-win-x64.zip** from the [Alpha 1 release](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.1). It contains the Python runtime, WASI distribution, Wasmtime and third-party notices. It contains no model weights.
+1. Download **Core-Runtime-win-x64.zip** from the [Alpha 1 release](https://github.com/LocalCoreAI/Core/releases/tag/v0.1.0-alpha.1). It contains the Python runtime, WASI distribution, Wasmtime and third-party notices. It contains no model weights.
 2. Run the following from the repository root with a fresh output directory. Supply the path to ISCC.exe if it is outside PATH.
 
 ```powershell
