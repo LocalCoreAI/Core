@@ -171,6 +171,14 @@ class ProviderStatus(Contract):
     context_notes: dict[int,str] = Field(default_factory=dict)
 
 
+class FoundServer(Contract):
+    name: str
+    kind: Literal["polystrata", "openai"]
+    base_url: str
+    models: int
+    tools: int        # how many of them say that they can use tools
+
+
 class NetworkChange(Contract):
     mode: Literal["offline", "local-first", "connected"]
 
@@ -182,6 +190,13 @@ class ContextChange(Contract):
 class ContextChanged(Contract):
     provider: ProviderStatus
     settings: Settings
+
+
+class UsageDay(Contract):
+    day: str
+    input: int
+    output: int
+    replies: int
 
 
 class UsageWindow(Contract):

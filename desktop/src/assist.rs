@@ -206,7 +206,7 @@ impl CoreApp {
                 self.speech.offered = false;
                 self.speech.epoch += 1;
                 let epoch = self.speech.epoch;
-                let (task, handle) = Task::run(bridge.dictate(), move |event| {
+                let (task, handle) = Task::run(bridge.dictate(false), move |event| {
                     Message::Dictation(Dictation::Event(epoch, event.map_err(|e| e.to_string())))
                 })
                 .abortable();
@@ -319,9 +319,13 @@ impl CoreApp {
         let event = event.unwrap_or_else(|text| SpeechEvent::Error { text });
         match event {
             SpeechEvent::Loading => {}
-            SpeechEvent::Listening {} => session.phase = Phase::Listening,
+            SpeechEvent::Listening { .. } => session.phase = Phase::Listening,
+            SpeechEvent::Silent { device } => {
+                self.flash(format!("{device} sends no sound. Is it muted? Settings, Voice has the others."));
+                return Task::none();
+            }
             SpeechEvent::Level { value } => session.level = value,
-            SpeechEvent::Partial { text } => session.partial = text,
+            SpeechEvent::Partial { text, .. } => session.partial = text,
             SpeechEvent::Phrase { text } => {
                 session.partial.clear();
                 if !session.settled.is_empty() {
@@ -387,7 +391,6 @@ impl CoreApp {
             .iter()
             .filter_map(|path| path.file_name()?.to_str().map(str::to_owned))
             .collect();
-        self.quick_setup = false;
         self.source_epoch += 1;
         self.saving = true;
         let shared = self.source_panel && self.share && self.project.is_some();
@@ -545,4 +548,4 @@ impl CoreApp {
     }
 }
 
-pub const DEFAULT_DEVICE: &str = "Windows default";
+pub const DEFAULT_DEVICE: &str = "Automatic";

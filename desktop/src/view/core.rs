@@ -5,7 +5,7 @@ use iced::{
 };
 
 use super::{
-    ButtonLook, Press, Skin, Tone, action, assist, button, control, core_mark, details, divider, dots,
+    ButtonLook, Press, Skin, Tone, action, assist, button, control, details, divider, dots,
     ellipsize, ending, field_style, flat, hint, icon, menu_surface, meter, pictures, render_text, semibold,
     sources_row, styled, subtitle, tool_fields,
 };
@@ -13,7 +13,7 @@ use crate::{
     app::{CoreApp, Message, Presented},
     domain::{Access, Role, Status, ToolRun, Turn},
     space::{Act, Budget},
-    steps::{Detail, Kind, Line, State, Step, Work, diff, short, thousands, time},
+    steps::{Detail, Kind, Line, State, Step, Work, diff, short, time},
 };
 
 const RAIL: f32 = 26.;
@@ -655,26 +655,6 @@ pub fn folder_chip<'a>(app: &'a CoreApp, room: f32, skin: Skin) -> Element<'a, M
     )
 }
 
-pub fn access_pick<'a>(app: &'a CoreApp, skin: Skin) -> Element<'a, Message> {
-    let access = app.access();
-    if !app.settings_editable() {
-        return container(subtitle(access.to_string(), skin)).padding([8, 11]).into();
-    }
-    hint(
-        pick_list(Access::ALL, Some(access), |access| act(Act::Access(access)))
-            .text_size(14)
-            .padding([8, 11])
-            .menu_style(menu_surface)
-            .style(move |theme, status| pick_list::Style {
-                text_color: if access == Access::Full { skin.ink } else { skin.muted },
-                background: Color::TRANSPARENT.into(),
-                border: border::rounded(11),
-                ..field_style(theme, status)
-            }),
-        access.about(),
-    )
-}
-
 /// Recent folders above the message box.
 pub fn folder_list<'a>(app: &'a CoreApp, skin: Skin) -> Option<Element<'a, Message>> {
     if !app.core.folders {
@@ -715,19 +695,8 @@ pub fn folder_list<'a>(app: &'a CoreApp, skin: Skin) -> Option<Element<'a, Messa
 pub fn context<'a>(app: &'a CoreApp, skin: Skin) -> Element<'a, Message> {
     let live = app.settings_editable();
     let mut page = column![].spacing(10);
-    match app.context_size() {
-        Some((used, budget)) => {
-            page = page
-                .push(
-                    row![
-                        text(format!("{} tokens in use", thousands(used))).size(19).font(semibold()).width(Fill),
-                        subtitle(format!("tidied up at {}", thousands(budget)), skin)
-                    ]
-                    .align_y(Alignment::Center),
-                )
-                .push(meter((used / budget.max(1.)) as f32, skin.accent, skin));
-        }
-        None => page = page.push(subtitle("Core measures the context with the first task.", skin)),
+    if app.context_size().is_none() {
+        page = page.push(subtitle("Core measures the context with the first task.", skin));
     }
     let window = app.model().and_then(|m| m.context).unwrap_or(32768);
     let choices = Budget::choices(window);
@@ -756,75 +725,6 @@ pub fn context<'a>(app: &'a CoreApp, skin: Skin) -> Element<'a, Message> {
         skin,
     ))
     .into()
-}
-
-pub fn context_note(app: &CoreApp) -> Option<String> {
-    app.context_size()
-        .map(|(used, budget)| format!("{} / {}", thousands(used), thousands(budget)))
-}
-
-// Start page --------------------------------------------------------------------------------------------------------
-
-const IDEAS: [(&str, &str, &str); 4] = [
-    ("\u{e721}", "Explain this project", "Look through this folder and explain what it does, how it is built and where to start."),
-    ("\u{ebe8}", "Find a bug", "Find and fix this bug: "),
-    ("\u{e9d5}", "Run the tests", "Find out how the tests run here, run them and fix what fails."),
-    ("\u{e710}", "Add a feature", "Add this feature and check that it works: "),
-];
-
-pub fn welcome<'a>(app: &'a CoreApp, compact: bool, progress: f32, skin: Skin) -> iced::widget::Column<'a, Message> {
-    let mut page = column![].spacing(14).width(Fill).align_x(Alignment::Center);
-    if !compact {
-        page = page.push(container(core_mark(skin, 1.12, progress)).center_y(42));
-    }
-    page = page.push(
-        text(match app.folder() {
-            Some(path) => format!("What should Core do in {}?", ellipsize(folder_name(path), 28)),
-            None => "Where should Core work?".to_owned(),
-        })
-        .size(if app.width < 740. { 24 } else { 31 })
-        .font(semibold())
-        .align_x(Alignment::Center),
-    );
-    let needs = app.model().is_some_and(|m| !m.capabilities.native_tools);
-    page.push(
-        text(if needs {
-            "The loaded model cannot use tools. Core needs Qwen 4 with PolyStrata."
-        } else if app.folder().is_none() {
-            "Pick a folder. Core reads it, changes files, runs commands and shows every step."
-        } else {
-            app.access().about()
-        })
-        .size(14.5)
-        .color(if needs { skin.bad } else { skin.muted })
-        .align_x(Alignment::Center),
-    )
-}
-
-pub fn ideas<'a>(app: &'a CoreApp, skin: Skin) -> Element<'a, Message> {
-    let mut cards = row![].spacing(9);
-    if app.folder().is_none() {
-        return container(action("Choose a folder…", app.settings_editable().then_some(act(Act::PickFolder)), skin, ButtonLook::Primary))
-            .center_x(Fill)
-            .into();
-    }
-    for (code, label, prompt) in IDEAS {
-        cards = cards.push(
-            button(
-                row![icon(code, 15.).color(skin.muted), text(label).size(14)]
-                    .spacing(9)
-                    .align_y(Alignment::Center),
-            )
-            .padding([11, 15])
-            .on_press_maybe((!app.busy_here() && !app.switching()).then_some(Message::UsePrompt(prompt)))
-            .style(move |_, state| button::Style {
-                border: border::rounded(10).width(1).color(skin.line.scale_alpha(0.7)),
-                text_color: skin.ink,
-                ..styled(skin, ButtonLook::Quiet, state)
-            }),
-        );
-    }
-    container(cards.wrap()).center_x(Fill).padding([0, 12]).into()
 }
 
 pub fn turn<'a>(app: &'a CoreApp, entry: &'a Presented, latest: bool, latest_prompt: bool, skin: Skin) -> Element<'a, Message> {

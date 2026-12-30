@@ -263,6 +263,14 @@ impl Bridge {
         .await
     }
 
+    pub async fn find(&self) -> Result<Vec<crate::domain::Found>, Error> {
+        self.json_with_timeout(
+            self.http.get(self.endpoint("/api/provider/find")),
+            Duration::from_secs(8),
+        )
+        .await
+    }
+
     pub async fn search_history(
         &self,
         text: String,
@@ -335,13 +343,38 @@ impl Bridge {
         .await
     }
 
-    pub async fn tasks(&self, data: Option<serde_json::Value>) -> Result<Vec<LocalTask>, Error> {
-        let url = self.endpoint("/api/tasks");
-        if let Some(body) = data {
-            self.json(self.http.post(url).json(&body)).await
-        } else {
-            self.json(self.http.get(url)).await
-        }
+    pub async fn pilot(&self, since: i64) -> Result<crate::flight::Snapshot, Error> {
+        self.json_with_timeout(self.http.get(self.endpoint(&format!("/api/pilot?since={since}&opened={}&own={}", since < 0, std::process::id()))), Duration::from_secs(30)).await
+    }
+
+    pub async fn pilot_say(&self, text: &str, voice: bool, how: crate::flight::Words, every: bool, picture: bool) -> Result<crate::flight::Snapshot, Error> {
+        let said = serde_json::json!({"task": text, "voice": voice, "partial": how == crate::flight::Words::Partial, "draft": how == crate::flight::Words::Draft, "mode": if every { "every" } else { "risky" }, "picture": picture, "own": [std::process::id()]});
+        self.json(self.http.post(self.endpoint("/api/pilot/say")).json(&said)).await
+    }
+
+    pub async fn pilot_words(&self, on: bool) -> Result<crate::flight::Snapshot, Error> {
+        self.json(self.http.post(self.endpoint("/api/pilot/words")).json(&serde_json::json!({"on": on}))).await
+    }
+
+    pub async fn pilot_hold(&self) -> Result<crate::flight::Snapshot, Error> {
+        self.json(self.http.post(self.endpoint("/api/pilot/hold"))).await
+    }
+
+    pub async fn pilot_stop(&self) -> Result<crate::flight::Snapshot, Error> {
+        self.json(self.http.post(self.endpoint("/api/pilot/stop"))).await
+    }
+
+    pub async fn pilot_reply(&self, key: &str, allow: bool) -> Result<crate::flight::Snapshot, Error> {
+        let reply = serde_json::json!({"key": key, "allow": allow});
+        self.json(self.http.post(self.endpoint("/api/pilot/reply")).json(&reply)).await
+    }
+
+    pub async fn pilot_forget(&self) -> Result<crate::flight::Snapshot, Error> {
+        self.json(self.http.delete(self.endpoint("/api/pilot"))).await
+    }
+
+    pub async fn daily(&self) -> Result<Vec<crate::domain::UsageDay>, Error> {
+        self.json(self.http.get(self.endpoint("/api/profile/days"))).await
     }
 
     pub async fn usage(&self) -> Result<Vec<crate::domain::UsageWindow>, Error> {
@@ -547,9 +580,10 @@ impl Bridge {
     }
 
     /// Listens until the person stops. Dropping the stream turns the microphone off.
-    pub fn dictate(self) -> impl Stream<Item = Result<SpeechEvent, Error>> + Send + 'static {
+    /// Live, it keeps listening from phrase to phrase.
+    pub fn dictate(self, live: bool) -> impl Stream<Item = Result<SpeechEvent, Error>> + Send + 'static {
         try_stream! {
-            let response = self.checked(self.http.post(self.endpoint("/api/speech/record"))).await?;
+            let response = self.checked(self.http.post(self.endpoint(if live { "/api/speech/record?live=true" } else { "/api/speech/record" }))).await?;
             let mut bytes = response.bytes_stream();
             let mut line = Vec::new();
             while let Some(chunk) = bytes.next().await {
@@ -958,11 +992,11 @@ mod tests {
                 assert!(settings.devices.contains(&settings.device));
                 bridge.save_speech(&settings).await.unwrap();
                 for order in ["stop", "cancel"] {
-                    let mut events = Box::pin(bridge.clone().dictate());
+                    let mut events = Box::pin(bridge.clone().dictate(false));
                     let mut last = None;
                     while let Some(event) = events.next().await {
                         let event = event.unwrap();
-                        if matches!(event, SpeechEvent::Listening {}) {
+                        if matches!(event, SpeechEvent::Listening { .. }) {
                             bridge.speech_order(order).await.unwrap();
                         }
                         last = Some(event);
@@ -974,15 +1008,15 @@ mod tests {
                     });
                 }
                 // Leaving in the middle turns the microphone off, so that it can start again.
-                let mut events = Box::pin(bridge.clone().dictate());
+                let mut events = Box::pin(bridge.clone().dictate(false));
                 while !matches!(
                     events.next().await,
-                    Some(Ok(SpeechEvent::Listening {}))
+                    Some(Ok(SpeechEvent::Listening { .. }))
                 ) {}
                 drop(events);
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                let mut again = Box::pin(bridge.clone().dictate());
-                assert!(matches!(again.next().await, Some(Ok(SpeechEvent::Listening {}))));
+                let mut again = Box::pin(bridge.clone().dictate(false));
+                assert!(matches!(again.next().await, Some(Ok(SpeechEvent::Listening { .. }))));
             });
     }
 

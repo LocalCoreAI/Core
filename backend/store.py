@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from .contracts import (
     AppError, ContextReport, Conversation, ConversationDetail, Generate, Message,
-    ProviderConfig, Settings, UsageWindow,
+    ProviderConfig, Settings, UsageDay, UsageWindow,
 )
 
 from .files import references as file_references
@@ -213,6 +213,21 @@ class Store:
                 GROUP BY days ORDER BY days IS NULL, days
             """).fetchall()
         return [UsageWindow(**dict(row)) for row in rows]
+
+    def daily_usage(self) -> list[UsageDay]:
+        """Tokens for each of the last 30 days on this PC's calendar. Days without replies are left out."""
+        def count(name):
+            return (f"sum(CASE WHEN json_extract(document,'$.metrics.{name}.source') = 'backend' "
+                    f"THEN json_extract(document,'$.metrics.{name}.value') ELSE 0 END)")
+        with self.connection() as db:
+            rows = db.execute(f"""
+                SELECT date(json_extract(document,'$.created_at'),'localtime') AS day,
+                    CAST({count('input_tokens')} AS INTEGER) AS input,
+                    CAST({count('output_tokens')} AS INTEGER) AS output, count(*) AS replies
+                FROM messages WHERE role='assistant' AND json_extract(document,'$.status') != 'running'
+                GROUP BY day HAVING day > date('now','localtime','-30 days') ORDER BY day
+            """).fetchall()
+        return [UsageDay(**dict(row)) for row in rows]
 
     def conversations(self) -> list[Conversation]:
         with self.connection() as db:

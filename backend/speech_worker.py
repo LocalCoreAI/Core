@@ -18,6 +18,19 @@ RATE = 16000
 BLOCK = 1600                    # 100 ms
 PAUSE, LONGEST = .7, 18.0       # seconds of silence that end a phrase, and the longest phrase
 PARTIAL_EVERY = .6
+ORDER_PAUSE = .4                 # shorter for spoken orders: what comes after a pause joins what was said before it
+LEAD = .35                      # seconds before a phrase that a command keeps. The detector is late for a soft first sound.
+SHORT = 1.0                     # up to this many seconds, a phrase may be nothing but "stop"
+
+
+HOLD, OPEN_HOLD = 1.0, 1.9      # seconds of silence that end a spoken order, and one that sounds unfinished
+LONG_ORDER = 6.0                # seconds after which a spoken order ends at its next pause
+SPAN = 30.0                     # the longest order that is read again as a whole
+STOPS = re.compile(r"\bstop", re.I)
+# Said alone, these are an order of their own and must not wait.
+QUICK = re.compile(r"\W*(?:(?:please|okay|ok|no|yes|yeah|pilot)\W+)*(?:stop|cancel|yes|yeah|yep|no|nope|okay|ok|sure|allow|go ahead|do it|stop (?:it|that|now))\W*", re.I)
+# Nobody ends a sentence with these. More is coming.
+DANGLING = re.compile(r"\b(?:n|'n|and|or|but|the|a|an|to|then|so|um|uh|like|with|for|because|of|in|on|at|my|if|when|that|is|i|you|it's|also|go|wait|actually|hold on)\W*$|[,;:]\s*$", re.I)
 
 
 def emit(kind, **fields):
@@ -170,8 +183,9 @@ class Recogniser:
         finally:
             api.free_stream(stream)
 
-    def detector(self):
-        fields = {0: self.vad_model, 8: .5, 12: PAUSE, 16: .2, 20: 512, 24: LONGEST, 32: RATE, 36: 1, 40: "cpu"}
+    def detector(self, orders=False):
+        # A quick "stop" lasts about 0.15 s.
+        fields = {0: self.vad_model, 8: .3 if orders else .5, 12: ORDER_PAUSE if orders else PAUSE, 16: .1 if orders else .2, 20: 512, 24: LONGEST, 32: RATE, 36: 1, 40: "cpu"}
         handle = self.api.vad_create(self.api.config(Runtime.VAD, fields), 60.0)
         if not handle:
             raise RuntimeError("The speech detector could not be loaded.")
@@ -181,14 +195,17 @@ class Recogniser:
 class Phrases:
     """Feeds sound in and gets phrases out: text while someone speaks, and the settled text after each pause."""
 
-    def __init__(self, recogniser, lines, live=True):
+    def __init__(self, recogniser, lines, live=True, orders=False):
         self.r, self.api, self.live = recogniser, recogniser.api, live
+        # Spoken orders are short. "Stop" without its first sound is "top" or "job", so more of the sound is kept for them.
+        self.orders, self.past, self.gone = orders, array.array("f"), 0
         self.terms, self.heard = vocabulary(lines)
-        self.vad = recogniser.detector()
+        self.vad = recogniser.detector(orders)
         self.tail = array.array("f")
         self.recent = array.array("f")
         self.shown, self.changes, self.text = 0.0, [], []
         self.cost = 0.0
+        self.said, self.begun, self.until = "", 0, 0      # an order that may go on after a short pause
 
     def close(self):
         if self.vad:
@@ -204,10 +221,19 @@ class Phrases:
         for start in range(0, whole, 512):
             self.api.vad_accept(self.vad, (c.c_float * 512).from_buffer_copy(block[start:start + 512]), 512)
         self.recent.extend(block)
+        if self.orders:
+            self.past.extend(block)
+            if (extra := len(self.past) - int(RATE * (SPAN + LONGEST + 6))) > 0:
+                del self.past[:extra]
+                self.gone += extra
         if not self.api.vad_speaking(self.vad):
             # Keep a little sound from before the first word, so that it is not cut in half.
             del self.recent[:-RATE // 2]
         self.settle()
+        if self.said and not self.api.vad_speaking(self.vad):
+            silence = (self.gone + len(self.past) - self.until) / RATE
+            if silence >= (OPEN_HOLD if DANGLING.search(self.said) else HOLD):
+                self.deliver()
         now = time.monotonic()
         if self.live and self.api.vad_speaking(self.vad) and len(self.recent) > RATE * .7 and now - self.shown > max(PARTIAL_EVERY, self.cost * 2):
             sound = (c.c_float * len(self.recent)).from_buffer_copy(self.recent)
@@ -215,7 +241,7 @@ class Phrases:
             self.shown = time.monotonic()
             self.cost = self.shown - now
             if text:
-                emit("partial", text=text)
+                emit("partial", text=f"{self.said} {text}".strip())
 
     def settle(self):
         while not self.api.vad_empty(self.vad):
@@ -226,12 +252,59 @@ class Phrases:
             self.api.vad_free(segment)
             self.api.vad_pop(self.vad)
             started = time.monotonic()
-            text, changes = spell(self.r.text(sound, self.terms), self.heard)
+            if self.orders and (order := self.order(begins, count)) is not None:
+                self.recent = array.array("f")
+                self.gather(order, begins, count)
+                continue
+            else:
+                text, changes = spell(self.r.text(sound, self.terms), self.heard)
             self.recent = array.array("f")
             if text:
                 self.text.append(text)
                 self.changes += changes
                 emit("phrase", text=text, changes=changes, at=round(begins / RATE, 1), seconds=round(count / RATE, 2), took=round(time.monotonic() - started, 3))
+
+    def gather(self, text, begins, count):
+        """People pause in the middle of a sentence. An order is over after a longer silence, and is then read as a whole."""
+        if not text:
+            return
+        if QUICK.fullmatch(text) and (not self.said or STOPS.search(text)):
+            self.said = text
+            self.begun, self.until = begins, begins + count
+            return self.deliver()
+        first = self.begun if self.said else begins
+        whole = begins + count - first
+        if self.said:
+            again = self.order(first, whole) if whole <= SPAN * RATE else None
+            text = again or f"{self.said} {text}"
+        self.said, self.begun, self.until = text, first, begins + count
+        if whole > LONG_ORDER * RATE and not DANGLING.search(text):
+            # With voices or music around, it never gets really quiet. The first pause has to do then.
+            return self.deliver()
+        # Pilot may think about it already. If more comes, it hears the whole.
+        emit("partial", text=text, settled=True)
+
+    def deliver(self):
+        text, self.said = self.said, ""
+        self.text.append(text)
+        emit("phrase", text=text, changes=[], at=round(self.begun / RATE, 1), seconds=round((self.until - self.begun) / RATE, 2), took=0)
+
+    def order(self, begins, count):
+        """The phrase with the sound just before it. None when that sound is no longer there."""
+        def cut(lead):
+            part = self.past[max(0, begins - self.gone - int(lead * RATE)):max(0, begins - self.gone + count)]
+            return (c.c_float * len(part)).from_buffer_copy(part) if len(part) >= count else None
+        sound = cut(LEAD)
+        if sound is None:
+            return None
+        text = spell(self.r.text(sound, self.terms), self.heard)[0]
+        if count <= SHORT * RATE and not STOPS.search(text):
+            # Missing a stop is worse than hearing one too many.
+            for lead, terms in ((LEAD, ["stop", "Stop"]), (.15, ["stop", "Stop"])):
+                again = cut(lead)
+                if again is not None and STOPS.search(self.r.text(again, terms)):
+                    return "Stop."
+        return text
 
     def finish(self):
         if self.tail:
@@ -239,6 +312,8 @@ class Phrases:
             self.api.vad_accept(self.vad, rest, 512)
         self.api.vad_flush(self.vad)
         self.settle()
+        if self.said:
+            self.deliver()
         return " ".join(self.text)
 
 
@@ -277,6 +352,25 @@ def devices():
     return found
 
 
+CAMERA = re.compile(r"camera|webcam|\bcam\b", re.I)
+NO_VOICE = re.compile(r"cable|virtual|voicemeeter|stereo mix|what u hear|hdmi|digital", re.I)
+
+
+def best(names, wanted, default):
+    """The device to open. Windows often makes a webcam the default, and it hears the room more than the person. So a real microphone comes first."""
+    if wanted in names:
+        return wanted
+    if default in names and not CAMERA.search(default):
+        return default
+    return next((name for name in names if not CAMERA.search(name) and not NO_VOICE.search(name)), default if default in names else names[0])
+
+
+def preferred(winmm, names):
+    number, flags = c.c_uint32(0xFFFFFFFF), c.c_uint32()
+    winmm.waveInMessage(c.c_size_t(-1), 0x2015, c.byref(number), c.byref(flags))      # DRVM_MAPPER_PREFERRED_GET
+    return names[number.value] if number.value < len(names) else ""
+
+
 class Microphone:
     """Windows converts whatever the device records to 16 kHz mono."""
 
@@ -285,8 +379,8 @@ class Microphone:
         names = devices()
         if not names:
             raise RuntimeError("No microphone found. Connect one, or check Windows sound settings.")
-        self.name = name if name in names else ""
-        index = names.index(name) if name in names else 0xFFFFFFFF
+        self.name = best(names, name, preferred(self.winmm, names))
+        index = names.index(self.name)
         self.handle = c.c_void_p()
         form = Format(1, 1, RATE, RATE * 2, 2, 16, 0)
         code = self.winmm.waveInOpen(c.byref(self.handle), c.c_uint32(index), c.byref(form), c.c_void_p(0), c.c_void_p(0), 0)
@@ -344,10 +438,11 @@ def record(recogniser, command, control):
             sound.put(data)
         sound.put(None)
     listener = threading.Thread(target=listen, daemon=True)
-    phrases = Phrases(recogniser, command.get("vocabulary") or [])
+    phrases = Phrases(recogniser, command.get("vocabulary") or [], orders=command.get("orders") is True)
     emit("listening", device=microphone.name)
     listener.start()
     cancelled, started = False, time.monotonic()
+    heard, warned = False, False
     limit = float(command.get("limit") or 600)
     try:
         while True:
@@ -372,6 +467,10 @@ def record(recogniser, command, control):
                 break
             values = floats(data)
             emit("level", value=round(min(1.0, (sum(v * v for v in values[-BLOCK:]) / max(1, len(values[-BLOCK:]))) ** .5 * 6), 3))
+            heard = heard or any(values)
+            if not heard and not warned and time.monotonic() - started > 3:
+                warned = True
+                emit("silent", device=microphone.name)
             phrases.feed(values)
         if not cancelled:
             emit("finishing")

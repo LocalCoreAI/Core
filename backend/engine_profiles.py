@@ -37,6 +37,12 @@ def storage_flags(tokens: int) -> list[str]:
     return ["--basinkv", "--basinkv-index", "sphere", "--basinkv-kv-quant", "wht_int4"]
 
 
+# Several chats and Pilot take turns on one engine. Without this, each turn of another one is read from its first word again. All of it stays in
+# RAM and never goes to a file. The engine stops keeping more when less than 2.5 GB of RAM is free.
+KEEPING = ("--conversation-cache-mib", "1024", "--conversation-cache-slots", "6", "--conversation-cache-min-tokens", "512",
+           "--shared-prefix-mib", "384", "--radix-prefix")
+
+
 def tuned(profile: dict) -> dict:
     """The profile with settings that keep the engine fast in long tasks. Installed files stay as they are, Core starts from a copy.
 
@@ -58,7 +64,10 @@ def tuned(profile: dict) -> dict:
         return profile
     if custom:
         return profile
-    changed = [arg for arg in args if arg not in ("--kv-block-cache", "--vram-pool")] + ["--vram-pool"]
+    changed = [arg for arg in args if arg not in ("--kv-block-cache", "--vram-pool")]
+    if not any(arg.startswith(("--conversation-cache", "--shared-prefix", "--prompt-cache", "--radix", "--no-radix")) for arg in extra):
+        changed += KEEPING
+    changed.append("--vram-pool")
     return profile if changed == args else {**profile, "args": changed}
 
 

@@ -1,5 +1,6 @@
 """Opt-in, one-shot local jobs. No inherited tools, chat history, project, memory or profile."""
 import asyncio
+import os
 from contextlib import aclosing
 from time import time
 from datetime import datetime
@@ -10,6 +11,11 @@ from pydantic import Field
 
 from .contracts import AppError, Contract, PromptMessage, Settings
 from .store import now
+
+
+def enabled():
+    """Local tasks are switched off for now. Saved ones stay in the database and do not run."""
+    return os.environ.get("CORE_LOCAL_TASKS") == "1"
 
 
 class Action(Contract):

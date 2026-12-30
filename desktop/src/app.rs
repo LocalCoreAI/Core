@@ -19,12 +19,51 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SetupTab {
-    Mode,
-    Context,
-    Task,
+/// What a popup above the message box shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pop {
+    #[default]
+    Attach,
+    Effort,
+    Access,
     Project,
+    Context,
+}
+
+impl Pop {
+    /// The container the popup belongs to.
+    pub fn anchor(self) -> &'static str {
+        match self {
+            Self::Attach => "attach-anchor",
+            Self::Effort => "effort-anchor",
+            Self::Access => "access-anchor",
+            Self::Project => "project-anchor",
+            Self::Context => "context-anchor",
+        }
+    }
+}
+
+pub const MENUS: [&str; 4] = ["File", "Edit", "View", "Help"];
+
+/// One line of a menu: icon, words, shortcut and what it does. Without words it is a dividing line.
+pub type Entry = (&'static str, std::borrow::Cow<'static, str>, &'static str, Option<Message>);
+
+const LINE: Entry = ("", std::borrow::Cow::Borrowed(""), "", None);
+
+/// A page that Back and Forward return to.
+#[derive(Debug, Clone, PartialEq)]
+struct Place {
+    space: Space,
+    project: Option<Uuid>,
+    chat: Option<Uuid>,
+    settings: bool,
+}
+
+/// Archived chats that wait for a second click before they are deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forget {
+    One(Uuid),
+    All,
 }
 
 pub const TRANSCRIPT: &str = "transcript";
@@ -212,39 +251,42 @@ pub enum Ending {
 }
 
 pub struct CoreApp {
+    pub pilot: crate::flight::State,
     pub update: update::State,
     pub updatable: bool,
     pub update_later: bool,
-    pub profile_page: bool,
     pub search_open: bool,
     pub projects_open: bool,
     pub plus: Option<iced::Rectangle>,
+    pub pop: Pop,
+    /// The open menu in the title bar.
+    pub menu: Option<usize>,
+    trail: Vec<Place>,
+    trail_at: usize,
+    /// Which greeting the start page shows, and the hour it was chosen at.
+    pub greeting: (u32, Option<u8>),
+    pub archive_query: String,
+    pub forgetting: Option<Forget>,
+    /// Release notes, ready to draw.
+    pub release: Option<markdown::Content>,
+    pub daily: Vec<crate::domain::UsageDay>,
     pub menu_index: Option<usize>,
     pub usage: Option<Result<Vec<crate::domain::UsageWindow>, String>>,
     pub usage_days: Option<u32>,
     pub instructions_editor: text_editor::Content,
     pub lab_filter: &'static str,
     pub compare: Vec<String>,
-    pub delay_text: String,
     pub lab: crate::domain::Lab,
     pub lab_open: bool,
     pub trial_detail: Option<(String, String)>,
     pub chrome: bool,
     pub maximized: bool,
     pub challenge_confirm: bool,
-    pub task_open: bool,
     pub archived: bool,
     pub engine_state: String,
     probing: bool,
     pub import: Option<String>,
     pub transfer_path: String,
-    pub task_rows: Vec<crate::domain::LocalTask>,
-    pub task_input: String,
-    pub task_delay: u32,
-    pub task_budget: u32,
-    pub task_edit: Option<Uuid>,
-    pub task_wait: bool,
-    pub task_delete: Option<Uuid>,
     /// The chat that is being answered, while another one is on screen.
     parked: Option<Vec<Presented>>,
     /// How a reply ended while another chat was on screen, until that chat is opened or the note is closed.
@@ -278,8 +320,6 @@ pub struct CoreApp {
     pub denied: Vec<String>,
     pub editing_memory: Option<Uuid>,
     pub project_form: bool,
-    pub quick_setup: bool,
-    pub setup_tab: SetupTab,
     pub source_panel: bool,
     pub sources: Vec<Source>,
     pub source_page: usize,
@@ -319,6 +359,8 @@ pub struct CoreApp {
     pub settings: Option<Settings>,
     pub token_limit_edits: HashMap<TokenLimit, String>,
     pub provider: Option<ProviderStatus>,
+    /// Model servers on this PC, looked for while none is connected.
+    pub servers: Option<Vec<crate::domain::Found>>,
     pub composer: text_editor::Content,
     pub verification_tests: text_editor::Content,
     pub tool_catalog: Vec<AvailableTool>,
@@ -328,11 +370,9 @@ pub struct CoreApp {
     pub(crate) preferences: Preferences,
     pub more: bool,
     pub confirming_delete: bool,
-    pub suggestions: usize,
     start_time: Instant,
     pub now: Instant,
     pub resizing_side: bool,
-    pub source_motion: Animation<bool>,
     pub sidebar_motion: Animation<bool>,
     pub entrance: Animation<bool>,
     pub send_motion: Animation<bool>,
@@ -379,16 +419,29 @@ pub struct CoreApp {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    ProfilePage,
     ProjectsMenu,
     AttachMenu,
+    Popup(Pop),
+    /// Opens a menu in the title bar, or closes it.
+    Menu(usize),
+    MenuOver(usize),
+    /// Back or forward through visited pages.
+    Travel(i32),
+    SelectAll,
+    CutDraft,
+    CopyDraft,
+    ArchiveQuery(String),
+    Forget(Option<Forget>),
+    ForgetNow,
+    Forgotten(Vec<Uuid>, Option<String>),
+    DailyLoaded(Vec<crate::domain::UsageDay>),
     FocusComposer,
     /// Focus moved from code. Iced repaints after a message, not after a focus change.
     Focused,
     MenuEnter,
     Traverse(bool),
     Nudge(i8),
-    Anchored(iced::Rectangle),
+    Anchored(Pop, iced::Rectangle),
     ClosePopup,
     AddImage,
     AddPictures(Vec<std::path::PathBuf>),
@@ -415,13 +468,7 @@ pub enum Message {
     Compare(String),
     TrialDetail(String),
     TrialLoaded(String, Result<String, String>),
-    DelayText(String),
     Lab(&'static str),
-    Tasks(&'static str, Option<Uuid>),
-    TasksLoaded(Result<Vec<crate::domain::LocalTask>, String>, bool),
-    TaskInput(String),
-    TaskDelay(u32),
-    TaskBudget(u32),
     LabUpdated(Result<crate::domain::Lab, String>),
     LabExported(Result<crate::domain::Export, String>),
     LabInput(String),
@@ -440,9 +487,7 @@ pub enum Message {
     SaveProject,
     ProjectSaved(Result<Project, String>),
     PickProject(Option<Project>),
-    TaskTemplate,
     QuickSetup,
-    SetupTab(SetupTab),
     ProjectSources(Uuid, Result<Vec<Source>, String>),
     Sources,
     IncludeSources,
@@ -464,6 +509,7 @@ pub enum Message {
     Reconnect,
     Quit,
     FrameReady(window::Id),
+    Pilot(crate::flight::Act),
     Chrome(bool),
     Minimize,
     Maximize,
@@ -471,6 +517,8 @@ pub enum Message {
     Pulse,
     Refreshed(Option<ProviderStatus>),
     Probed(Result<String, String>, bool),
+    ServersFound(Vec<crate::domain::Found>),
+    UseServer(String, String),
     EditEndpoint,
     ToggleAdapter,
     Configured(Result<crate::domain::Endpoint, String>),
@@ -498,7 +546,6 @@ pub enum Message {
     SearchDue(u64),
     Found(u64, Result<HashMap<Uuid, crate::domain::SearchHit>, String>),
     MatchAt(usize),
-    UsePrompt(&'static str),
     Compose(text_editor::Action),
     SelectAction(text_editor::Action),
     Send,
@@ -532,7 +579,6 @@ pub enum Message {
     PickCap(EngineContext),
     ConfirmContext(bool),
     EngineContextChanged(Result<Box<ContextChanged>, String>),
-    InspectorSettings(bool),
 
     EditLimit(TokenLimit, String),
     SaveLimit(TokenLimit),
@@ -592,7 +638,6 @@ pub enum Message {
     Import(bool),
     HideTransfer,
     CopyChat,
-    Shuffle,
     ConfirmDelete(bool),
     Delete,
     Deleted(Uuid, Result<(), String>),
@@ -612,8 +657,8 @@ pub enum Message {
 }
 
 // Resolve the actual anchor after layout, including DPI and resized panels.
-struct FindPlus(Option<iced::Rectangle>);
-impl iced::advanced::widget::Operation<iced::Rectangle> for FindPlus {
+struct Anchor(Pop, Option<iced::Rectangle>);
+impl iced::advanced::widget::Operation<iced::Rectangle> for Anchor {
     fn traverse(
         &mut self,
         visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<iced::Rectangle>),
@@ -621,14 +666,26 @@ impl iced::advanced::widget::Operation<iced::Rectangle> for FindPlus {
         visit(self)
     }
     fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
-        if id == Some(&iced::advanced::widget::Id::new("attach-anchor")) {
-            self.0 = Some(bounds);
+        if id == Some(&iced::advanced::widget::Id::new(self.0.anchor())) {
+            self.1 = Some(bounds);
         }
     }
     fn finish(&self) -> iced::advanced::widget::operation::Outcome<iced::Rectangle> {
         use iced::advanced::widget::operation::Outcome;
-        self.0.map_or(Outcome::None, Outcome::Some)
+        self.1.map_or(Outcome::None, Outcome::Some)
     }
+}
+
+/// A new greeting. Tests always see the same one.
+fn greeting(before: u32) -> (u32, Option<u8>) {
+    if cfg!(test) {
+        return (before, Some(20));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| t.subsec_nanos() / 100);
+    // The clock ticks in steps, so the last choice is mixed in.
+    (before.wrapping_mul(1_664_525).wrapping_add(nanos | 1), crate::day::hour())
 }
 
 pub const PROJECT_ACCESS: [&str; 6] = [
@@ -669,12 +726,21 @@ impl CoreApp {
         let visible = preferences.sidebar_visible;
         let space = preferences.space;
         let mut state = Self {
+            pilot: Default::default(),
             update: Default::default(),
             updatable: !cfg!(test) && update::installed(),
             update_later: false,
-            profile_page: false,
             search_open: false,
             projects_open: false,
+            pop: Pop::Attach,
+            menu: None,
+            trail: vec![],
+            trail_at: 0,
+            greeting: greeting(0),
+            archive_query: String::new(),
+            forgetting: None,
+            release: None,
+            daily: vec![],
             plus: None,
             menu_index: None,
             usage: None,
@@ -682,26 +748,17 @@ impl CoreApp {
             instructions_editor: text_editor::Content::new(),
             lab_filter: "All",
             compare: vec![],
-            delay_text: "0".into(),
             lab: Default::default(),
             lab_open: false,
             trial_detail: None,
             chrome: false,
             maximized: false,
             challenge_confirm: false,
-            task_open: false,
             archived: false,
             engine_state: String::new(),
             probing: false,
             import: None,
             transfer_path: String::new(),
-            task_rows: vec![],
-            task_input: String::new(),
-            task_delay: 0,
-            task_budget: 512,
-            task_edit: None,
-            task_wait: false,
-            task_delete: None,
             network: vec![],
             parked: None,
             lab_wait: false,
@@ -738,8 +795,6 @@ impl CoreApp {
             source_query: String::new(),
             source_matches: vec![],
             source_epoch: 0,
-            quick_setup: false,
-            setup_tab: SetupTab::Mode,
             source_panel: false,
             include_sources: true,
             preview_source: None,
@@ -773,6 +828,7 @@ impl CoreApp {
             settings: None,
             token_limit_edits: HashMap::new(),
             provider: None,
+            servers: None,
             composer: text_editor::Content::with_text(
                 preferences
                     .prompts
@@ -788,11 +844,9 @@ impl CoreApp {
             panel_motion: Animation::new(false).quick(),
             more: false,
             confirming_delete: false,
-            suggestions: 0,
             start_time: now,
             now,
             resizing_side: false,
-            source_motion: Animation::new(false).quick(),
             sidebar_motion: Animation::new(visible.unwrap_or(true)).quick(),
             entrance: Animation::new(false)
                 .duration(Duration::from_millis(360))
@@ -854,8 +908,15 @@ impl CoreApp {
         crate::view::theme(self.light())
     }
 
+    /// Around the island there is nothing. The desktop shows through its round corners.
+    pub fn style(&self, theme: &Theme) -> iced::theme::Style {
+        let style = iced::theme::Base::base(theme);
+        if self.pilot.open { iced::theme::Style { background_color: iced::Color::TRANSPARENT, ..style } } else { style }
+    }
+
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            self.island_ticks(),
             window::open_events().map(Message::FrameReady),
             window::close_requests().map(|_| Message::Quit),
             iced::time::every(Duration::from_secs(
@@ -873,7 +934,6 @@ impl CoreApp {
             },
             if !self.reduced()
                 && (self.sidebar_motion.is_animating(self.now)
-                    || self.source_motion.is_animating(self.now)
                     || self.panel_motion.is_animating(self.now)
                     || self.entrance.is_animating(self.now)
                     || self.send_motion.is_animating(self.now))
@@ -885,16 +945,6 @@ impl CoreApp {
             {
                 iced::time::every(Duration::from_millis(if self.busy() { 60 } else { 150 }))
                     .map(Message::Frame)
-            } else {
-                Subscription::none()
-            },
-            if self.task_open
-                && self
-                    .task_rows
-                    .iter()
-                    .any(|r| matches!(r.state.as_str(), "queued" | "running"))
-            {
-                iced::time::every(Duration::from_secs(3)).map(|_| Message::Tasks("refresh", None))
             } else {
                 Subscription::none()
             },
@@ -926,6 +976,12 @@ impl CoreApp {
                     }
                     iced::Event::Window(window::Event::FilesHoveredLeft) => {
                         return Some(Message::Dragging(false));
+                    }
+                    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Back)) => {
+                        return Some(Message::Travel(-1));
+                    }
+                    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Forward)) => {
+                        return Some(Message::Travel(1));
                     }
                     _ => {}
                 }
@@ -970,9 +1026,12 @@ impl CoreApp {
                         Key::Character("2") if modifiers.command() => {
                             Some(Message::Core(crate::space::Act::Go(Space::Core)))
                         }
+                        Key::Character("3") if modifiers.command() => Some(Message::Pilot(crate::flight::Act::Open)),
                         Key::Character("n") if modifiers.command() => Some(Message::Create),
                         Key::Character("k") if modifiers.command() => Some(Message::Palette),
                         Key::Character("f") if modifiers.command() => Some(Message::SearchHistory),
+                        Key::Named(Named::ArrowLeft) if modifiers.alt() => Some(Message::Travel(-1)),
+                        Key::Named(Named::ArrowRight) if modifiers.alt() => Some(Message::Travel(1)),
                         Key::Named(Named::ArrowDown) => Some(Message::Step(1)),
                         Key::Named(Named::ArrowUp) => Some(Message::Step(-1)),
                         Key::Named(Named::ArrowRight) => Some(Message::Nudge(1)),
@@ -986,25 +1045,44 @@ impl CoreApp {
         ])
     }
 
-    pub fn menu_actions(&self) -> Vec<(&'static str, &'static str, &'static str, Option<Message>)> {
+    /// The open menu, whichever it is. The mouse and the arrow keys share this list.
+    pub fn menu_actions(&self) -> Vec<Entry> {
+        if let Some(menu) = self.menu {
+            return self.title_menu(menu);
+        }
         if self.plus.is_some() {
-            return vec![
-                (
-                    "",
-                    "Add image",
-                    "Ctrl+V",
-                    cfg!(windows).then_some(Message::AddImage),
-                ),
-                ("", "Open files", "Ctrl+O", Some(Message::Browse)),
-                ("", "Paste", "Clipboard", Some(Message::PasteText)),
-                (
-                    "\u{e8c1}",
-                    "Text from image",
-                    "",
-                    cfg!(windows).then_some(Message::BrowseImage),
-                ),
-                ("", "Sources & memory", "", Some(Message::Sources)),
-            ];
+            return match self.pop {
+                Pop::Attach => vec![
+                    ("\u{eb9f}", "Add image".into(), "Ctrl+V", cfg!(windows).then_some(Message::AddImage)),
+                    ("\u{e8e5}", "Open files".into(), "Ctrl+O", Some(Message::Browse)),
+                    ("\u{e77f}", "Paste".into(), "Clipboard", Some(Message::PasteText)),
+                    ("\u{e8c1}", "Text from image".into(), "", cfg!(windows).then_some(Message::BrowseImage)),
+                    LINE,
+                    ("\u{e8a5}", "Sources & memory".into(), "", Some(Message::Sources)),
+                ],
+                Pop::Effort => {
+                    let now = self.settings.as_ref().map(|s| s.reasoning);
+                    self.model()
+                        .map(|m| m.capabilities.reasoning.as_slice())
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|effort| {
+                            let mark = if now == Some(*effort) { "\u{e73e}" } else { "" };
+                            (mark, effort.to_string().into(), "", self.settings_editable().then_some(Message::PickEffort(*effort)))
+                        })
+                        .collect()
+                }
+                Pop::Access => Access::ALL
+                    .iter()
+                    .map(|access| {
+                        let mark = if self.access() == *access { "\u{e73e}" } else { "" };
+                        let choose = Message::Core(crate::space::Act::Access(*access));
+                        (mark, access.to_string().into(), "", self.settings_editable().then_some(choose))
+                    })
+                    .collect(),
+                Pop::Project => self.project_menu(),
+                Pop::Context => vec![],
+            };
         }
         if let Some(id) = self.selected
             && self.more
@@ -1012,34 +1090,100 @@ impl CoreApp {
         {
             let archived = self.conversations.iter().any(|c| c.id == id && c.archived);
             return vec![
-                (
-                    "",
-                    if self.is_favorite(id) {
-                        "Unpin"
-                    } else {
-                        "Pin chat"
-                    },
-                    "",
-                    Some(Message::TogglePin),
-                ),
-                ("", "Rename", "", Some(Message::Rename)),
-                (
-                    "",
-                    if archived { "Unarchive" } else { "Archive" },
-                    "",
-                    Some(Message::Archive(id, !archived)),
-                ),
-                ("", "Export", "", Some(Message::ExportChat(Some(id)))),
-                (
-                    "",
-                    "Copy chat",
-                    "Markdown",
-                    (!self.transcript.is_empty()).then_some(Message::CopyChat),
-                ),
-                ("", "Delete…", "", Some(Message::ConfirmDelete(true))),
+                ("\u{e718}", if self.is_favorite(id) { "Unpin" } else { "Pin chat" }.into(), "", Some(Message::TogglePin)),
+                ("\u{e70f}", "Rename".into(), "", Some(Message::Rename)),
+                ("\u{e7b8}", if archived { "Unarchive" } else { "Archive" }.into(), "", Some(Message::Archive(id, !archived))),
+                LINE,
+                ("\u{e898}", "Export".into(), "", Some(Message::ExportChat(Some(id)))),
+                ("\u{e8c8}", "Copy chat".into(), "Markdown", (!self.transcript.is_empty()).then_some(Message::CopyChat)),
+                ("\u{e9d9}", "Reply details".into(), "Speed, tokens", Some(Message::ToggleInspector)),
+                LINE,
+                ("\u{e74d}", "Delete…".into(), "", Some(Message::ConfirmDelete(true))),
             ];
         }
         vec![]
+    }
+
+    pub fn project_menu(&self) -> Vec<Entry> {
+        let live = self.settings_editable();
+        let mark = |on: bool| if on { "\u{e73e}" } else { "" };
+        let mut list: Vec<Entry> = vec![(mark(self.project.is_none()), "No project".into(), "", live.then_some(Message::PickProject(None)))];
+        list.extend(self.projects.iter().map(|p| -> Entry {
+            (
+                mark(self.project.as_ref().is_some_and(|open| open.id == p.id)),
+                crate::view::ellipsize(&p.name, 26).into_owned().into(),
+                "",
+                live.then(|| Message::PickProject(Some(p.clone()))),
+            )
+        }));
+        list.push(LINE);
+        list.push(("\u{e710}", "New project".into(), "", live.then_some(Message::ProjectForm)));
+        if self.project.is_some() {
+            list.push(("\u{e70f}", "Instructions and access".into(), "", live.then_some(Message::EditProject)));
+            list.push(("\u{e8a5}", "Sources & memory".into(), "", live.then_some(Message::Sources)));
+        }
+        list
+    }
+
+    fn title_menu(&self, menu: usize) -> Vec<Entry> {
+        use crate::space::Act;
+        let live = self.settings_editable();
+        let browse = self.can_browse();
+        let written = self.composer.selection().is_some();
+        let answer = self.transcript.iter().rev().find(|entry| entry.turn.role == Role::Assistant);
+        match menu {
+            0 => vec![
+                ("\u{e70f}", "New chat".into(), "Ctrl+N", browse.then_some(Message::Create)),
+                if self.in_core() {
+                    ("\u{e8b7}", "Open folder…".into(), "", live.then_some(Message::Core(Act::PickFolder)))
+                } else {
+                    ("\u{e8b7}", "New project…".into(), "", live.then_some(Message::ProjectForm))
+                },
+                ("\u{e8e5}", "Add files…".into(), "Ctrl+O", live.then_some(Message::Browse)),
+                LINE,
+                ("\u{e898}", "Export this chat".into(), "", self.selected.filter(|_| live).map(|id| Message::ExportChat(Some(id)))),
+                ("\u{e7b8}", "Archived chats".into(), "", Some(Message::Preferences("Archived chats"))),
+                LINE,
+                ("\u{e713}", "Settings".into(), "Ctrl+,", Some(Message::OpenSettings)),
+                ("\u{e7e8}", "Exit".into(), "Alt+F4", Some(Message::Quit)),
+            ],
+            1 => vec![
+                ("\u{e8c6}", "Cut".into(), "Ctrl+X", written.then_some(Message::CutDraft)),
+                ("\u{e8c8}", "Copy".into(), "Ctrl+C", written.then_some(Message::CopyDraft)),
+                ("\u{e77f}", "Paste".into(), "Ctrl+V", live.then_some(Message::PasteText)),
+                ("\u{e8b3}", "Select all".into(), "Ctrl+A", (!self.composer.text().trim().is_empty()).then_some(Message::SelectAll)),
+                LINE,
+                ("\u{e70f}", "Edit last message".into(), "", self.latest_prompt().filter(|_| live).map(|p| Message::Edit(p.id))),
+                ("\u{e8c8}", "Copy last answer".into(), "", answer.map(|a| Message::Copy(a.turn.id, false))),
+                ("\u{e8c8}", "Copy chat".into(), "Ctrl+Shift+C", answer.map(|_| Message::CopyChat)),
+                LINE,
+                ("\u{e721}", "Search chats".into(), "Ctrl+F", Some(Message::SearchHistory)),
+            ],
+            2 => vec![
+                ("\u{e700}", "Sidebar".into(), "Ctrl+B", Some(Message::ToggleSidebar)),
+                (if self.in_core() { "" } else { "\u{e73e}" }, "Thread".into(), "Ctrl+1", browse.then_some(Message::Core(Act::Go(Space::Thread)))),
+                (if self.in_core() { "\u{e73e}" } else { "" }, "Core".into(), "Ctrl+2", browse.then_some(Message::Core(Act::Go(Space::Core)))),
+                ("\u{e7c9}", "Pilot".into(), "Ctrl+3", Some(Message::Pilot(crate::flight::Act::Open))),
+                LINE,
+                ("\u{e72b}", "Back".into(), "Alt+Left", self.can_travel(-1).then_some(Message::Travel(-1))),
+                ("\u{e72a}", "Forward".into(), "Alt+Right", self.can_travel(1).then_some(Message::Travel(1))),
+                LINE,
+                ("\u{e9d9}", "Reply details".into(), "", answer.map(|_| Message::ToggleInspector)),
+                (
+                    "\u{e790}",
+                    if self.light() { "Dark theme" } else { "Light theme" }.into(),
+                    "",
+                    Some(Message::SetTheme(u8::from(!self.light()))),
+                ),
+            ],
+            _ => vec![
+                ("\u{e756}", "Commands".into(), "Ctrl+K", Some(Message::Palette)),
+                ("\u{e72e}", "Privacy and data".into(), "", Some(Message::Preferences("Privacy"))),
+                LINE,
+                ("\u{e72c}", "Check for updates".into(), "", self.updatable.then_some(Message::Preferences("About"))),
+                ("\u{e946}", "About Core".into(), "", Some(Message::Preferences("About"))),
+            ],
+        }
     }
 
     pub fn commands(&self) -> Vec<(String, Message)> {
@@ -1048,14 +1192,17 @@ impl CoreApp {
         let mut list = vec![
             ("Search conversations     Ctrl+F", SearchHistory),
             ("Toggle sidebar     Ctrl+B", ToggleSidebar),
+            ("Pilot     Let the model use this PC", Pilot(crate::flight::Act::Open)),
             ("Appearance", Preferences("Appearance")),
-            ("My profile and instructions", ProfilePage),
+            ("Your name and instructions", Preferences("Personal")),
+            ("Token usage", Preferences("Usage")),
+            ("Archived chats", Preferences("Archived chats")),
             ("Memory", Preferences("Projects & memory")),
             ("Dictation and microphone", Preferences("Voice")),
             ("Privacy and data", Preferences("Privacy")),
             ("Models and connection", Preferences("Models")),
             ("Agents and permissions", Preferences("Agents & tools")),
-            ("Last reply details", ToggleInspector),
+            ("Reply details     Speed and tokens", ToggleInspector),
             ("Updates and version", Preferences("About")),
         ];
         if matches!(self.update, update::State::Ready(_)) && self.can_restart() {
@@ -1069,21 +1216,12 @@ impl CoreApp {
                 [
                     ("New conversation     Ctrl+N", Create),
                     ("Files in this chat", Sources),
-                    (
-                        "Context and token usage",
-                        SetupTab(crate::app::SetupTab::Context),
-                    ),
-                    (
-                        "Task requirements and acceptance tests",
-                        SetupTab(crate::app::SetupTab::Task),
-                    ),
-                    ("Thinking and model", SetupTab(crate::app::SetupTab::Mode)),
+                    ("Context     Ctrl+.", QuickSetup),
+                    ("Thinking level", Popup(Pop::Effort)),
                     ("New project", ProjectForm),
-                    ("Project scope", SetupTab(crate::app::SetupTab::Project)),
                     ("Add an image · read text", BrowseImage),
                     ("Paste text into draft", PasteText),
                     ("Attach a local file", Browse),
-                    ("Scheduled tasks", Tasks("open", None)),
                     ("Performance lab", Lab("open")),
                 ],
             );
@@ -1337,6 +1475,27 @@ impl CoreApp {
         self.loading_history || self.checking
     }
 
+    /// Core runs, but no model answers and none is being loaded.
+    pub fn modelless(&self) -> bool {
+        self.connected()
+            && !matches!(self.engine_state.as_str(), "loading" | "restarting" | "ready" | "failed")
+            && std::env::var("CORE_MANAGED").as_deref() != Ok("0")
+            && self
+                .provider
+                .as_ref()
+                .is_some_and(|p| !p.online || p.models.is_empty())
+    }
+
+    fn find_servers(&self) -> Task<Message> {
+        match self.bridge.clone() {
+            Some(bridge) if self.modelless() => Task::perform(
+                async move { bridge.find().await.unwrap_or_default() },
+                Message::ServersFound,
+            ),
+            _ => Task::none(),
+        }
+    }
+
     pub fn connected(&self) -> bool {
         self.settings.is_some() && !self.checking
     }
@@ -1377,7 +1536,6 @@ impl CoreApp {
             && !self.switching()
             && !self.saving
             && !self.listening()
-            && !self.task_open
             && !self.lab_open
             && !self.inspector_settings_open()
             && self.workspace.is_none()
@@ -1433,6 +1591,112 @@ impl CoreApp {
             .find(|turn| turn.role == Role::User)
     }
 
+    fn load_usage(&self) -> Task<Message> {
+        let Some(b) = self.bridge.clone() else {
+            return Task::none();
+        };
+        let days = b.clone();
+        Task::batch([
+            Task::perform(async move { b.usage().await.map_err(|e| e.to_string()) }, Message::UsageLoaded),
+            Task::perform(async move { days.daily().await.unwrap_or_default() }, Message::DailyLoaded),
+        ])
+    }
+
+    /// Removes every trace of a deleted chat from the window.
+    fn forget(&mut self, id: Uuid) {
+        self.conversations.retain(|c| c.id != id);
+        if self.selected == Some(id) {
+            self.transcript.clear();
+            self.switch_chat(None);
+        }
+        self.drafts.remove(&Some(id));
+        self.preferences.draft_tests.remove(&id.to_string());
+        self.preferences.prompts.remove(&id.to_string());
+        self.preferences.pins.remove(&id);
+        self.before_edit.remove(&id);
+        self.save_preferences();
+    }
+
+    fn place(&self) -> Place {
+        Place {
+            space: self.core.space,
+            project: self.project.as_ref().map(|p| p.id),
+            chat: self.selected,
+            settings: self.inspector_open && self.inspector_settings,
+        }
+    }
+
+    /// Remembers the page on screen. Pages on the way, while a chat loads, do not count.
+    fn note_place(&mut self) {
+        if !self.connected() || self.loading_history {
+            return;
+        }
+        let here = self.place();
+        if self.trail.get(self.trail_at) == Some(&here) {
+            return;
+        }
+        self.trail.truncate(self.trail_at + 1);
+        self.trail.push(here);
+        if self.trail.len() > 60 {
+            self.trail.remove(0);
+        }
+        self.trail_at = self.trail.len() - 1;
+    }
+
+    /// The next page in a direction. Deleted chats are passed over.
+    fn stop_at(&self, step: i32) -> Option<usize> {
+        let here = self.place();
+        let mut at = self.trail_at as i32;
+        loop {
+            at += step.signum();
+            let place = self.trail.get(usize::try_from(at).ok()?)?;
+            let alive = place.chat.is_none_or(|id| self.conversations.iter().any(|c| c.id == id));
+            if alive && *place != here {
+                return Some(at as usize);
+            }
+        }
+    }
+
+    pub fn can_travel(&self, step: i32) -> bool {
+        self.can_browse() && !self.project_form && step != 0 && self.stop_at(step).is_some()
+    }
+
+    fn travel(&mut self, step: i32) -> Task<Message> {
+        if !self.can_travel(step) {
+            return Task::none();
+        }
+        let Some(at) = self.stop_at(step) else {
+            return Task::none();
+        };
+        self.trail_at = at;
+        let to = self.trail[at].clone();
+        self.palette = None;
+        self.search_open = false;
+        self.workspace = None;
+        self.preview_source = None;
+        self.source_panel = false;
+        self.lab_open = false;
+        if to.settings {
+            return self.handle(Message::OpenSettings);
+        }
+        if self.inspector_settings {
+            self.inspector_open = false;
+        }
+        let here = self.place();
+        if here == to {
+            return focus_box();
+        }
+        if let Some(id) = to.chat {
+            return self.handle(Message::Open(id));
+        }
+        if here.space != to.space {
+            self.core.left = None;
+            let _ = self.handle(Message::Core(crate::space::Act::Go(to.space)));
+        }
+        self.project = self.projects.iter().find(|p| Some(p.id) == to.project).cloned();
+        self.handle(Message::Create)
+    }
+
     pub fn is_favorite(&self, id: Uuid) -> bool {
         self.preferences.pins.contains(&id)
     }
@@ -1472,7 +1736,6 @@ impl CoreApp {
         !self.busy()
             && !self.saving
             && self.lab.state != "running"
-            && !self.task_rows.iter().any(|r| r.state == "running")
     }
 
     pub(crate) fn save_preferences(&mut self) {
@@ -1568,8 +1831,7 @@ impl CoreApp {
         self.editing_memory = None;
         self.project_form = false;
         self.source_panel = false;
-        self.quick_setup = false;
-        self.setup_tab = SetupTab::Mode;
+        self.greeting = greeting(self.greeting.0);
         self.selected = id;
         let draft = self
             .drafts
@@ -1624,8 +1886,14 @@ impl CoreApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        if matches!(message, Message::Focused) {
+        if matches!(message, Message::Focused) || self.grounded(&message) {
             return Task::none();
+        }
+        if self.pilot.open && matches!(message, Message::Escape) {
+            return self.step_back();
+        }
+        if let Message::Pilot(act) = message {
+            return self.fly(act);
         }
         if self.project_form
             && matches!(
@@ -1648,7 +1916,11 @@ impl CoreApp {
         }
         if let Message::Nudge(delta) = message {
             // Left and right only move the effort shortcut. Text fields handle their own.
-            return if self.effort_menu.is_some() {
+            return if let Some(menu) = self.menu {
+                self.menu = Some((menu as i32 + i32::from(delta)).rem_euclid(MENUS.len() as i32) as usize);
+                self.menu_index = None;
+                Task::none()
+            } else if self.effort_menu.is_some() {
                 self.update(Message::Step(delta.into()))
             } else {
                 Task::none()
@@ -1712,7 +1984,7 @@ impl CoreApp {
             self.effort_focus = false;
         }
         if let Message::Traverse(reverse) = message {
-            if self.more || self.plus.is_some() || self.palette.is_some() {
+            if self.more || self.menu.is_some() || self.plus.is_some() || self.palette.is_some() {
                 return self.update(Message::Step(if reverse { -1 } else { 1 }));
             }
             if self.search_open {
@@ -1731,17 +2003,20 @@ impl CoreApp {
                 moved
             };
         }
-        if self.more || self.plus.is_some() {
+        if self.more || self.menu.is_some() || self.plus.is_some() {
             let choices = self.menu_actions();
             match message {
                 Message::Step(delta) if !choices.is_empty() => {
                     let n = choices.len() as i32;
-                    self.menu_index = Some(
-                        self.menu_index
-                            .map_or(if delta > 0 { 0 } else { n as usize - 1 }, |i| {
-                                (i as i32 + delta).rem_euclid(n) as usize
-                            }),
-                    );
+                    let mut at = self.menu_index.map_or(if delta > 0 { -1 } else { n }, |i| i as i32);
+                    // Dividing lines are passed over.
+                    for _ in 0..n {
+                        at = (at + delta.signum()).rem_euclid(n);
+                        if !choices[at as usize].1.is_empty() {
+                            break;
+                        }
+                    }
+                    self.menu_index = Some(at as usize);
                     return Task::none();
                 }
                 Message::MenuEnter => {
@@ -1768,6 +2043,7 @@ impl CoreApp {
             Message::Frame(_)
                 | Message::Pulse
                 | Message::Refreshed(_)
+                | Message::ServersFound(_)
                 | Message::Probed(_, _)
                 | Message::Scrolled(_)
                 | Message::Resize(..)
@@ -1775,12 +2051,28 @@ impl CoreApp {
                 | Message::ToggleMore
                 | Message::ConfirmDelete(_)
                 | Message::Delete
+                | Message::DailyLoaded(_)
+                | Message::UsageLoaded(_)
+                | Message::Chrome(_)
+                | Message::Zoomed(_)
                 | Message::Escape
                 | Message::HistoryUpdated(_)
                 | Message::ToolCatalog(_)
         ) {
             self.more = false;
             self.confirming_delete = false;
+            if !matches!(
+                message,
+                Message::Menu(_)
+                    | Message::MenuOver(_)
+                    | Message::Stream(..)
+                    | Message::Found(..)
+                    | Message::SearchDue(_)
+                    | Message::SourceSync(..)
+                    | Message::ThumbLoaded(..)
+            ) {
+                self.menu = None;
+            }
         }
         if matches!(message, Message::Frame(_)) {
             return self.handle(message);
@@ -1793,7 +2085,15 @@ impl CoreApp {
                 | Message::Create
                 | Message::Palette
                 | Message::ToggleSidebar
-                | Message::QuickSetup
+                | Message::Menu(_)
+                | Message::Open(_)
+                | Message::ProjectForm
+                | Message::EditProject
+                | Message::PickProject(_)
+                | Message::PickEffort(_)
+                | Message::Travel(_)
+                | Message::Preferences(_)
+                | Message::Core(crate::space::Act::Access(_) | crate::space::Act::Folders)
         ) {
             self.plus = None;
         }
@@ -1805,17 +2105,31 @@ impl CoreApp {
             self.archived = false;
             self.source_panel = false;
         }
+        if self.can_browse()
+            && matches!(
+                message,
+                Message::Create
+                    | Message::Open(_)
+                    | Message::PickProject(_)
+                    | Message::Core(crate::space::Act::Go(_))
+            )
+        {
+            // These lead away from Settings and the lab.
+            if self.inspector_settings {
+                self.inspector_open = false;
+            }
+            self.lab_open = false;
+        }
         let redraws = matches!(
             message,
             Message::Opened(_) | Message::Attached(_) | Message::Stream(..)
         );
         let task = self.handle(message);
-        self.source_motion
-            .go_mut(self.source_panel || self.quick_setup, self.now);
         self.panel_motion.go_mut(self.inspector_open, self.now);
         self.sidebar_motion.go_mut(self.sidebar_open(), self.now);
         self.send_motion
             .go_mut(self.listening() || self.has_message(), self.now);
+        self.note_place();
         if redraws {
             return Task::batch([task, self.load_thumbs()]);
         }
@@ -1869,13 +2183,87 @@ impl CoreApp {
                     self.project_form = false;
                 }
             }
-            Message::AttachMenu => {
-                return iced::advanced::widget::operate(FindPlus(None)).map(Message::Anchored);
+            Message::AttachMenu => return self.handle(Message::Popup(Pop::Attach)),
+            Message::Popup(pop) => {
+                if self.plus.is_some() && self.pop == pop {
+                    self.plus = None;
+                    return focus_box();
+                }
+                return iced::advanced::widget::operate(Anchor(pop, None))
+                    .map(move |bounds| Message::Anchored(pop, bounds));
             }
-            Message::Anchored(bounds) => {
+            Message::Anchored(pop, bounds) => {
                 self.menu_index = None;
+                self.pop = pop;
                 self.plus = Some(bounds)
             }
+            Message::Menu(menu) => {
+                self.menu_index = None;
+                self.palette = None;
+                self.search_open = false;
+                self.menu = (self.menu != Some(menu)).then_some(menu);
+            }
+            // With one menu open, the mouse opens the others on its way.
+            Message::MenuOver(menu) => {
+                if self.menu.is_some_and(|open| open != menu) {
+                    self.menu_index = None;
+                    self.menu = Some(menu);
+                }
+            }
+            Message::Travel(step) => return self.travel(step),
+            Message::SelectAll => {
+                self.composer.perform(text_editor::Action::SelectAll);
+                return focus_box();
+            }
+            Message::CopyDraft | Message::CutDraft => {
+                let Some(words) = self.composer.selection() else {
+                    return focus_box();
+                };
+                if matches!(message, Message::CutDraft) && self.can_draft() {
+                    self.composer
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Delete));
+                    self.persist_prompt();
+                }
+                return Task::batch([clipboard::write(words), focus_box()]);
+            }
+            Message::ArchiveQuery(words) => self.archive_query = words.chars().take(150).collect(),
+            Message::Forget(what) => self.forgetting = what,
+            Message::ForgetNow if self.settings_editable() => {
+                let Some(what) = self.forgetting.take() else {
+                    return Task::none();
+                };
+                let ids: Vec<Uuid> = match what {
+                    Forget::One(id) => vec![id],
+                    Forget::All => self.conversations.iter().filter(|c| c.archived).map(|c| c.id).collect(),
+                };
+                if let Some(bridge) = self.bridge.clone() {
+                    self.saving = true;
+                    return Task::perform(
+                        async move {
+                            let mut gone = vec![];
+                            for id in ids {
+                                if let Err(error) = bridge.delete(id).await {
+                                    return (gone, Some(error.to_string()));
+                                }
+                                gone.push(id);
+                            }
+                            (gone, None)
+                        },
+                        |(gone, error)| Message::Forgotten(gone, error),
+                    );
+                }
+            }
+            Message::Forgotten(gone, error) => {
+                self.saving = false;
+                self.error = error;
+                for id in &gone {
+                    self.forget(*id);
+                }
+                if !gone.is_empty() {
+                    self.flash(if gone.len() == 1 { "Chat deleted".to_owned() } else { format!("{} chats deleted", gone.len()) });
+                }
+            }
+            Message::DailyLoaded(days) => self.daily = days,
             Message::ClosePopup | Message::Escape
                 if self.viewing.is_some() || !self.source_list.is_empty() =>
             {
@@ -1884,10 +2272,11 @@ impl CoreApp {
                 return focus_box();
             }
             Message::ClosePopup | Message::Escape
-                if self.plus.is_some() || self.search_open || self.more =>
+                if self.plus.is_some() || self.search_open || self.more || self.menu.is_some() =>
             {
                 self.plus = None;
                 self.more = false;
+                self.menu = None;
                 self.confirming_delete = false;
                 if self.search_open {
                     self.search_open = false;
@@ -2103,12 +2492,6 @@ impl CoreApp {
                     self.compare.push(key);
                 }
             }
-            Message::DelayText(value) => {
-                if value.len() <= 5 && value.bytes().all(|c| c.is_ascii_digit()) {
-                    self.task_delay = value.parse().unwrap_or(u32::MAX);
-                    self.delay_text = value;
-                }
-            }
             Message::NetworkMode(mode) if self.settings_editable() => {
                 if let Some(bridge) = self.bridge.clone() {
                     self.saving = true;
@@ -2196,11 +2579,6 @@ impl CoreApp {
                 return self.dictation(crate::assist::Dictation::Cancel);
             }
             Message::Dictate => return self.dictation(crate::assist::Dictation::Toggle),
-            Message::ProfilePage => {
-                let load = self.handle(Message::Preferences("Profile"));
-                self.profile_page = true;
-                return load;
-            }
             Message::Preferences(section) => {
                 let open = self.handle(Message::OpenSettings);
                 return Task::batch([open, self.handle(Message::Section(section))]);
@@ -2209,7 +2587,7 @@ impl CoreApp {
                 self.palette = None;
                 return focus_box();
             }
-            Message::Palette if !self.task_open && !self.lab_open => {
+            Message::Palette if !self.lab_open => {
                 self.search_open = false;
                 self.palette = Some(String::new());
                 self.command_index = 0;
@@ -2233,76 +2611,6 @@ impl CoreApp {
                     return self.handle(m);
                 }
             }
-            Message::TaskInput(s) => self.task_input = s,
-            Message::TaskDelay(n) => {
-                self.task_delay = n;
-                self.delay_text = n.to_string();
-            }
-            Message::TaskBudget(n) => self.task_budget = n,
-            Message::Tasks(op, id) => {
-                if op == "close" {
-                    self.task_open = false;
-                    return Task::none();
-                }
-                if op == "open" {
-                    self.task_open = true;
-                    self.error = None;
-                }
-                if op == "confirm" {
-                    self.task_delete = id;
-                    return Task::none();
-                }
-                self.task_delete = None;
-                if op == "load" {
-                    self.task_edit = id;
-                    if let Some(row) = self.task_rows.iter().find(|r| Some(r.id) == id) {
-                        self.task_input = row.prompt.clone();
-                        self.task_budget = row.budget
-                    } else {
-                        self.task_input.clear()
-                    }
-                    return Task::none();
-                }
-                if self.task_wait {
-                    return Task::none();
-                }
-                let Some(b) = self.bridge.clone() else {
-                    return Task::none();
-                };
-                let submit = matches!(op, "create" | "edit");
-                if (submit || op == "resume") && self.task_delay > 43200 {
-                    self.error = Some("Choose a delay from 0 to 43,200 minutes.".into());
-                    return Task::none();
-                }
-                let body = (!matches!(op, "open" | "refresh")).then(|| {
-                    serde_json::json!({
-                   "operation":op,"id":id,"prompt":if submit{self.task_input.as_str()}else{""},
-                   "minutes":if submit||op=="resume"{self.task_delay}else{0},"budget":self.task_budget})
-                });
-                self.task_wait = true;
-                return Task::perform(
-                    async move { b.tasks(body).await.map_err(|e| e.to_string()) },
-                    move |result| Message::TasksLoaded(result, submit),
-                );
-            }
-            Message::TasksLoaded(result, submit) => {
-                self.task_wait = false;
-                match result {
-                    Ok(rows) => {
-                        self.task_rows = rows;
-                        self.error = None;
-                        if submit {
-                            self.task_input.clear();
-                            self.task_edit = None;
-                        }
-                    }
-                    Err(e) => self.error = Some(e),
-                }
-            }
-            Message::Escape if self.task_open && self.task_delete.is_some() => {
-                self.task_delete = None
-            }
-            Message::Escape if self.task_open => self.task_open = false,
             Message::LabInput(s) => self.lab_input = s,
             Message::LabAnswer(s) => self.lab_answer = s,
             Message::LabTokens(n) => self.lab_tokens = n,
@@ -2479,46 +2787,8 @@ impl CoreApp {
                 self.project = project;
                 return self.handle(Message::Create);
             }
-            Message::TaskTemplate if self.settings_editable() => {
-                let mut text = self.composer.text();
-                if text.trim().is_empty() {
-                    text = "Goal: ".into();
-                } else {
-                    text.push('\n');
-                }
-                text.push_str("\nConstraints: \nAcceptance criteria: \n- ");
-                self.composer = text_editor::Content::with_text(&text);
-                self.composer
-                    .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-                self.quick_setup = false;
-                self.persist_prompt();
-                return focus_box();
-            }
-            Message::SetupTab(tab) if self.settings_editable() => {
-                self.quick_setup = true;
-                self.setup_tab = tab;
-                self.source_panel = false;
-                self.inspector_open = false;
-                return operation::scroll_to(
-                    "setup-scroll",
-                    scrollable::AbsoluteOffset::<f32>::default(),
-                );
-            }
-            Message::QuickSetup
-                if self.settings_editable()
-                    && !self.task_open
-                    && !self.lab_open
-                    && self.workspace.is_none()
-                    && self.preview_source.is_none()
-                    && self.palette.is_none() =>
-            {
-                self.quick_setup = !self.quick_setup;
-                if self.quick_setup {
-                    self.setup_tab = SetupTab::Context;
-                }
-                self.source_panel = false;
-                self.inspector_open = false;
-                return focus_box();
+            Message::QuickSetup if self.palette.is_none() && self.workspace.is_none() && self.preview_source.is_none() => {
+                return self.handle(Message::Popup(Pop::Context));
             }
             Message::ProjectSources(id, data) => {
                 self.saving = false;
@@ -2530,7 +2800,6 @@ impl CoreApp {
                 }
             }
             Message::Sources if self.settings_editable() => {
-                self.quick_setup = false;
                 self.source_panel = !self.source_panel;
                 if self.source_panel
                     && let Some(b) = self.bridge.clone()
@@ -2802,7 +3071,6 @@ impl CoreApp {
             }
             Message::Browse
                 if self.settings_editable()
-                    && !self.task_open
                     && !self.lab_open
                     && self.workspace.is_none()
                     && self.preview_source.is_none()
@@ -2843,7 +3111,6 @@ impl CoreApp {
             }
             Message::DropText(path)
                 if (self.settings_editable() || !self.reading.is_empty())
-                    && !self.task_open
                     && !self.lab_open
                     && self.workspace.is_none() =>
             {
@@ -2894,7 +3161,24 @@ impl CoreApp {
                     && self.engine_state == "external"
                     && let Some(value) = status
                 {
+                    let returned = value.online && self.modelless();
                     self.provider = Some(value);
+                    if returned {
+                        self.servers = None;
+                    }
+                    return self.find_servers();
+                }
+            }
+            Message::ServersFound(servers) => self.servers = Some(servers),
+            Message::UseServer(kind, url)
+                if !self.busy() && !self.switching() && !self.saving =>
+            {
+                if let Some(b) = self.bridge.clone() {
+                    self.saving = true;
+                    return Task::perform(
+                        async move { b.configure(kind, url).await.map_err(|e| e.to_string()) },
+                        Message::Configured,
+                    );
                 }
             }
             Message::Probed(result, retry) => {
@@ -3036,7 +3320,7 @@ impl CoreApp {
                             self.selected = None;
                             self.transcript.clear();
                         }
-                        return focus_box();
+                        return Task::batch([focus_box(), self.load_usage(), self.find_servers()]);
                     }
                     Err(error) => {
                         self.provider = None;
@@ -3045,7 +3329,10 @@ impl CoreApp {
                     }
                 }
             }
-            Message::HistoryUpdated(Ok(history)) => self.conversations = history,
+            Message::HistoryUpdated(Ok(history)) => {
+                self.conversations = history;
+                return self.load_usage();
+            }
             Message::HistoryUpdated(Err(error)) => self.error = Some(error),
             Message::Opened(result) => {
                 self.loading_history = false;
@@ -3165,7 +3452,6 @@ impl CoreApp {
                 self.inspector_open = false;
                 self.lab_open = false;
                 self.trial_detail = None;
-                self.task_open = false;
                 self.search_open = true;
                 self.archived = false;
                 self.source_panel = false;
@@ -3174,16 +3460,10 @@ impl CoreApp {
                 self.clear_search();
                 return operation::focus(SEARCH_HISTORY);
             }
-            Message::UsePrompt(prompt) if !self.busy_here() && !self.switching() => {
-                self.composer = text_editor::Content::with_text(prompt);
-                self.draft_due = Some(self.now + Duration::from_millis(480));
-                self.composer
-                    .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-                return focus_box();
-            }
             Message::Compose(_) | Message::Send
                 if self.plus.is_some()
                     || self.more
+                    || self.menu.is_some()
                     || self.search_open
                     || self.palette.is_some() => {}
             Message::Send if self.in_core() && self.folder().is_none() => {
@@ -3369,9 +3649,6 @@ impl CoreApp {
                     },
                 );
                 self.match_open = true;
-                if section != "Profile" {
-                    self.profile_page = false;
-                }
                 self.endpoint_edit = None;
                 if section == "Voice" {
                     return Task::batch([top, self.dictation(crate::assist::Dictation::Open)]);
@@ -3379,21 +3656,17 @@ impl CoreApp {
                 if section == "Projects & memory" {
                     return Task::batch([top, self.remember(crate::assist::Remember::Load)]);
                 }
-                if section == "Profile" {
-                    if self.personal_instructions.is_none() {
-                        self.instructions_editor = text_editor::Content::with_text(
-                            self.settings
-                                .as_ref()
-                                .map_or("", |s| s.system_prompt.as_str()),
-                        );
-                    }
+                self.forgetting = None;
+                if section == "Personal" && self.personal_instructions.is_none() {
+                    self.instructions_editor = text_editor::Content::with_text(
+                        self.settings
+                            .as_ref()
+                            .map_or("", |s| s.system_prompt.as_str()),
+                    );
+                }
+                if section == "Usage" {
                     self.usage = None;
-                    if let Some(b) = self.bridge.clone() {
-                        return top.chain(Task::perform(
-                            async move { b.usage().await.map_err(|e| e.to_string()) },
-                            Message::UsageLoaded,
-                        ));
-                    }
+                    return top.chain(self.load_usage());
                 }
                 if section == "Agents & tools"
                     && let Some(bridge) = self.bridge.clone()
@@ -3510,12 +3783,6 @@ impl CoreApp {
                     Err(error) => self.error = Some(error),
                 }
             }
-            Message::InspectorSettings(settings) => {
-                self.endpoint_edit = None;
-                self.profile_page = false;
-                self.inspector_settings = settings;
-            }
-
             Message::EditLimit(field, value) if self.settings_editable() => {
                 self.token_limit_edits.insert(field, value);
             }
@@ -3572,19 +3839,14 @@ impl CoreApp {
             }
             Message::OpenAdvanced => {
                 self.settings_section = "Advanced";
-                self.quick_setup = false;
                 return self.handle(Message::OpenSettings);
             }
             Message::OpenSettings => {
-                self.profile_page = false;
                 self.preview_source = None;
                 self.workspace = None;
                 self.inspector_open = true;
                 self.inspector_settings = true;
                 self.settings_query.clear();
-                if self.settings_section == "Profile" {
-                    self.settings_section = "Appearance";
-                }
                 if self.width < 880.0 {
                     self.sidebar_override = Some(false);
                 }
@@ -3606,11 +3868,6 @@ impl CoreApp {
                 return focus_box();
             }
             Message::Escape if self.inspector_open => self.inspector_open = false,
-            Message::Escape if self.quick_setup => {
-                self.source_panel = false;
-                self.quick_setup = false;
-                return focus_box();
-            }
             Message::Escape if !self.history_query.is_empty() => {
                 self.clear_search();
                 return focus_box();
@@ -3658,6 +3915,7 @@ impl CoreApp {
             }
             Message::UpdateChecked(result) => match result {
                 Ok(Some(offer)) => {
+                    self.release = Some(markdown::Content::parse(&offer.notes));
                     self.update = update::State::Downloading(offer.clone());
                     return Task::perform(update::download(offer), Message::UpdateReady);
                 }
@@ -3755,12 +4013,6 @@ impl CoreApp {
                 self.flash("Chat copied as Markdown");
                 return clipboard::write(self.chat_markdown());
             }
-            Message::Shuffle => {
-                self.suggestions = (self.suggestions + 1) % 3;
-                self.entrance = Animation::new(false)
-                    .duration(Duration::from_millis(360))
-                    .go(true, self.now);
-            }
             Message::ConfirmDelete(value) if self.more => self.confirming_delete = value,
             Message::Delete if self.confirming_delete && self.more && self.settings_editable() => {
                 if let (Some(bridge), Some(id)) = (self.bridge.clone(), self.selected) {
@@ -3778,17 +4030,7 @@ impl CoreApp {
                 if let Err(error) = result {
                     self.error = Some(error);
                 } else {
-                    self.conversations.retain(|c| c.id != id);
-                    self.transcript.clear();
-                    self.switch_chat(None);
-                    self.drafts.remove(&Some(id));
-                    self.preferences.draft_tests.remove(&id.to_string());
-                    self.preferences.prompts.remove(&id.to_string());
-                    self.save_preferences();
-                    self.before_edit.remove(&id);
-                    if self.preferences.pins.remove(&id) {
-                        self.save_preferences();
-                    }
+                    self.forget(id);
                     return focus_box();
                 }
             }
@@ -4182,7 +4424,6 @@ impl CoreApp {
             action,
             GenerateAction::Send { .. } | GenerateAction::Edit { .. }
         );
-        self.quick_setup = false;
         self.source_panel = false;
         let tests = self.verification_tests.text();
         let attach = consumes_draft && settings.verification != Verification::Off;
@@ -4298,8 +4539,7 @@ impl CoreApp {
                 if !asks {
                     self.review_key = None;
                 } else if self.parked.is_none() {
-                    self.task_open = false;
-                }
+                    }
                 if let Some(entry) = self.live()
                     .filter(|entry| entry.turn.id == id)
                 {
@@ -4503,7 +4743,6 @@ mod tests {
             ("privacy", 520, 600, 1.),
             ("models", 1000, 720, 1.),
             ("context", 1170, 760, 1.),
-            ("criteria", 990, 705, 1.25),
             ("typing", 1030, 700, 1.),
             ("small", 520, 500, 1.5),
             ("search", 1210, 770, 1.),
@@ -4519,8 +4758,8 @@ mod tests {
             ("update-small", 520, 600, 1.),
             ("about", 1100, 760, 1.),
             ("about-off", 900, 640, 1.),
-            ("tasks", 1100, 720, 1.),
-            ("archive", 920, 680, 1.),
+            ("archive", 1100, 720, 1.),
+            ("archive-light", 640, 700, 1.),
             ("plus", 1190, 770, 1.),
             ("options", 1210, 770, 1.),
             ("models", 1100, 710, 1.),
@@ -4529,13 +4768,33 @@ mod tests {
             ("settings", 1240, 800, 1.),
             ("lab", 920, 680, 1.),
             ("sources", 650, 630, 1.25),
-            ("setup", 520, 500, 1.5),
-            ("setup", 740, 640, 1.25),
-            ("setup", 1440, 900, 1.),
+            ("think", 740, 640, 1.25),
+            ("details", 1240, 900, 1.),
+            ("pilot", 380, 54, 1.),
+            ("pilot-light", 380, 54, 1.),
+            ("pilot-work", 460, 54, 1.),
+            ("pilot-voice", 460, 89, 1.),
+            ("pilot-ask", 460, 135, 1.),
+            ("pilot-steps", 460, 292, 1.),
+            ("pilot-done", 460, 112, 1.),
+            ("pilot-done-light", 460, 112, 1.),
+            ("projects", 1190, 800, 1.),
+            ("projects-light", 1190, 800, 1.),
+            ("project-pick", 1100, 760, 1.),
+            ("full", 1100, 760, 1.),
+            ("menu-file", 1100, 760, 1.),
+            ("menu-edit-light", 900, 640, 1.),
+            ("menu-view", 520, 560, 1.),
+            ("home-light", 1190, 770, 1.),
+            ("first-none", 1190, 770, 1.),
+            ("first-found", 1190, 770, 1.),
+            ("first-found-light", 1190, 770, 1.),
+            ("first-small", 520, 560, 1.),
+            ("usage", 1190, 800, 1.),
+            ("usage-light", 600, 800, 1.),
             ("home", 980, 740, 1.5),
-            ("profile", 1110, 780, 1.25),
-            ("profile", 1110, 1500, 1.),
-            ("profile", 560, 1700, 1.),
+            ("personal", 1110, 1200, 1.),
+            ("personal", 560, 1700, 1.),
             ("project", 1180, 770, 1.),
             ("chat", 1230, 780, 1.),
             ("verified", 900, 700, 1.),
@@ -4618,6 +4877,14 @@ mod tests {
             app.preferences.appearance = if matches!(
                 scene,
                 "light-bubbles"
+                    | "archive-light"
+                    | "projects-light"
+                    | "pilot-light"
+                    | "pilot-done-light"
+                    | "menu-edit-light"
+                    | "home-light"
+                    | "first-found-light"
+                    | "usage-light"
                     | "skim-light"
                     | "core-done-light"
                     | "core-open-light"
@@ -4657,7 +4924,9 @@ mod tests {
                 app.updatable = true;
                 if scene != "update-ask" {
                     app.preferences.updates = Some(scene != "about-off");
-                    app.update = update::State::Ready(update::Offer::sample());
+                    let offer = update::Offer::sample();
+                    app.release = Some(markdown::Content::parse(&offer.notes));
+                    app.update = update::State::Ready(offer);
                 }
                 if scene == "about-off" {
                     app.update = update::State::Failed(
@@ -4696,14 +4965,20 @@ mod tests {
             app.width = w as f32;
             app.height = h as f32;
             app.provider=Some(serde_json::from_value(serde_json::json!({"online":true,"models":[{"id":"Qwen4-35B-A3B","context":32768,"capabilities":{"top_k":true,"min_p":true,"repetition_penalty":true,"seed":true,"reasoning":["default","instant","high"]}}],"engine_context":32768})).unwrap());
+            if scene.starts_with("first") {
+                app.provider = Some(serde_json::from_value(serde_json::json!({"online":false,"models":[],"detail":"Could not connect to the inference provider."})).unwrap());
+                app.servers = Some(if scene == "first-none" { vec![] } else {
+                    serde_json::from_value(serde_json::json!([{"name":"Ollama","kind":"openai","base_url":"http://127.0.0.1:11434/v1","models":5,"tools":3},{"name":"LM Studio","kind":"openai","base_url":"http://127.0.0.1:1234/v1","models":1,"tools":0}])).unwrap()
+                });
+            }
             app.sidebar_override = Some(w >= 880);
-            if scene == "setup" || scene == "light" {
+            if scene == "think" || scene == "light" {
                 app.settings.as_mut().unwrap().reasoning = Effort::High;
             }
             app.sidebar_motion = Animation::new(w >= 880);
             app.inspector_open = matches!(
                 scene,
-                "settings" | "profile" | "appearance" | "privacy" | "models" | "web-settings" | "limits-light"
+                "settings" | "personal" | "appearance" | "privacy" | "models" | "web-settings" | "limits-light"
             );
             app.settings_section = if scene == "limits-light" {
                 "Advanced"
@@ -4714,8 +4989,8 @@ mod tests {
                 "Privacy"
             } else if scene == "models" {
                 "Models"
-            } else if scene == "profile" {
-                "Profile"
+            } else if scene == "personal" {
+                "Personal"
             } else if scene == "web-settings" {
                 "Agents & tools"
             } else {
@@ -4736,16 +5011,6 @@ mod tests {
             app.lab_open = scene == "lab";
             app.challenge_confirm = app.lab_open;
             app.source_panel = scene == "sources";
-            app.quick_setup = matches!(scene, "setup" | "context" | "criteria" | "small");
-            app.setup_tab = match scene {
-                "context" | "small" => SetupTab::Context,
-                "criteria" => SetupTab::Task,
-                _ => SetupTab::Mode,
-            };
-            if scene == "criteria" {
-                app.settings.as_mut().unwrap().verification = Verification::Local;
-            }
-            app.source_motion = Animation::new(app.source_panel || app.quick_setup);
             if matches!(scene, "sources" | "reader" | "attached") {
                 app.sources = vec![Source {
 pages: None,
@@ -4993,10 +5258,6 @@ size: 0,
                 }
             }
             match scene {
-                "archive" => {
-                    app.search_open = true;
-                    app.archived = true;
-                }
                 "search" => app.search_open = true,
                 "plus" => {
                     app.plus = Some(iced::Rectangle {
@@ -5005,17 +5266,6 @@ size: 0,
                         width: 33.,
                         height: 33.,
                     })
-                }
-                "tasks" => app.task_open = true,
-                "profile" => {
-                    app.profile_page = true;
-                    app.usage = Some(Ok(vec![crate::domain::UsageWindow {
-                        days: Some(7),
-                        replies: 3,
-                        measured: 2,
-                        input_tokens: Some(1042),
-                        output_tokens: Some(219),
-                    }]));
                 }
                 "options" => {
                     app.apply_history(history());
@@ -5042,6 +5292,87 @@ size: 0,
                     app.lab.rows=serde_json::from_value(serde_json::json!([{"id":"1","created":"2026-12-19T16:00:00Z","suite":"direct","elapsed_ms":532.0,"success":false,"model":"Local model","reasoning":"default","failure":"Output reached the token limit."}])).unwrap();
                 }
                 _ => {}
+            }
+            if ["home", "projects", "menu", "archive", "usage", "project-pick"].iter().any(|s| scene.starts_with(s)) {
+                a_full_sidebar(&mut app);
+                app.projects_open = scene.starts_with("projects");
+                if scene.starts_with("project") {
+                    app.project = app.projects.first().cloned();
+                }
+                app.menu = match scene {
+                    "menu-file" => Some(0),
+                    "menu-edit-light" => Some(1),
+                    "menu-view" => Some(2),
+                    _ => None,
+                };
+                app.menu_index = app.menu;
+                if scene.starts_with("archive") || scene.starts_with("usage") {
+                    app.inspector_open = true;
+                    app.inspector_settings = true;
+                    app.panel_motion = Animation::new(true);
+                    app.settings_section = if scene.starts_with("usage") { "Usage" } else { "Archived chats" };
+                    app.forgetting = app.conversations.iter().filter(|c| c.archived).nth(1).map(|c| Forget::One(c.id));
+                }
+            }
+            if scene.starts_with("pilot") {
+                app.pilot.open = true;
+                let step = |text: &str, state: &str, detail: &str| serde_json::json!({"text":text,"state":state,"detail":detail});
+                let steps = [
+                    step("Open Notepad", "done", ""),
+                    step("Click Bold", "failed", "There is no control 12 on the screen now."),
+                    step("Add coffee and make the title bigger", "said", ""),
+                    step("Type “Milk, eggs, flour, coffee” in Text editor", "done", ""),
+                    step("Click Save", "doing", ""),
+                ];
+                let (state, ask) = match scene {
+                    "pilot-ask" => ("asking", serde_json::json!({"key":"k","title":"Click “Replace existing file” in Notepad?","answer":false})),
+                    "pilot-done" | "pilot-done-light" => ("done", serde_json::Value::Null),
+                    _ => ("working", serde_json::Value::Null),
+                };
+                if !matches!(scene, "pilot" | "pilot-light") {
+                    app.pilot.now = serde_json::from_value(serde_json::json!({"state":state,"task":"Write a shopping list","steps":steps,
+                        "answer":if state == "done" { "The list is saved on your desktop as shopping.txt. It has four things on it, and coffee is the last one." } else { "" },
+                        "note":"","ask":ask,"app":"Notepad","fps":40,"seconds":21,"version":3})).unwrap();
+                }
+                if scene.starts_with("pilot-voice") {
+                    app.pilot.pretend_voice(0.5, "no wait, put the coffee at the top of the");
+                }
+                app.pilot.unfolded = scene == "pilot-steps";
+                app.pilot.size = app.pilot.wanted();
+                assert_eq!((app.pilot.size.0 as u32, app.pilot.size.1 as u32), (app.width as u32, app.height as u32), "{scene}");
+            }
+            if scene == "details" {
+                let mut chat = history();
+                chat.messages[1].metrics = serde_json::from_value(serde_json::json!({
+                    "decode_tokens_per_second":{"value":61.4,"source":"backend"},"prefill_tokens_per_second":{"value":842.0,"source":"backend"},
+                    "input_tokens":{"value":11840.0,"source":"backend"},"output_tokens":{"value":412.0,"source":"backend"},
+                    "completion_ms":{"value":21400.0,"source":"app"},"inference_ms":{"value":20100.0,"source":"app"}})).unwrap();
+                app.apply_history(chat);
+                let _ = app.update(Message::ToggleMore);
+                let _ = app.update(Message::ToggleInspector);
+                app.panel_motion = Animation::new(true);
+            }
+            if matches!(scene, "context" | "small" | "think" | "project-pick" | "full" | "core-context") {
+                if scene != "core-context" {
+                    app.apply_history(history());
+                }
+                if scene == "full" {
+                    app.composer = text_editor::Content::with_text(&"A long draft. ".repeat(8600));
+                }
+                if scene.starts_with("project") {
+                    app.project = app.projects.first().cloned();
+                }
+                app.pop = match scene {
+                    "think" => Pop::Effort,
+                    "project-pick" => Pop::Project,
+                    _ => Pop::Context,
+                };
+                app.plus = Some(iced::Rectangle {
+                    x: if scene == "project-pick" { 400. } else { w as f32 - 290. },
+                    y: h as f32 - 88.,
+                    width: 36.,
+                    height: 36.,
+                });
             }
             if scene.starts_with("core") || scene.starts_with("away-") || scene.starts_with("search-") {
                 core_scene(&mut app, scene);
@@ -5214,7 +5545,7 @@ size: 0,
     }
 
     #[test]
-    fn context_chip_reopens_context_after_switching_tabs() {
+    fn the_context_shortcut_closes_what_it_opened() {
         let (mut app, _) = CoreApp::boot();
         app.apply_history(history());
         app.checking = false;
@@ -5222,12 +5553,11 @@ size: 0,
         let _ = app.update(Message::ImageRead(Ok(Some("draft ".into()))));
         let _ = app.update(Message::Pasted(Some("text".into())));
         assert_eq!(app.composer.text(), "draft text");
-        app.quick_setup = true;
-        app.setup_tab = SetupTab::Task;
+        // Without a window there is no anchor to find. The answer arrives as this message.
+        let _ = app.update(Message::Anchored(Pop::Context, iced::Rectangle::default()));
+        assert!(app.plus.is_some() && app.pop == Pop::Context);
         let _ = app.update(Message::QuickSetup);
-        assert!(!app.quick_setup);
-        let _ = app.update(Message::QuickSetup);
-        assert!(app.quick_setup && app.setup_tab == SetupTab::Context);
+        assert!(app.plus.is_none());
     }
 
     fn at_work() -> CoreApp {
@@ -5466,13 +5796,6 @@ size: 0,
         let _ = app.update(Message::SearchHistory);
         assert!(app.search_open && app.busy());
         let _ = app.update(Message::Escape);
-        let _ = app.update(Message::Tasks("open", None));
-        assert!(app.task_open && app.busy());
-        app.task_delete = Some(Uuid::nil());
-        let _ = app.update(Message::Escape);
-        assert!(app.task_open && app.task_delete.is_none());
-        let _ = app.update(Message::Escape);
-        assert!(!app.task_open && app.busy());
         app.inspector_open = true;
         app.settings_section = "Models";
         app.effort_menu = Some(0);
@@ -5485,7 +5808,6 @@ size: 0,
             assert!(
                 app.notice.is_some()
                     && app.busy()
-                    && !app.task_open
                     && !app.source_panel
                     && app.plus.is_none()
             );
@@ -5569,6 +5891,35 @@ size: 0,
         assert_eq!(app.composer.text(), "keep me");
     }
     /// A made-up job with every kind of step.
+    /// Chats from many days, two projects, an archive and a month of use.
+    fn a_full_sidebar(app: &mut CoreApp) {
+        let days = crate::day::last_days(200);
+        let row = |i: usize, back: usize, title: &str| serde_json::json!({"id":Uuid::from_u128(100 + i as u128),"title":title,"updated_at":format!("{}T12:00:00Z", days[199 - back]),"archived":back > 90});
+        let rows: Vec<_> = [
+            (0, "RX 9070 XT power limits"), (0, "Names for a study group"), (1, "Sourdough that does not rise"), (4, "Trip plan for Oslo in March"), (5, "Why is the sky dark at night"),
+            (12, "Résumé wording"), (20, "Compare two laptops"), (45, "Spanish verbs"), (46, "Fix a leaking tap"), (75, "Birthday ideas"), (76, "Chess openings for beginners"),
+            (100, "Old notes about routers"), (120, "Garden layout"), (150, "Which bike to buy, with a long title that has to be cut off somewhere near the end"),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (back, title))| row(i, *back, title))
+        .collect();
+        app.conversations = serde_json::from_value(rows.into()).unwrap();
+        app.preferences.pins = HashSet::from([Uuid::from_u128(103)]);
+        app.projects = serde_json::from_value(serde_json::json!([{"id":Uuid::from_u128(50),"name":"Study","instructions":""},{"id":Uuid::from_u128(51),"name":"PolyStrata notes","instructions":""}])).unwrap();
+        app.usage = Some(Ok([(Some(1), 3, 9_200, 1_900), (Some(7), 41, 512_000, 38_400), (Some(30), 160, 2_310_000, 171_000), (None, 420, 6_900_000, 480_000)]
+            .map(|(days, replies, input, output)| crate::domain::UsageWindow { days, replies, measured: replies - 1, input_tokens: Some(input), output_tokens: Some(output) })
+            .into()));
+        app.daily = days[170..]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 6 != 2)
+            .map(|(i, day)| crate::domain::UsageDay { day: day.clone(), input: (i as u64 * 7919 % 90 + 5) * 1000, output: (i as u64 * 104_729 % 20 + 1) * 900, replies: i as u64 % 9 + 1 })
+            .collect();
+        let _ = app.update(Message::Menu(9));
+        let _ = app.update(Message::Menu(9));
+    }
+
     fn core_scene(app: &mut CoreApp, scene: &str) {
         let folder = "C:\\Users\\Alex\\Projects\\shop-api";
         app.preferences.core_folder = (scene != "core-start").then(|| folder.into());
@@ -5682,11 +6033,6 @@ size: 0,
                 {"id":Uuid::from_u128(11),"role":"user","status":"complete","content":"Add a health check to the service."},
                 {"id":Uuid::from_u128(12),"role":"assistant","status":"complete","content":"`GET /health` now answers with the version and how long the service has been running."}]})).unwrap());
         }
-        if scene == "core-context" {
-            app.quick_setup = true;
-            app.setup_tab = SetupTab::Context;
-            app.source_motion = Animation::new(true);
-        }
     }
     pub(super) fn ready() -> CoreApp {
         let (mut app, _) = CoreApp::boot();
@@ -5703,6 +6049,21 @@ size: 0,
                 {"id":Uuid::from_u128(2),"role":"assistant","status":"complete","content":"Answer","reasoning":"internal"}
             ]
         })).unwrap()
+    }
+
+    #[test]
+    fn someone_without_a_model_is_shown_the_servers_on_the_pc() {
+        let mut app = ready();
+        app.engine_state = "external".into();
+        assert!(!app.modelless());
+        app.provider = Some(serde_json::from_value(serde_json::json!({"online":false,"models":[],"detail":"No."})).unwrap());
+        assert!(app.modelless());
+        let found: Vec<crate::domain::Found> = serde_json::from_value(serde_json::json!([{"name":"Ollama","kind":"openai","base_url":"http://127.0.0.1:11434/v1","models":5,"tools":3}])).unwrap();
+        assert_eq!(found[0].about(), "5 models, 3 can use tools");
+        let _ = app.update(Message::ServersFound(found));
+        assert_eq!(app.servers.as_ref().map(Vec::len), Some(1));
+        app.engine_state = "loading".into();
+        assert!(!app.modelless());
     }
 
     #[test]
@@ -5765,17 +6126,19 @@ size: 0,
         assert!(app.archived && app.search_result().is_none());
         let _ = app.update(Message::Escape);
         assert!(!app.search_open && !app.archived);
-        let _ = app.update(Message::Anchored(iced::Rectangle::default()));
+        let _ = app.update(Message::Anchored(Pop::Attach, iced::Rectangle::default()));
         let _ = app.update(Message::Step(-1));
-        assert_eq!(app.menu_index, Some(4));
+        assert_eq!(app.menu_index, Some(5));
+        let _ = app.update(Message::Step(-1));
+        assert_eq!(app.menu_index, Some(3), "the dividing line is passed over");
         let _ = app.update(Message::Escape);
         let _ = app.update(Message::ToggleMore);
         let _ = app.update(Message::Step(-1));
         let _ = app.update(Message::MenuEnter);
         assert!(app.more && app.confirming_delete);
         let _ = app.update(Message::Escape);
-        let _ = app.update(Message::ProfilePage);
-        assert!(app.profile_page && app.inspector_open);
+        let _ = app.update(Message::Preferences("Personal"));
+        assert!(app.inspector_settings && app.inspector_open);
         assert_eq!(app.selected, id);
         assert_eq!(app.composer.text(), "unsent");
     }
@@ -5802,10 +6165,11 @@ size: 0,
     }
 
     #[test]
-    fn starters_append_at_the_cursor_and_drafts_follow_their_chat() {
+    fn drafts_follow_their_chat() {
         let (mut app, _) = CoreApp::boot();
         app.checking = false;
-        let _ = app.update(Message::UsePrompt("Give me ideas for "));
+        app.composer = text_editor::Content::with_text("Give me ideas for ");
+        app.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         let _ = app.update(Message::Compose(text_editor::Action::Edit(
             text_editor::Edit::Insert('X'),
         )));
@@ -5863,13 +6227,123 @@ size: 0,
     }
 
     #[test]
+    fn title_menus_follow_the_keys_and_close() {
+        let mut app = ready();
+        let _ = app.update(Message::Menu(0));
+        assert_eq!(app.menu, Some(0));
+        // Every line does something or is a divider, and none is offered twice.
+        for menu in 0..MENUS.len() {
+            app.menu = Some(menu);
+            let list = app.menu_actions();
+            let names: HashSet<_> = list.iter().filter(|e| !e.1.is_empty()).map(|e| e.1.clone()).collect();
+            assert_eq!(names.len(), list.iter().filter(|e| !e.1.is_empty()).count());
+            assert!(!list.first().unwrap().1.is_empty() && !list.last().unwrap().1.is_empty());
+        }
+        app.menu = Some(0);
+        let _ = app.update(Message::Nudge(-1));
+        assert_eq!(app.menu, Some(3));
+        let _ = app.update(Message::MenuOver(2));
+        assert_eq!(app.menu, Some(2));
+        let _ = app.update(Message::Step(1));
+        let open = app.sidebar_open();
+        let _ = app.update(Message::MenuEnter);
+        assert!(app.menu.is_none() && app.sidebar_open() != open);
+        let _ = app.update(Message::MenuOver(1));
+        assert!(app.menu.is_none(), "the mouse alone opens nothing");
+        let _ = app.update(Message::Menu(1));
+        let _ = app.update(Message::Escape);
+        assert!(app.menu.is_none());
+        app.composer = text_editor::Content::with_text("one two");
+        let _ = app.update(Message::SelectAll);
+        assert_eq!(app.composer.selection().as_deref(), Some("one two"));
+        let _ = app.update(Message::CutDraft);
+        assert_eq!(app.composer.text().trim(), "");
+    }
+
+    #[tokio::test]
+    async fn popups_find_the_button_they_belong_to() {
+        use iced::advanced::{renderer::Headless, widget::operation::Outcome, widget::Operation};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+        let mut renderer = <iced::Renderer as Headless>::new(iced::Font::with_name("Segoe UI"), iced::Pixels(16.), Some("tiny-skia")).await.unwrap();
+        let mut app = ready();
+        app.provider = Some(serde_json::from_value(serde_json::json!({"online":true,"models":[{"id":"local","context":32768,"capabilities":{"top_k":false,"min_p":false,"repetition_penalty":false,"seed":false,"reasoning":["default","high"]}}]})).unwrap());
+        app.settings.as_mut().unwrap().model = "local".into();
+        app.projects = serde_json::from_value(serde_json::json!([{"id":Uuid::from_u128(50),"name":"Study","instructions":""}])).unwrap();
+        for (width, height) in [(1200., 800.), (640., 560.)] {
+            (app.width, app.height) = (width, height);
+            for (core, pop) in [(false, Pop::Attach), (false, Pop::Project), (false, Pop::Effort), (false, Pop::Context), (true, Pop::Access), (true, Pop::Context)] {
+                app.enter(if core { Space::Core } else { Space::Thread });
+                app.plus = None;
+                let mut find = Anchor(pop, None);
+                let mut ui = UserInterface::build(crate::view::render(&app), iced::Size::new(width, height), Cache::default(), &mut renderer);
+                ui.operate(&renderer, &mut iced::advanced::widget::operation::black_box(&mut find));
+                drop(ui);
+                let Outcome::Some(bounds) = find.finish() else { panic!("{pop:?} at {width}") };
+                assert!(bounds.x > 0. && bounds.x + bounds.width < width && bounds.y + bounds.height < height && bounds.width < 200., "{pop:?} {bounds:?}");
+                let _ = app.update(Message::Anchored(pop, bounds));
+                assert_eq!(app.menu_actions().is_empty(), pop == Pop::Context);
+                let _ = UserInterface::build(crate::view::render(&app), iced::Size::new(width, height), Cache::default(), &mut renderer);
+            }
+        }
+    }
+
+    #[test]
+    fn back_and_forward_retrace_chats_and_settings() {
+        let mut app = ready();
+        app.conversations = serde_json::from_value(serde_json::json!([
+            {"id":Uuid::from_u128(1),"title":"One"},{"id":Uuid::from_u128(2),"title":"Two"},{"id":Uuid::from_u128(3),"title":"Three"}])).unwrap();
+        let _ = app.update(Message::Create);
+        assert!(!app.can_travel(-1) && !app.can_travel(1));
+        for id in 1..=3 {
+            let _ = app.update(Message::Opened(Ok(opened(id, "Hello"))));
+        }
+        let _ = app.update(Message::OpenSettings);
+        assert!(app.inspector_open);
+        let _ = app.update(Message::Travel(-1));
+        assert!(!app.inspector_open && app.selected == Some(Uuid::from_u128(3)));
+        let _ = app.update(Message::Travel(1));
+        assert!(app.inspector_open && app.inspector_settings);
+        let _ = app.update(Message::Travel(-1));
+        // A deleted chat is passed over.
+        app.forget(Uuid::from_u128(2));
+        let _ = app.update(Message::Travel(-1));
+        assert_eq!(app.trail[app.trail_at].chat, Some(Uuid::from_u128(1)));
+        let _ = app.update(Message::Opened(Ok(opened(1, "Hello"))));
+        assert!(app.can_travel(1));
+        // A new page ends the way forward.
+        let _ = app.update(Message::Create);
+        assert!(!app.can_travel(1) && app.can_travel(-1));
+    }
+
+    #[test]
+    fn archived_chats_are_deleted_after_a_second_click_only() {
+        let mut app = ready();
+        app.conversations = serde_json::from_value(serde_json::json!([
+            {"id":Uuid::from_u128(1),"title":"One","archived":true},{"id":Uuid::from_u128(2),"title":"Two"}])).unwrap();
+        app.selected = Some(Uuid::from_u128(2));
+        let _ = app.update(Message::Preferences("Archived chats"));
+        let _ = app.update(Message::ForgetNow);
+        assert!(!app.saving, "nothing was chosen");
+        let _ = app.update(Message::Forget(Some(Forget::All)));
+        let _ = app.update(Message::Section("Usage"));
+        assert!(app.forgetting.is_none(), "leaving the page takes the question back");
+        let _ = app.update(Message::Forget(Some(Forget::One(Uuid::from_u128(1)))));
+        let _ = app.update(Message::Forgotten(vec![Uuid::from_u128(1)], None));
+        assert_eq!(app.conversations.len(), 1);
+        assert_eq!(app.selected, Some(Uuid::from_u128(2)), "the open chat stays");
+        // One that failed stays, with the reason.
+        let _ = app.update(Message::Forgotten(vec![], Some("busy".into())));
+        assert!(app.conversations.len() == 1 && app.error.as_deref() == Some("busy"));
+    }
+
+    #[test]
     fn command_filter_and_voice_cancellation() {
         let (mut app, _) = CoreApp::boot();
         let _ = app.update(Message::Palette);
-        let _ = app.update(Message::Query("profile".into()));
+        let _ = app.update(Message::Query("your name".into()));
         assert_eq!(app.commands().len(), 1);
         let _ = app.update(Message::Choose(0));
-        assert!(app.inspector_open && app.settings_section == "Profile");
+        assert!(app.inspector_open && app.settings_section == "Personal");
     }
 
     #[test]
@@ -5879,9 +6353,10 @@ size: 0,
         app.composer = text_editor::Content::with_text("Please");
         app.speech.begin(4);
         for event in [
-            SpeechEvent::Listening {},
+            SpeechEvent::Listening { device: String::new() },
             SpeechEvent::Partial {
                 text: "run the".into(),
+                settled: false,
             },
             SpeechEvent::Phrase {
                 text: "run the tests".into(),

@@ -46,7 +46,7 @@ async def exchange(send, name, query):
                 and "method" not in reply and isinstance(reply.get("result"),dict))
         return reply["result"]
     info = await rpc("initialize",dict(protocolVersion=VERSION,capabilities={},
-                                       clientInfo=dict(name="Core",version="0.1.0-alpha.8")),1)
+                                       clientInfo=dict(name="Core",version="0.1.0-alpha.9")),1)
     require(info.get("protocolVersion")==VERSION and isinstance(info.get("capabilities"),dict)
             and isinstance(info["capabilities"].get("tools"),dict))
     await rpc("notifications/initialized",{},None)

@@ -22,6 +22,7 @@ from .resources import GB, Part
 
 RELEASES = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
 WAV_LIMIT = 350_000_000
+LIVE_LIMIT = 3 * 3600
 TERMS = ("PolyStrata", "Qwen = quen, kwen, quinn", "ROCm = rock em, rock m, rok m", "HIP", "GGUF", "IQ4_XS", "MTP", "VRAM = v ram", "llama.cpp = llama cpp, llama dot cpp",
          "Vulkan", "CUDA", "PyTorch", "GitHub", "WebSocket", "SQLite", "ValueError", "pytest")
 
@@ -62,6 +63,7 @@ class Speech(Part):
         self.done, self.detail = 0, ""
         self.recording = False
         self.known: list[str] | None = None
+        self.names = lambda: []     # what spoken orders are likely to name
 
     # Preferences
 
@@ -210,8 +212,8 @@ class Speech(Part):
         while (await self.next(20))["event"] not in ("cancelled", "final", "error"):
             pass
 
-    async def record(self):
-        """Events from the first word to the settled text."""
+    async def record(self, live=False):
+        """Events from the first word to the settled text. Live, it keeps listening from phrase to phrase."""
         if self.busy():
             raise AppError("Dictation is already running.", 409)
         async with self.lock:
@@ -222,7 +224,9 @@ class Speech(Part):
                     yield dict(event="loading")
                 await self.ensure()
                 chosen = self.settings()
-                await self.send(do="record", device=chosen.device, vocabulary=chosen.vocabulary)
+                # Technical terms pull everyday orders towards them. Orders are full of the names of apps instead.
+                own = [line for line in chosen.vocabulary if line not in TERMS]
+                await self.send(do="record", device=chosen.device, vocabulary=(own + self.names())[:200] if live else chosen.vocabulary, **({"limit": LIVE_LIMIT, "orders": True} if live else {}))
                 while not ended:
                     event = await self.next(60)
                     ended = event["event"] in ("final", "error", "cancelled")
@@ -297,14 +301,14 @@ def routes(app, speech: Speech, resources):
         return speech.status()
 
     @app.post("/api/speech/record")
-    async def record():
+    async def record(live: bool = False):
         if speech.busy():
             raise AppError("Dictation is already running.", 409)
         if not speech.installed():
             raise AppError("Speech recognition is not installed yet.", 409)
 
         async def lines():
-            async for event in speech.record():
+            async for event in speech.record(live):
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         return StreamingResponse(lines(), media_type="text/event-stream")
 

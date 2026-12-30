@@ -4,7 +4,7 @@ import json
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from test_agent import completed
+from test_agent import completed, naming
 
 from backend import checks, reasoning
 from backend.app import create_app
@@ -81,6 +81,8 @@ def client(tmp_path, respond):
         body = json.loads(request.content) if request.content else {}
         if not body.get("stream"):
             return httpx.Response(200, json={"output": []})
+        if naming(body):
+            return completed(answer="A chat")
         seen.append(body)
         return respond(len(seen), body)
     return seen, TestClient(create_app(tmp_path / "r.db", transport=httpx.MockTransport(handler)), base_url="http://localhost")

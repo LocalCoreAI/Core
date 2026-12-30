@@ -15,7 +15,8 @@ class BackgroundQueue:
     def start(self, handler, task_handler=None):
         with self.store.connection() as db:
             db.execute("UPDATE work SET state='interrupted' WHERE state='running'")
-            db.execute("UPDATE work SET state='missed' WHERE state='queued' AND id IN (SELECT id FROM task_text WHERE due<?)", (time(),))
+            if task_handler:
+                db.execute("UPDATE work SET state='missed' WHERE state='queued' AND id IN (SELECT id FROM task_text WHERE due<?)", (time(),))
         self.worker = asyncio.create_task(self.run(handler, task_handler))
         self.wake.set()
 
@@ -49,10 +50,11 @@ class BackgroundQueue:
                 if self.busy():
                     continue
                 with self.store.connection() as db:
-                    db.execute("UPDATE work SET state='missed' WHERE state='queued' AND id IN (SELECT id FROM task_text WHERE due<?)", (time()-60,))
+                    if task_handler:
+                        db.execute("UPDATE work SET state='missed' WHERE state='queued' AND id IN (SELECT id FROM task_text WHERE due<?)", (time()-60,))
                     row = db.execute("SELECT w.*,t.due,t.prompt,t.provider,t.model,t.budget FROM work w LEFT JOIN task_text t USING(id) "
-                                     "WHERE state='queued' AND (kind='title' OR t.due<=?) ORDER BY priority,created LIMIT 1",(time(),)).fetchone()
-                    due = db.execute("SELECT min(due) FROM task_text JOIN work USING(id) WHERE state='queued'").fetchone()[0] if not row else None
+                                     "WHERE state='queued' AND (kind='title' OR t.due<=?) ORDER BY priority,created LIMIT 1",(time() if task_handler else -1,)).fetchone()
+                    due = db.execute("SELECT min(due) FROM task_text JOIN work USING(id) WHERE state='queued'").fetchone()[0] if task_handler and not row else None
                     if row:
                         db.execute("UPDATE work SET state='running', attempts=attempts+1 WHERE id=?", (row["id"],))
                 if not row:

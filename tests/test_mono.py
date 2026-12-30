@@ -17,7 +17,8 @@ def test_math_does_not_request_files():
     assert "workspace" not in route("Create files in the workspace")
 
 
-def test_thread_archive_task(tmp_path):
+def test_thread_archive_task(tmp_path, monkeypatch):
+    monkeypatch.setenv("CORE_LOCAL_TASKS", "1")
     with TestClient(create_app(tmp_path/"mono.db", factory=lambda *_: Fake()), base_url="http://localhost") as api:
         key = api.post("/api/conversations").json()["id"]
         uri = f"/api/conversations/{key}"

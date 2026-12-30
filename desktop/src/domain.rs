@@ -4,24 +4,19 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct LocalTask {
-    pub id: Uuid,
-    pub state: String,
-    pub prompt: String,
-    pub result: String,
-    pub due: f64,
-    pub due_local: Option<String>,
-    pub budget: u32,
-    pub attempts: u32,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Lab {
     pub state: String,
     pub progress: String,
     pub rows: Vec<Trial>,
     #[serde(default)]
     pub comparisons: Vec<serde_json::Value>,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct UsageDay {
+    pub day: String,
+    pub input: u64,
+    pub output: u64,
+    pub replies: u64,
 }
 #[derive(Debug, Clone, Deserialize)]
 pub struct UsageWindow {
@@ -61,6 +56,28 @@ pub struct Export {
 pub struct Endpoint {
     pub kind: String,
     pub base_url: String,
+}
+
+/// A model server that runs on this PC and is not connected yet.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Found {
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub models: usize,
+    pub tools: usize,
+}
+
+impl Found {
+    pub fn about(&self) -> String {
+        match (self.models, self.tools) {
+            (0, _) => "It has no model yet. Download one there first.".into(),
+            (1, 0) => "1 model, for chatting only".into(),
+            (1, _) => "1 model, and it can use tools".into(),
+            (n, 0) => format!("{n} models, for chatting only"),
+            (n, t) => format!("{n} models, {t} can use tools"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -263,12 +280,22 @@ pub struct SpeechSettings {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum SpeechEvent {
     Loading,
-    Listening {},
+    Listening {
+        #[serde(default)]
+        device: String,
+    },
+    /// The microphone is open but sends nothing at all, as a muted one does.
+    Silent {
+        device: String,
+    },
     Level {
         value: f32,
     },
     Partial {
         text: String,
+        /// A pause came after it, so the sentence may be over.
+        #[serde(default)]
+        settled: bool,
     },
     Phrase {
         text: String,

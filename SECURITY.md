@@ -4,6 +4,8 @@ Core stores chats, attachments, preferences and backups under `%LOCALAPPDATA%\Co
 
 The service uses a per-session token and listens on loopback. Its offline mode limits the service's network access. An external model server, connector or other process can have its own network policy. Review the provider and tool permissions before submitting confidential documents. The isolated Python worker uses WebAssembly. Inspect outputs before using them.
 
+While no model is connected, Core asks a few usual ports on this PC whether a model program is running there. It connects only after you press Connect, and it does not search other computers.
+
 Web search is on in new profiles. Turn it off in Settings → Agents & tools. While it is on, search words that the model writes go to DuckDuckGo, or to Marginalia Search when DuckDuckGo does not answer. They can include details from your message or an attached image. Pages load from your internet connection, so those sites see your IP address. Core sends no cookies and identifies itself as Core. It opens HTTPS pages on public addresses only and checks every redirect. Core opens pages that came from a search, an earlier reply or your message without asking. Any other address needs your approval, because text on a page could try to make the model send information out. Page text is untrusted and can still mislead the model, so check important claims at the source.
 
 The Core space works on your real files. Thread never changes them.
@@ -16,6 +18,18 @@ The Core space works on your real files. Thread never changes them.
 - **Backups.** Before Core changes a file, it keeps a copy in `core-backups` in the profile for 30 days, as plaintext. Undo uses it. Before a command that may write, Core copies the files in the chat's folder into the same place, up to 200 MB, and deletes the copies of unchanged files when the reply ends or, after a crash, with the next Core request. Files that usually hold secrets are not copied for this. What a command does outside the folder or in generated folders is not covered.
 
 Text in files, command output and web pages is untrusted and can try to steer the model. Use Full access only for folders and tasks where you accept that.
+
+## Pilot
+
+Pilot (beta) controls the real mouse and keyboard with your Windows account. It is not isolated and it makes mistakes. Watch it while it works. Esc, the stop button or a spoken "stop" ends it, and it waits when you move the mouse yourself.
+
+- **What it sees.** While the island is open, Pilot reads the window in front: its text, its controls and, when needed, a picture. It copies the screen many times a second to notice changes and keeps none of those copies. What it reads goes to the model server you chose, so use Pilot only with a server you trust. Core does not write it to its database.
+- **When it asks.** Your request counts as permission for what it needs, including using apps and sending what you asked for. Pilot asks before clicking buttons that delete, pay, buy, uninstall and the like, and before sending when you never spoke of it. Set **Asks: every step** in the island to approve each step.
+- **What the check cannot do.** It goes by English words on the control. A button in another language, an icon without a name or an unusual label can get past it.
+- **What it refuses.** Password fields, known password managers and password pages of browsers, command lines, the registry, Task Manager and Core itself. That is a list of names and cannot catch everything.
+- **Text on the screen is untrusted.** A web page or message can try to steer the model. Do not use Pilot with banking, payments or accounts you cannot afford to lose control of.
+- **Voice.** Speech is recognized on this PC. Other people or a video in the room can be heard as well. Steps that ask first need a click, not a spoken yes.
+- **Log.** `pilot.log` in the profile lists the time, app, kind of step and result. It leaves out what you said unless you turn on **Log: with words**.
 
 If you turn on automatic updates, the desktop app contacts GitHub over HTTPS, separately from the service and its offline mode. GitHub receives your IP address and the Core version. Core only accepts Setup files from this repository's releases and checks each one against the SHA-256 published by GitHub, once after downloading and again before running it. Updates are not signed with a separate key, so they are only as trustworthy as this repository's GitHub account.
 

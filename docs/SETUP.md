@@ -1,25 +1,75 @@
 # Set up Core
 
-Download **Core-Setup-0.1.0-alpha.8-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.8). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
+Download **Core-Setup-0.1.0-alpha.9-x64.exe** and its **.sha256** file from the [release page](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.9). Compare the installer's SHA-256 hash with the matching line before opening it. The build is unsigned.
 
 Close any running copy of Core. Back up the entire `%LOCALAPPDATA%\Core` profile before upgrading. Run Setup under your regular Windows account. The application installs separately in `%LOCALAPPDATA%\Programs\Core`.
 
 ## Connect a model
 
-- **Existing server** — Start your trusted model provider first. In Settings → Models, select its adapter, loopback address and model. The default PolyStrata address is `http://127.0.0.1:8080/v1`. The generic OpenAI-compatible adapter supports text streaming.
-- **Managed server** — Core looks for a separate pinned PolyStrata poly.18 Windows HIP installation in `%USERPROFILE%\AI Harness\PolyStrata\terminal`. Automatic startup requires the expected server and engine hashes, a matching profile and both GGUF shards. Core leaves existing servers on port 8080 alone. If verification fails, use a trusted external server.
-- **Browse saved chats** — Run `Core.exe --no-engine` to skip managed startup. This does not disconnect a running external provider.
+Core does not include a model. It uses one from a program on the same PC. If you have none yet, Ollama is the quickest way to start.
 
-The test machine used Swift Qwen4 35B A3B IQ4_XS under the legacy Qwen4 API identifiers. Other machines need their own provider configuration. Hardware requirements depend on the model.
+### Ollama
+
+1. Install [Ollama](https://ollama.com/download/windows) and download a model that can use tools. Its [model list](https://ollama.com/search?c=tools) has a filter for tools.
+2. In Ollama's settings, set the context length to at least 16,384. The Core space needs 8,192 or more, and Ollama's own default can be 4,096.
+3. Open Core. The start page shows **Ollama** with a **Connect** button.
+4. Choose the model at the top of the window. The first message takes longer, because Ollama loads the model then.
+
+### LM Studio
+
+1. Install [LM Studio](https://lmstudio.ai/download), download a model marked for tool use and load it with a context of at least 16,384.
+2. Start its local server in the **Developer** tab.
+3. Open Core and press **Connect** next to **LM Studio**.
+
+### llama.cpp and others
+
+Start `llama-server` with `--jinja` and `-c 16384` or more. Core looks at ports 8080, 11434, 1234, 1337, 5001 and 8000 on this PC. For any other address, press **Enter an address** on the start page or **Change** in Settings → Models, choose **Ollama, LM Studio, other** and enter an address on this PC that ends in `/v1`. Addresses on other computers are not accepted.
+
+### PolyStrata
+
+This is what Core is built and tested with, using Swift Qwen4 35B A3B IQ4_XS on a Radeon RX 9070 XT. Its default address is `http://127.0.0.1:8080/v1`. Core shows it with a **Connect** button when it runs on that port.
+
+Core can also start PolyStrata by itself. This only works with one exact version, the poly.18 Windows HIP build in `%USERPROFILE%\AI Harness\PolyStrata\terminal`, with a matching profile and both model files. Core checks the server and engine files before it runs them. With any other version, start PolyStrata yourself.
+
+### What works with which server
+
+| | PolyStrata with Qwen 4 | Ollama, LM Studio, llama.cpp |
+| --- | --- | --- |
+| Thread: chat and files | Yes | Yes |
+| Thread: web search, calculator, Python | Yes | If the model can use tools |
+| Core: work in a folder | Yes | If the model can use tools and has a context of 8,192 or more |
+| Images | After the image download | If the model can see images |
+| Pilot | Recommended | If the model can use tools. Little tested |
+| Thinking levels | Yes | On or off with Ollama, depending on the model |
+| Changing the context in Core | If Core started it | No. Change it in the other program |
+
+How well it works depends mostly on the model. Small models often make mistakes with tools and in the Core space. Ollama and llama.cpp were each tested with one small model on the processor. LM Studio has automated tests with made-up answers, but no test with the real program yet. Please [report](https://github.com/jeremymhayes/Core/issues/new) what does not work.
+
+### If it does not connect
+
+- **"Core cannot reach the model server":** the program is closed, or its server is off. In LM Studio, the server is a separate switch.
+- **"Core needs a context of at least 8,192 tokens":** raise the context in the program that runs the model, then load the model again.
+- **"This model does not say that it can use tools":** choose another model for the Core space. Thread still works.
+- **Answers are very slow:** the model does not fit on the graphics card. Try a smaller one.
+- **Browse saved chats without a model:** run `Core.exe --no-engine`.
 
 ## Optional downloads
 
 Core offers these the first time you need them, shows the size and checks the file before use. Nothing is downloaded by itself.
 
 - **Images**: 0.9 GB, for the managed Qwen 4 model. Attach an image and press Download.
-- **Dictation**: 0.5 GB. Press the microphone, or open Settings → Voice.
+- **Dictation**: 0.5 GB. Press the microphone, or open Settings → Voice. Speaking to Pilot uses it too.
 
 PDF, Office and text files need no download. Scanned pages use the text recognition languages installed in Windows.
+
+## Pilot (beta)
+
+1. Load a model that can call tools. Pilot is built and tested with Qwen 4 in PolyStrata.
+2. Press **Ctrl+3** or the Pilot button. Core becomes a small island at the top of the screen.
+3. Type a task, or press the microphone and speak. Start with something small, such as "Open Notepad and write a shopping list".
+4. Press **Esc** to stop. The arrow in the island shows the steps and options.
+
+If Pilot hears nothing, choose the microphone under **Mic** in the island. If it is slow, close games and other programs that use the graphics card. [What Pilot can see and do](../SECURITY.md#pilot)
 
 ## Updates
 
@@ -42,5 +92,6 @@ Run the installed executable with `--check-install`. A zero exit code means the 
 
 - One running instance per profile. Existing data may be upgraded. Restore a backup before downgrading. A new profile can import a local Barnum database if present.
 - The app and installer are unsigned. Windows may display a publisher warning.
-- The live checks used an existing server. Managed startup from a cold installation, other PCs, assistive technology, other microphones and OCR still need testing.
+- Core has been tested on one PC. Other PCs and graphics cards, assistive technology, other microphones and OCR still need testing.
+- Pilot is a beta. It has been tested on one PC with practice pages and a few apps. Its check for risky steps knows English only.
 - Review candidate code and test evidence. Passing checks only cover the cases that ran.

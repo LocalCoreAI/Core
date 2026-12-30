@@ -78,13 +78,13 @@ impl Glide {
     }
 }
 
-fn mix(a: Color, b: Color, t: f32) -> Color {
+pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0., 1.);
     let m = |a: f32, b: f32| a + (b - a) * t;
     Color::from_rgba(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), m(a.a, b.a))
 }
 
-fn quad(renderer: &mut Renderer, bounds: Rectangle, radius: f32, color: Color) {
+pub(super) fn quad(renderer: &mut Renderer, bounds: Rectangle, radius: f32, color: Color) {
     outlined(renderer, bounds, radius, color, Color::TRANSPARENT, 0.);
 }
 
@@ -400,6 +400,7 @@ pub struct Choice<'a> {
     shape: Shape,
     height: f32,
     centered: bool,
+    fill: bool,
     skin: Skin,
     still: bool,
 }
@@ -414,6 +415,7 @@ impl<'a> Choice<'a> {
             shape: Shape::Track,
             height: 34.,
             centered: true,
+            fill: false,
             skin,
             still,
         }
@@ -426,6 +428,12 @@ impl<'a> Choice<'a> {
             centered: false,
             ..Self::track(options, selected, skin, still)
         }
+    }
+
+    /// Take the whole width, shared evenly.
+    pub fn fill(mut self) -> Self {
+        self.fill = true;
+        self
     }
 
     pub fn height(mut self, height: f32) -> Self {
@@ -486,7 +494,7 @@ impl ChoiceState {
 impl Widget<Message, Theme, Renderer> for Choice<'_> {
     fn size(&self) -> Size<Length> {
         Size::new(
-            if self.shape == Shape::Rail {
+            if self.shape == Shape::Rail || self.fill {
                 Fill
             } else {
                 Shrink
@@ -545,6 +553,7 @@ impl Widget<Message, Theme, Renderer> for Choice<'_> {
         let natural: f32 = nodes.iter().map(|n| n.size().width + 2. * pad).sum();
         state.upright = self.shape == Shape::Rail || natural + 2. * inset > room;
         let gap = if self.shape == Shape::Rail { 2. } else { 0. };
+        let spare = if self.fill && !state.upright { (room - 2. * inset - natural) / nodes.len().max(1) as f32 } else { 0. };
         let (mut x, mut y) = (inset, inset);
         state.cells.clear();
         for node in &nodes {
@@ -552,7 +561,7 @@ impl Widget<Message, Theme, Renderer> for Choice<'_> {
             let width = if state.upright {
                 room - 2. * inset
             } else {
-                node.size().width + 2. * pad
+                node.size().width + 2. * pad + spare
             };
             state.cells.push(Rectangle {
                 x,

@@ -11,6 +11,8 @@ Use Windows x64 with Visual Studio C++ Build Tools, the Windows SDK including rc
 
 `-VisionReader` is the small program that reads images for the local engine. Build it from a PolyStrata checkout with `cmake -S terminal\tools\vision -B build -G Ninja -DCMAKE_BUILD_TYPE=Release` and `cmake --build build --target strata-vision`. The default is a portable AVX2 build with a static runtime. Without it, Setup still works but cannot add image support. The 0.9 GB image model is never in Setup. Core downloads it when asked and checks its SHA-256.
 
+`-GpuVisionReader` is optional and reads images on a Radeon RX 9000 card, in 0.1 to 0.2 seconds in place of 1 to 3. Build it with `python tools\build_gpu_reader.py POLYSTRATA ROCM strata-vision-hip.exe`. It keeps 1.3 GB of graphics memory. Core uses it when the engine has its AMD libraries, and the engine goes back to the first reader when it cannot start.
+
 `-PdfReader` is the unchanged `pypdfium2` 5.16.1 wheel for win_amd64 from PyPI. The script checks its SHA-256. Without it, Setup still works but cannot read PDF files. Speech recognition is never in Setup. Core downloads it when asked.
 
 The script verifies the runtime kit, builds the native executable, assembles the application, runs a temporary installation check and compiles Setup. Use -Offline with a populated Cargo cache. Keep the complete output folder together if using the unpacked app.

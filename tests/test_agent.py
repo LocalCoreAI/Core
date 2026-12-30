@@ -30,6 +30,11 @@ def completed(*items, answer=None):
                           text="".join(f"data: {json.dumps(packet)}\n\n" for packet in packets))
 
 
+def naming(body) -> bool:
+    """Core names a new chat in the background. That request is not part of the reply a test looks at, and when it comes depends on how busy the PC is."""
+    return "Name this chat for the sidebar" in json.dumps(body["input"][-1])
+
+
 def fake_engine(generation):
     def respond(request):
         if request.url.path == "/health":
@@ -43,6 +48,8 @@ def fake_engine(generation):
         body = json.loads(request.content)
         if not body.get("stream"):
             return httpx.Response(200, json={"output": []})
+        if naming(body):
+            return completed(answer="A chat")
         return generation(body)
     return httpx.MockTransport(respond)
 

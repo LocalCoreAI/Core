@@ -1,3 +1,4 @@
+from time import sleep
 from uuid import UUID
 
 import httpx
@@ -7,6 +8,7 @@ from fastapi.testclient import TestClient
 from backend.app import create_app
 from backend.contracts import AppError, Capabilities, ContextReport, Generate, Model, ProviderConfig, Settings
 from backend.engine_profiles import MODEL, PROFILES
+from backend.providers import PolyStrataProvider, ProviderEvent
 from backend.store import Store
 
 
@@ -87,3 +89,38 @@ def test_context_control_switches_installed_profile_and_persists_selection(tmp_p
         assert switched.json()["provider"]["engine_context"] == 16384
         assert switched.json()["settings"]["model"] == ""
         assert Store(db).engine_context() == 16384
+
+
+def test_a_chat_is_named_at_its_own_end(tmp_path):
+    """A request of its own would push the chat out of the engine's memory."""
+    asked = []
+
+    class Local(PolyStrataProvider):
+        def __init__(self):
+            super().__init__(None, ProviderConfig(kind="polystrata", base_url="http://127.0.0.1:1/v1"), "")
+
+        async def list_models(self):
+            return [Model(id=MODEL, context=32768, capabilities=Capabilities())]
+
+        async def count_prompt(self, *_, **__):
+            return None
+
+        async def summarize_title(self, messages, model):
+            return "A title of its own"
+
+        async def stream_with_tools(self, items, settings, tools, *, allow_calls, required_tool=None):
+            asked.append((list(items), settings.model, tools))
+            yield ProviderEvent("answer", text='"Blauer Himmel am Tag"' if "sidebar" in items[-1].content else "Wegen der Streuung.")
+            yield ProviderEvent("finished", finish_reason="stop")
+
+    local = Local()
+    with TestClient(create_app(tmp_path / "inside.db", factory=lambda *_: local), base_url="http://localhost") as client:
+        chat = client.post("/api/conversations").json()["id"]
+        client.post(f"/api/conversations/{chat}/generate", json={"content": "Warum ist der Himmel blau?"}).raise_for_status()
+        for _ in range(100):
+            if (title := client.get(f"/api/conversations/{chat}").json()["title"]) == "Blauer Himmel am Tag":
+                break
+            sleep(.05)
+        assert title == "Blauer Himmel am Tag"
+        (first, *_), (naming, _, tools) = asked[0], asked[-1]
+        assert naming[:len(first)] == first and naming[len(first)].content == "Wegen der Streuung." and tools == asked[0][2]

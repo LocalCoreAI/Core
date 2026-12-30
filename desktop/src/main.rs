@@ -6,9 +6,13 @@ mod bridge;
 mod chrome;
 mod day;
 mod domain;
+mod flight;
+mod greetings;
 mod math;
 mod ocr;
 mod pictures;
+#[cfg(windows)]
+mod pilot;
 mod sources;
 mod space;
 mod sse;
@@ -19,6 +23,10 @@ mod view;
 use iced::{Font, Size, window};
 
 fn main() -> iced::Result {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|s| s == "--pilot") {
+        pilot::run();
+    }
     let check = std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--check-install");
@@ -117,6 +125,7 @@ fn main() -> iced::Result {
         .title("Core")
         .subscription(app::CoreApp::subscription)
         .theme(app::CoreApp::theme)
+        .style(app::CoreApp::style)
         .default_font(if cfg!(windows) {
             Font::with_name("Segoe UI")
         } else {

@@ -171,7 +171,6 @@ impl CoreApp {
         self.projects_open = false;
         self.project_form = false;
         self.source_panel = false;
-        self.quick_setup = false;
         self.save_preferences();
         self.transcript.clear();
         self.switch_chat(None);

@@ -112,7 +112,8 @@ def test_failure_evidence():
     assert "secret" not in failed_check(dict(suite="custom", answer="secret", expected="private"))
 
 
-def test_scratch_generation_task_and_lab(tmp_path):
+def test_scratch_generation_task_and_lab(tmp_path, monkeypatch):
+    monkeypatch.setenv("CORE_LOCAL_TASKS", "1")
     from test_workbench import Fake
     from test_tasks import wait_state
     with TestClient(create_app(tmp_path/"ui.db", factory=lambda *_: Fake()), base_url="http://localhost") as api:

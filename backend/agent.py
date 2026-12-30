@@ -335,6 +335,8 @@ async def run_agent(
         specs = tuple(tool.spec() for tool in schemas)
         choice = ({"type": "function", "name": forced} if forced else "auto" if allow_calls else "none") if schemas else None
 
+        context.state.setdefault("sent", (list(inputs), current, specs))
+
         def request():
             return (provider.stream_with_tools(inputs, current, specs, allow_calls=allow_calls, **options) if schemas
                     else provider.stream(inputs, current))

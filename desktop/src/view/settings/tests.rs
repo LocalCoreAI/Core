@@ -74,6 +74,14 @@ impl Rig {
             {"id":uuid::Uuid::from_u128(1),"text":"Prefers short answers with the result first","kind":"preference","origin":"user","updated":"2026-12-20T10:00:00Z"},
             {"id":uuid::Uuid::from_u128(2),"text":"Builds a Windows app in Rust, and tests it on an RX 9070 XT with 16 GB","kind":"fact","origin":"model","updated":"2026-12-24T10:00:00Z","chat_title":"Release plan","previous":"Builds a web app","project":"Study"}
         ])).unwrap();
+        app.daily = crate::day::last_days(9)
+            .into_iter()
+            .map(|day| crate::domain::UsageDay { day, input: 5000, output: 700, replies: 2 })
+            .collect();
+        app.conversations = serde_json::from_value(serde_json::json!([
+            {"id":uuid::Uuid::from_u128(1),"title":"Old plan","archived":true,"updated_at":"2026-12-20T10:00:00Z"},
+            {"id":uuid::Uuid::from_u128(2),"title":"Router notes, with a title that is far too long for a narrow window","archived":true,"kind":"core","folder":"C:\\work\\api"}
+        ])).unwrap();
         app.inspector_open = true;
         app.inspector_settings = true;
         app.settings_section = section;
@@ -342,8 +350,8 @@ async fn choices_pick_once_and_follow_the_arrows() {
     let mut rig = Rig::new("Models", 1240., 900.).await;
     rig.idle();
     let (stops, _) = rig.stops();
-    // Two header buttons, search, sections, then effort.
-    let (rail, effort) = (stops[3], stops[4]);
+    // One header button, search, sections, then effort.
+    let (rail, effort) = (stops[2], stops[3]);
     let sent = rig.click(Point::new(rail.x + 30., rail.y + 20.));
     assert!(
         matches!(sent[..], [Message::Section("Appearance")]),
@@ -359,7 +367,7 @@ async fn choices_pick_once_and_follow_the_arrows() {
         matches!(sent[..], [Message::PickEffort(Effort::High)]),
         "{sent:?}"
     );
-    for _ in 0..5 {
+    for _ in 0..4 {
         rig.operate(Box::new(focusable::focus_next()));
     }
     let sent = rig.key(Named::ArrowRight);
@@ -387,7 +395,7 @@ async fn settings_wait_while_core_is_busy() {
         assert!(
             sent.iter().all(|m| matches!(
                 m,
-                Message::Section(_) | Message::InspectorSettings(_) | Message::ToggleInspector
+                Message::Section(_) | Message::ToggleInspector
             )),
             "{sent:?}"
         );

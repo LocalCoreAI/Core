@@ -66,7 +66,7 @@ def _transport_error(error: httpx.RequestError) -> ProviderError:
     if isinstance(error, httpx.TimeoutException):
         return ProviderError("The inference provider timed out. Check that it is running and responding.", 504)
     if isinstance(error, httpx.ConnectError):
-        return ProviderError("Could not connect to the inference provider. Check its URL and start the local server.", 503)
+        return ProviderError("Core cannot reach the model server. Start it, or check its address in Settings under Models.", 503)
     return ProviderError("The connection to the inference provider was interrupted.", 502)
 
 
@@ -277,6 +277,13 @@ class OpenAIProvider:
         yield ProviderEvent("finished", finish_reason=finish)
 
 
+async def sized(provider: InferenceProvider, model: Model, settings: Settings) -> Model:
+    """The model with a context size, also when the server tells it only after loading the model or never."""
+    if model.context or settings.context_window or not hasattr(provider, "context_of"):
+        return model
+    return model.model_copy(update={"context": await provider.context_of(model.id)})
+
+
 class MessagesProvider(OpenAIProvider):
     """Local Messages-compatible endpoints with /models discovery, text only."""
     def __init__(self, client, config, key=""):
@@ -404,7 +411,7 @@ class PolyStrataProvider(OpenAIProvider):
     async def list_models(self) -> list[Model]:
         health = await self._json("GET", self.origin + "/health")
         if health.get("service") != "strata":
-            raise ProviderError("This endpoint did not identify as PolyStrata. Try the OpenAI-compatible profile.", 502)
+            raise ProviderError("This server is not PolyStrata. In Settings under Models, choose “Ollama, LM Studio, other”.", 502)
         self.sees_images = health.get("images") is True
         models = await super().list_models()
         allocated = health.get("max_context")
@@ -600,5 +607,6 @@ class PolyStrataProvider(OpenAIProvider):
 
 
 def make_provider(client: httpx.AsyncClient, config: ProviderConfig, key: str = "") -> InferenceProvider:
-    implementation = {"polystrata": PolyStrataProvider, "openai": OpenAIProvider, "anthropic": MessagesProvider}[config.kind]
+    from .llama import LlamaProvider
+    implementation = {"polystrata": PolyStrataProvider, "openai": LlamaProvider, "anthropic": MessagesProvider}[config.kind]
     return implementation(client, config, key)

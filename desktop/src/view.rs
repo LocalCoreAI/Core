@@ -11,21 +11,26 @@ use iced::{
 
 mod answer;
 mod assist;
+mod context;
 mod controls;
 mod core;
 mod details;
+mod flight;
 mod pictures;
+mod play;
 mod settings;
+mod shell;
 use crate::update::State;
 pub use controls::show_focused;
-use controls::{Choice, Press, Switch, Tone};
+use controls::{Choice, Press, Switch, Tone, mix};
+use shell::{history_list, menu_items, sidebar};
 pub use settings::matching_sections;
 
 use crate::{
     app::{
-        COMPOSER, CoreApp, Message, Presented, SEARCH_HISTORY, SELECT_TEXT, SetupTab, TRANSCRIPT,
+        COMPOSER, CoreApp, Message, Presented, SEARCH_HISTORY, SELECT_TEXT, TRANSCRIPT,
     },
-    domain::{Metric, Role, Status, ToolMode, Verification},
+    domain::{Metric, Role, Status, ToolMode},
     sources::site,
 };
 
@@ -33,69 +38,7 @@ const CHAT_WIDTH: f32 = 850.;
 const INSPECTOR_DOCK_WIDTH: f32 = 1130.0;
 const BODY: f32 = 17.;
 const LABEL: f32 = 14.;
-const GUTTER: u16 = 16;
 const RADIUS: f32 = 16.;
-const PROMPTS: [[(&str, &str, &str); 4]; 3] = [
-    [
-        (
-            "\u{e8a5}",
-            "Write",
-            "Help me write a clear, friendly message about ",
-        ),
-        (
-            "\u{e943}",
-            "Code",
-            "Help me debug this code. Explain the cause and suggest a minimal fix:\n\n",
-        ),
-        (
-            "\u{ea80}",
-            "Brainstorm",
-            "Give me five different ideas for ",
-        ),
-        (
-            "\u{e8f1}",
-            "Summarize",
-            "Summarize the key points and action items in this text:\n\n",
-        ),
-    ],
-    [
-        ("\u{e787}", "Plan", "Make me a step-by-step plan for "),
-        (
-            "\u{e9d9}",
-            "Analyze",
-            "Analyze the patterns and outliers in this data:\n\n",
-        ),
-        ("\u{e736}", "Calculate", "What is the monthly cost if "),
-        (
-            "\u{e82d}",
-            "Learn",
-            "Teach me the basics of this topic, then quiz me one question at a time:\n\n",
-        ),
-    ],
-    [
-        (
-            "\u{e8ab}",
-            "Rewrite",
-            "Rewrite the following to sound more natural and concise:\n\n",
-        ),
-        (
-            "\u{e8fd}",
-            "Compare",
-            "Compare these options and explain the main trade-offs:\n\n",
-        ),
-        (
-            "\u{e946}",
-            "Explain",
-            "Explain this with a practical example:\n\n",
-        ),
-        (
-            "\u{e890}",
-            "Practice",
-            "Simulate an interview with one question at a time for the role of ",
-        ),
-    ],
-];
-
 #[derive(Clone, Copy)]
 pub struct Skin {
     base: Color,
@@ -364,6 +307,9 @@ fn divider(skin: Skin) -> Element<'static, Message> {
 }
 
 pub fn render(app: &CoreApp) -> Element<'_, Message> {
+    if app.pilot.open {
+        return flight::page(app, Skin::new(app.light()));
+    }
     let mut body = popups(app, Skin::new(app.light()), workspace_view(app));
     if let Some(q) = &app.palette {
         let skin = Skin::new(app.light());
@@ -496,61 +442,7 @@ pub fn render(app: &CoreApp) -> Element<'_, Message> {
         .padding(24)
         .into();
     }
-    if !app.chrome {
-        return body;
-    }
-    let chrome_button = |symbol, label, action| {
-        hint(
-            button(
-                container(icon(symbol, 12.))
-                    .center_x(crate::chrome::BUTTON)
-                    .center_y(crate::chrome::HEIGHT),
-            )
-            .padding(0)
-            .on_press(action)
-            .style(move |_, state| styled(skin, ButtonLook::Quiet, state)),
-            label,
-        )
-    };
-    let bar = row![
-        Space::new().width(17),
-        core_mark(skin, 0.56, 1.),
-        Space::new().width(9),
-        text("Core").font(semibold()).size(16).color(skin.ink),
-        Space::new().width(14),
-        subtitle(
-            if app.lab_open {
-                "Performance lab"
-            } else if app.task_open {
-                "Local tasks"
-            } else if app.selected.is_some() {
-                app.title()
-            } else {
-                if app.network_live == "offline" {
-                    "Offline"
-                } else {
-                    if app.in_core() { "Core" } else { "Thread" }
-                }
-            },
-            skin
-        )
-        .wrapping(text::Wrapping::None)
-        .width(Fill),
-        chrome_button("\u{e921}", "Minimize", Message::Minimize),
-        chrome_button(
-            if app.maximized {
-                "\u{e923}"
-            } else {
-                "\u{e922}"
-            },
-            "Maximize or restore",
-            Message::Maximize
-        ),
-        chrome_button("\u{e8bb}", "Close", Message::Quit)
-    ]
-    .height(crate::chrome::HEIGHT)
-    .align_y(Alignment::Center);
-    column![container(bar).style(move |_| flat(skin.panel, 0.0)), body]
+    column![shell::title_bar(app, skin), body]
         .width(Fill)
         .height(Fill)
         .into()
@@ -573,9 +465,6 @@ fn workspace_view(app: &CoreApp) -> Element<'_, Message> {
     }
     if let Some((run, data)) = &app.workspace {
         return task_workspace(app, *run, data, skin);
-    }
-    if app.task_open {
-        return tasks_view(app, skin);
     }
     if app.lab_open {
         return lab_view(app, skin);
@@ -775,201 +664,6 @@ fn search_summary<'a>(app: &'a CoreApp, found: &[&crate::domain::Conversation], 
     .into()
 }
 
-fn history_list(app: &CoreApp, skin: Skin, dialog: bool) -> iced::widget::Column<'_, Message> {
-    let mut history = column![].spacing(1).width(Fill);
-    let query = if dialog {
-        app.history_query.trim().to_lowercase()
-    } else {
-        String::new()
-    };
-    let looking = !query.is_empty();
-    let found = if looking { app.matches() } else { vec![] };
-    if looking {
-        history = history.push(search_summary(app, &found, skin));
-    }
-    let first = if dialog {
-        app.search_result()
-    } else {
-        app.selected
-    };
-    let mut any = false;
-    let today = crate::day::today();
-    // Core lists chats by folder, because that is where the work is.
-    let mut folders: Vec<&str> = Vec::new();
-    for chat in app.conversations.iter().filter(|c| app.in_core() && app.listed(c)) {
-        let folder = chat.folder.as_deref().unwrap_or_default();
-        if !folders.contains(&folder) {
-            folders.push(folder);
-        }
-    }
-    for pinned in [true, false] {
-        let mut group = String::new();
-        // A search shows exactly what it counted.
-        let mut rows: Vec<_> = if looking {
-            if pinned { vec![] } else { found.clone() }
-        } else {
-            app.conversations
-                .iter()
-                .filter(|c| c.archived == (dialog && app.archived) && app.listed(c) && app.is_favorite(c.id) == pinned)
-                .collect()
-        };
-        if app.in_core() && !pinned && !looking {
-            rows.sort_by_key(|c| folders.iter().position(|f| *f == c.folder.as_deref().unwrap_or_default()));
-        }
-        for item in rows {
-            let date = if looking {
-                space_chats(item.kind).to_owned()
-            } else if pinned {
-                "Pinned".into()
-            } else if app.in_core() {
-                item.folder.as_deref().map_or("No folder", core::folder_name).to_owned()
-            } else {
-                crate::day::heading(&item.updated_at, today).unwrap_or_else(|| "Recents".into())
-            };
-            if date != group {
-                history = history.push(
-                    container(
-                        text(date.clone())
-                            .size(13)
-                            .font(semibold())
-                            .color(skin.muted),
-                    )
-                    .padding([11, 12]),
-                );
-                group = date;
-                any = true;
-            }
-            let selected = first == Some(item.id);
-            let hit = if dialog { app.hits.get(&item.id) } else { None };
-            let chat_button = button(column![
-                container(
-                    text(if app.working_chat() == Some(item.id) {
-                        Cow::Owned(format!("{} · {}", if app.asks() { "Waiting" } else { "Working" }, ellipsize(&item.title, 16)))
-                    } else if app.has_draft(item.id) {
-                        Cow::Owned(format!("Draft · {}", ellipsize(&item.title, 18)))
-                    } else {
-                        ellipsize(&item.title, if dialog { 62 } else { 25 })
-                    })
-                    .wrapping(text::Wrapping::None)
-                    .size(15.5),
-                )
-                .width(Fill)
-                .height(23)
-                .clip(true),
-                hit.map(|h| container(
-                    text(ellipsize(&h.snippet, 28))
-                        .size(13)
-                        .color(skin.muted)
-                        .wrapping(text::Wrapping::None)
-                )
-                .height(19)
-                .width(Fill)
-                .clip(true))
-            ])
-            .width(Fill)
-            .padding([9, 12])
-            .on_press_maybe(app.can_browse().then_some(Message::Open(item.id)))
-            .style(move |_, status| button::Style {
-                text_color: skin.ink,
-                ..styled(
-                    skin,
-                    if selected {
-                        ButtonLook::Selected
-                    } else {
-                        ButtonLook::Quiet
-                    },
-                    status,
-                )
-            });
-            history = history.push(hint(chat_button, item.title.as_str()));
-        }
-    }
-    if !any && !looking {
-        history = history.push(
-            container(subtitle(
-                if app.checking {
-                    "Loading chats…"
-                } else {
-                    if app.connected() {
-                        if dialog && app.archived {
-                            "No archived chats"
-                        } else if app.in_core() {
-                            "No Core chats yet"
-                        } else {
-                            "No chats yet"
-                        }
-                    } else {
-                        "History temporarily unavailable"
-                    }
-                },
-                skin,
-            ))
-            .padding(12),
-        );
-    }
-
-    history
-}
-
-fn nav<'a>(
-    skin: Skin,
-    glyph: &'static str,
-    name: impl Into<Cow<'a, str>>,
-    shortcut: &'static str,
-    msg: Option<Message>,
-    selected: bool,
-) -> Element<'a, Message> {
-    let title: Cow<'a, str> = name.into();
-    button(
-        row![
-            icon(glyph, 17.),
-            text(title).size(15).width(Fill),
-            text(shortcut).size(13)
-        ]
-        .align_y(Alignment::Center)
-        .spacing(12),
-    )
-    .width(Fill)
-    .padding([9, 12])
-    .on_press_maybe(msg)
-    .style(move |_, s| {
-        let mut style = styled(
-            skin,
-            if selected {
-                ButtonLook::Selected
-            } else {
-                ButtonLook::Quiet
-            },
-            s,
-        );
-        if s != button::Status::Disabled {
-            style.text_color = skin.ink;
-        }
-        style.border = border::rounded(11);
-        style
-    })
-    .into()
-}
-
-fn menu_items(app: &CoreApp, skin: Skin) -> iced::widget::Column<'static, Message> {
-    let actions = app.menu_actions();
-    let mut items = column![].spacing(3);
-    for (index, (glyph, title, shortcut, msg)) in actions.iter().enumerate() {
-        if index + 1 == actions.len() || (app.plus.is_some() && index == 2) {
-            items = items.push(divider(skin));
-        }
-        items = items.push(nav(
-            skin,
-            glyph,
-            *title,
-            shortcut,
-            msg.clone(),
-            app.menu_index == Some(index),
-        ));
-    }
-    items
-}
-
 fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Element<'a, Message> {
     let menu: Element<Message> = if app.dropping {
         pictures::drop_target(skin)
@@ -994,22 +688,12 @@ fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Eleme
             column![
                 row![
                     text(heading).size(22).font(semibold()).width(Fill),
-                    action("Commands", Some(Message::Palette), skin, ButtonLook::Quiet),
                     control("", "Close search · Esc", Some(Message::ClosePopup), skin)
                 ]
                 .align_y(Alignment::Center),
                 row![
                     subtitle(scope, skin).width(Fill),
-                    action(
-                        if app.archived {
-                            "Active chats"
-                        } else {
-                            "Archived chats"
-                        },
-                        Some(Message::ArchivedList),
-                        skin,
-                        ButtonLook::Line
-                    )
+                    app.archived.then(|| action("Active chats", Some(Message::ArchivedList), skin, ButtonLook::Line))
                 ]
                 .align_y(Alignment::Center),
                 input(skin, "Search titles and messages…", &app.history_query)
@@ -1029,31 +713,35 @@ fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Eleme
             .padding(18)
             .center(Fill)
             .into()
-    } else if let Some(rect) = app.plus {
-        let scope = app.project.as_ref().map_or_else(
-            || "Personal chat".to_owned(),
-            |p| format!("Project · {}", ellipsize(&p.name, 22)),
-        );
-        let items = menu_items(app, skin).push(container(subtitle(scope, skin)).padding([2, 12]));
-        let x = rect.x.clamp(8., (app.width - 272.).max(8.));
-        let y = (rect.y
-            - if app.chrome {
-                crate::chrome::HEIGHT
-            } else {
-                0.
-            }
-            - 254.)
-            .max(6.);
-        pin(iced::widget::opaque(
-            container(items)
-                .padding(8)
-                .width(260)
-                .style(move |_| panel(skin, skin.surface, 20.)),
+    } else if let Some(menu) = app.menu {
+        let x = crate::chrome::EDGE + 3. * crate::chrome::TOOL + menu as f32 * crate::chrome::MENU;
+        container(iced::widget::opaque(
+            container(menu_items(app, skin))
+                .padding(7)
+                .width(270)
+                .style(move |_| panel(skin, skin.surface, 14.)),
         ))
-        .x(x)
-        .y(y)
-        .width(Fill)
-        .height(Fill)
+        .padding(iced::Padding::ZERO.left(x))
+        .into()
+    } else if let Some(rect) = app.plus {
+        use crate::app::Pop;
+        let (width, items): (f32, Element<Message>) = match app.pop {
+            Pop::Context => (380., container(context::panel_body(app, skin)).padding(10).into()),
+            Pop::Effort | Pop::Access => (190., menu_items(app, skin).into()),
+            _ => (270., menu_items(app, skin).into()),
+        };
+        let width = width.min(app.width - 16.);
+        let x = rect.x.min(app.width - width - 8.).max(8.);
+        // It stands on the button it belongs to, however tall it is.
+        container(iced::widget::opaque(
+            container(scrollable(items))
+                .padding(7)
+                .width(width)
+                .max_height((rect.y - crate::chrome::HEIGHT - 14.).max(120.))
+                .style(move |_| panel(skin, skin.surface, 18.)),
+        ))
+        .align_bottom(Fill)
+        .padding(iced::Padding { left: x, bottom: (app.height - rect.y + 6.).max(0.), ..iced::Padding::ZERO })
         .into()
     } else if app.more && app.selected.is_some() {
         let items = if app.confirming_delete {
@@ -1076,7 +764,7 @@ fn popups<'a>(app: &'a CoreApp, skin: Skin, body: Element<'a, Message>) -> Eleme
         container(iced::widget::opaque(
             container(items)
                 .padding(9)
-                .width(252)
+                .width(270)
                 .style(move |_| panel(skin, skin.surface, 20.)),
         ))
         .align_right(Fill)
@@ -1163,306 +851,6 @@ fn working_note(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
             .into(),
     )
 }
-fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
-    let available = app.connected() && !app.busy() && !app.switching();
-    let history = history_list(app, skin, false);
-    let top = row![
-        container(
-            Choice::track(
-                crate::domain::Space::ALL
-                    .iter()
-                    .map(|space| {
-                        let (code, about) = match space {
-                            crate::domain::Space::Thread => ("\u{e8bd}", "Talk, ask and search the web  ·  Ctrl+1"),
-                            crate::domain::Space::Core => ("\u{e756}", "Work on files and run commands  ·  Ctrl+2"),
-                        };
-                        hint(
-                            row![icon(code, 14.), text(space.to_string()).size(14.5)]
-                                .spacing(8)
-                                .align_y(Alignment::Center),
-                            about,
-                        )
-                    })
-                    .collect(),
-                Some(app.in_core().into()),
-                skin,
-                app.reduced(),
-            )
-            .height(34.)
-            .on_pick(app.can_browse(), |i| {
-                Message::Core(crate::space::Act::Go(crate::domain::Space::ALL[i]))
-            })
-        )
-        .width(Fill),
-        control(
-            "\u{e700}",
-            "Close sidebar  ·  Ctrl+B",
-            Some(Message::ToggleSidebar),
-            skin
-        ),
-    ]
-    .align_y(Alignment::Center);
-
-    let mut projects = column![].spacing(2);
-    if app.projects_open {
-        projects = projects.push(nav(
-            skin,
-            "",
-            "Personal chats",
-            "",
-            available.then_some(Message::PickProject(None)),
-            app.project.is_none(),
-        ));
-        for p in &app.projects {
-            projects = projects.push(nav(
-                skin,
-                "",
-                ellipsize(&p.name, 21),
-                "",
-                available.then(|| Message::PickProject(Some(p.clone()))),
-                Some(p) == app.project.as_ref(),
-            ));
-        }
-        projects = projects.push(nav(
-            skin,
-            "",
-            "New project",
-            "",
-            available.then_some(Message::ProjectForm),
-            false,
-        ));
-        if app.project.is_some() {
-            projects = projects.push(nav(
-                skin,
-                "",
-                "Edit instructions",
-                "",
-                available.then_some(Message::EditProject),
-                false,
-            ));
-        }
-        projects = projects.push(nav(
-            skin,
-            "",
-            "Sources & memory",
-            "",
-            available.then_some(Message::Sources),
-            false,
-        ));
-    }
-    let links = column![
-        nav(
-            skin,
-            "",
-            "New chat",
-            "Ctrl+N",
-            app.can_browse().then_some(Message::Create),
-            false
-        ),
-        nav(
-            skin,
-            "",
-            "Search chats",
-            "Ctrl+F",
-            Some(Message::SearchHistory),
-            false
-        ),
-        nav(
-            skin,
-            "",
-            "Commands",
-            "Ctrl+K",
-            Some(Message::Palette),
-            false
-        ),
-    ]
-    .spacing(3);
-    let thread = column![
-        container(subtitle("Workspace", skin).font(semibold())).padding([8, 12]),
-        nav(
-            skin,
-            "",
-            "Local tasks",
-            "",
-            (available || app.busy()).then_some(Message::Tasks("open", None)),
-            false
-        ),
-        nav(
-            skin,
-            "",
-            "Performance lab",
-            "",
-            available.then_some(Message::Lab("open")),
-            false
-        ),
-        divider(skin),
-        nav(
-            skin,
-            "",
-            app.project
-                .as_ref()
-                .map_or(Cow::Borrowed("Projects"), |p| ellipsize(&p.name, 20)),
-            if app.projects_open { "−" } else { "+" },
-            Some(Message::ProjectsMenu),
-            app.projects_open
-        ),
-        projects,
-    ]
-    .spacing(3);
-    let links = links
-        .push((!app.in_core()).then_some(thread))
-        .push(Space::new().height(5))
-        .push(history);
-    container(
-        column![
-            top,
-            // Said here, next to the entries that cannot be used, and for as long as that is so.
-            working_note(app, skin),
-            scrollable(links)
-                .height(Fill)
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new()
-                        .width(4)
-                        .scroller_width(4)
-                        .spacing(3)
-                )),
-            divider(skin),
-            nav(
-                skin,
-                "",
-                "Archived chats",
-                "",
-                available.then_some(Message::ArchivedList),
-                false
-            ),
-            button(
-                row![
-                    container(icon("\u{e77b}", 15.))
-                        .center_x(30)
-                        .center_y(30)
-                        .style(move |_| flat(skin.hover, 15.)),
-                    text(if app.name().trim().is_empty() {
-                        "Local profile"
-                    } else {
-                        app.name()
-                    })
-                    .size(15)
-                    .width(Fill),
-                    icon("\u{e713}", 16.)
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center)
-            )
-            .padding([11, 12])
-            .width(Fill)
-            .on_press(Message::ProfilePage)
-            .style(move |_, s| styled(skin, ButtonLook::Quiet, s))
-        ]
-        .spacing(5),
-    )
-    .height(Fill)
-    .width(if app.width < 740.0 {
-        Fill
-    } else {
-        Length::Fixed(app.sidebar_size())
-    })
-    .padding([GUTTER, 12])
-    .style(move |_| flat(skin.panel, 0.0))
-    .into()
-}
-
-fn tasks_view(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
-    let ready = !app.task_wait;
-    let valid = app.task_delay <= 43200;
-    let mut list=column![
-        row![text("Local tasks").size(26).font(semibold()).width(Fill),action("Back to chat",Some(Message::Tasks("close",None)),skin,ButtonLook::Quiet)],
-app.busy().then(||text("Chat is active. Return to chat for approvals or to stop the reply.").color(skin.accent)),
-container(column![
-            text("Schedule a request").font(semibold()).size(19),
-            subtitle("One local run · 2 minute limit · no tools, memory or chat history",skin),
-            input(skin,"What should Core do?",&app.task_input).on_input(Message::TaskInput).padding(13),
-            row![text("Delay").size(15),input(skin,"0",&app.delay_text).width(82).on_input(Message::DelayText),
-            subtitle("minutes",skin),pick_list([0,1,5,15,30,60,180,720,1440],None::<u32>,Message::TaskDelay).placeholder("Presets").style(field_style).menu_style(menu_surface),
-            text("Output limit").size(15),pick_list([128,256,512,1024,2048],Some(app.task_budget),Message::TaskBudget).style(field_style).menu_style(menu_surface),subtitle("tokens",skin)].spacing(10).align_y(Alignment::Center).wrap(),
-            text(if !valid{"Enter a whole number from 0 to 43,200 minutes."}else if app.task_delay==0{"Runs as soon as Core is available."}else{"Delay starts when you queue or resume. Maximum 30 days."}).size(14).color(if valid{skin.muted}else{skin.bad}),
-            row![action(if app.task_edit.is_some(){"Save and queue"}else{"Queue task"},(valid&&ready&&!app.task_input.trim().is_empty()).then_some(Message::Tasks(if app.task_edit.is_some(){"edit"}else{"create"},app.task_edit)),skin,ButtonLook::Primary),
-        app.task_edit.map(|_|action("Discard edit",Some(Message::Tasks("load",None)),skin,ButtonLook::Quiet))].align_y(Alignment::Center).spacing(10).wrap(),
-        ].spacing(14)).padding(22).width(Fill).style(move |_|flat(skin.surface,22.)),
-        subtitle("Keep Core open. Chat has priority. Overdue at startup or over a minute late means missed. Paused, stopped and missed tasks wait for you to choose Run again. This starts a fresh attempt.",skin),
-        app.error.as_ref().map(|e|text(e).color(skin.bad)),divider(skin),
-        row![text("Activity").size(18).width(Fill),action("Refresh",ready.then_some(Message::Tasks("refresh",None)),skin,ButtonLook::Quiet)]
-    ].spacing(18).width(Fill).max_width(1120);
-    if app.task_rows.is_empty() {
-        list = list.push(subtitle(
-            if app.task_wait {
-                "Loading tasks…"
-            } else {
-                "No local tasks scheduled."
-            },
-            skin,
-        ));
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64();
-    for row in &app.task_rows {
-        let active = matches!(row.state.as_str(), "queued" | "running");
-        let status = if row.state == "queued" {
-            format!(
-                "Queued  ·  Next run {}  ·  {} min remaining",
-                row.due_local.as_deref().unwrap_or("pending"),
-                ((row.due - now).max(0.) / 60.).ceil()
-            )
-        } else {
-            row.state.clone()
-        };
-        let cmd = |label: &'static str, op: &'static str| {
-            action(
-                label,
-                ready.then_some(Message::Tasks(op, Some(row.id))),
-                skin,
-                ButtonLook::Line,
-            )
-        };
-        list = list.push(
-            column![
-                subtitle(
-                    format!(
-                        "{} · {} attempts · {} tokens max",
-                        status, row.attempts, row.budget
-                    ),
-                    skin
-                ),
-                text(&row.prompt)
-                    .size(16)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-                (!row.result.is_empty()).then(|| text(&row.result)
-                    .size(15)
-                    .wrapping(text::Wrapping::WordOrGlyph)),
-                row![
-                    active.then(|| cmd("Pause", "pause")),
-                    active.then(|| cmd("Cancel", "cancel")),
-                    (!active).then(|| cmd("Run again", "resume")),
-                    (row.state != "running").then(|| cmd("Edit", "load")),
-                    if app.task_delete == Some(row.id) {
-                        cmd("Confirm delete", "delete")
-                    } else {
-                        cmd("Delete", "confirm")
-                    }
-                ]
-                .spacing(7)
-                .wrap(),
-                divider(skin)
-            ]
-            .spacing(9),
-        );
-    }
-    scrollable(container(list).padding(28).center_x(Fill))
-        .height(Fill)
-        .into()
-}
-
 fn lab_view(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let active = app.lab.state == "running";
     let ready = !active && !app.lab_wait;
@@ -1752,19 +1140,12 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let controls_enabled = app.settings_editable();
     let mut header = row![].align_y(Alignment::Center).spacing(4);
     if !app.sidebar_open() {
-        header = header
-            .push(control(
-                "\u{e700}",
-                "Open sidebar  ·  Ctrl+B",
-                Some(Message::ToggleSidebar),
-                skin,
-            ))
-            .push(control(
-                "\u{e70f}",
-                "New chat  ·  Ctrl+N",
-                controls_enabled.then_some(Message::Create),
-                skin,
-            ));
+        header = header.push(control(
+            "\u{e70f}",
+            "New chat  ·  Ctrl+N",
+            app.can_browse().then_some(Message::Create),
+            skin,
+        ));
     }
     if let Some(title) = &app.rename {
         header = header
@@ -1890,6 +1271,7 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 ));
             }
             header = header
+                .push(flight::entry(app, skin))
                 .push(control(
                     "\u{e756}",
                     "Commands · Ctrl+K",
@@ -1952,7 +1334,9 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         .error
         .as_deref()
         .or_else(|| app.provider.as_ref()?.detail.as_deref());
-    if let Some(issue) = issue {
+    // Without any model the start page says what to do, so an error above it would only frighten.
+    let explained = app.modelless() && app.transcript.is_empty() && !app.inspector_open && app.error.is_none();
+    if let Some(issue) = issue.filter(|_| !explained) {
         let inactive = std::env::var("CORE_MANAGED").as_deref() == Ok("0")
             && app.error.is_none()
             && app.provider.as_ref().is_some_and(|p| !p.online);
@@ -2079,149 +1463,123 @@ fn update_banner(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
     )
 }
 
-fn core_mark(skin: Skin, scale: f32, progress: f32) -> Element<'static, Message> {
-    let mut bars = row![].spacing(scale * 3.).align_y(Alignment::Center);
-    for (i, h) in [10., 21., 30., 18., 11.].into_iter().enumerate() {
-        let reveal = (progress * 1.6 - i as f32 * 0.15).clamp(0., 1.);
-        let h = 5. + (h - 5.) * (1. - (1. - reveal).powi(3));
-        let tint = skin.accent.scale_alpha([0.62, 0.86, 1., 0.86, 0.62][i]);
-        bars = bars.push(
-            container(Space::new().width(4. * scale).height(h * scale))
-                .style(move |_| flat(tint, 3. * scale)),
+/// What someone sees who has just installed Core and has no model connected.
+fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
+    let live = app.settings_editable();
+    let mut card = column![
+        text("Connect a model").size(22).font(semibold()),
+        text("Core does not come with a model. It uses one from a program on this PC, such as Ollama or LM Studio.")
+            .size(14.5)
+            .color(skin.muted),
+    ]
+    .spacing(10);
+    let servers = app.servers.as_deref().unwrap_or_default();
+    for server in servers {
+        card = card.push(
+            container(
+                row![
+                    column![text(server.name.as_str()).size(15).font(semibold()), subtitle(server.about(), skin)]
+                        .spacing(2)
+                        .width(Fill),
+                    action(
+                        "Connect",
+                        (live && server.models > 0)
+                            .then(|| Message::UseServer(server.kind.clone(), server.base_url.clone())),
+                        skin,
+                        ButtonLook::Primary
+                    )
+                ]
+                .align_y(Alignment::Center)
+                .spacing(10),
+            )
+            .padding([10, 14])
+            .style(move |_| panel(skin, skin.hover, 10.0)),
         );
     }
-    bars.into()
+    if servers.is_empty() {
+        card = card.push(
+            text(if app.servers.is_none() {
+                "Looking for one…"
+            } else {
+                "None is running yet. Start one and load a model, and it appears here by itself. In LM Studio, also start its local server."
+            })
+            .size(14.5),
+        );
+    }
+    let link = |label: &'static str, url: &str| action(label, Some(Message::OpenLink(url.to_owned())), skin, ButtonLook::Line);
+    card = card.push(
+        row![
+            servers.is_empty().then(|| link("Get Ollama", "https://ollama.com/download/windows")),
+            servers.is_empty().then(|| link("Get LM Studio", "https://lmstudio.ai/download")),
+            link("Setup guide", "https://github.com/jeremymhayes/Core/blob/main/docs/SETUP.md#connect-a-model"),
+            action("Enter an address", live.then_some(Message::EditEndpoint), skin, ButtonLook::Quiet),
+        ]
+        .spacing(8)
+        .wrap(),
+    );
+    container(card)
+        .width(Fill)
+        .padding(20)
+        .style(move |_| panel(skin, skin.surface, 14.0))
+        .into()
 }
 
 fn welcome(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
+    let core = app.in_core();
+    let homeless = core && app.folder().is_none();
     let has_file = app.include_sources && app.sources.iter().any(|d| d.kind == "file");
-    let intro = text(if app.busy_here() {
-        "Preparing your request…".to_string()
-    } else if has_file {
+    let first = app.modelless() && app.endpoint_edit.is_none();
+    let line = if app.busy_here() {
+        "Preparing your request…".to_owned()
+    } else if homeless {
+        "Where should Core work?".to_owned()
+    } else if has_file && !core {
         "What would you like to find?".to_owned()
-    } else if app.neutral() {
-        "How can I help?".to_owned()
-    } else if let Some(project) = &app.project {
-        format!("Working in {}", project.name)
-    } else if !app.name().trim().is_empty() {
-        let greeting = match std::env::var("CORE_HOUR")
-            .ok()
-            .and_then(|h| h.parse::<u8>().ok())
-        {
-            Some(5..=11) => "Good morning",
-            Some(12..=17) => "Good afternoon",
-            Some(_) => "Good evening",
-            None => "Hello",
+    } else {
+        let name = ellipsize(app.name().trim(), 20);
+        let place = if core {
+            app.folder().map(core::folder_name)
+        } else {
+            app.project.as_ref().map(|p| p.name.as_str())
         };
-        format!("{greeting}, {}", ellipsize(app.name().trim(), 24))
-    } else {
-        match std::env::var("CORE_HOUR")
-            .ok()
-            .and_then(|s| s.parse::<u8>().ok())
-        {
-            Some(5..=11) => "What’s on your mind this morning?",
-            Some(12..=17) => "What are we working on?",
-            Some(_) => "What’s on your mind tonight?",
-            None => "How can I help?",
-        }
-        .to_string()
-    })
-    .size(if app.width < 740.0 { 26 } else { 34 })
-    .font(semibold())
-    .width(Fill)
-    .align_x(Alignment::Center);
-    let mut suggestions = row![].spacing(8).align_y(Alignment::Center);
-    let prompts = if has_file && app.suggestions == 0 {
-        [
-            (
-                "\u{e8a5}",
-                "Summarize",
-                "Summarize the attached files and cite the relevant sections.",
-            ),
-            (
-                "\u{e721}",
-                "Find",
-                "Find supporting evidence in the attached files for ",
-            ),
-            (
-                "\u{e73e}",
-                "Actions",
-                "List open actions, owners and deadlines from the attached files. Flag missing details.",
-            ),
-            (
-                "\u{e8fd}",
-                "Compare",
-                "Compare the attached files and highlight differences in ",
-            ),
-        ]
-    } else {
-        PROMPTS[app.suggestions]
+        crate::greetings::pick(
+            app.greeting,
+            &crate::greetings::Scene {
+                name: &name,
+                place: &ellipsize(place.unwrap_or_default(), 22),
+                core,
+                neutral: app.neutral(),
+            },
+        )
     };
-    for (symbol, label, prompt) in prompts {
-        suggestions = suggestions.push(
-            button(
-                row![
-                    icon(symbol, 16.0).color(skin.muted),
-                    text(label).size(14).color(skin.ink)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([12, if app.width < 600. { 9 } else { 21 }])
-            .on_press_maybe((!app.busy_here() && !app.switching()).then_some(Message::UsePrompt(prompt)))
-            .style(move |_, status| button::Style {
-                border: border::rounded(12)
-                    .width(1)
-                    .color(skin.line.scale_alpha(0.7)),
-                ..styled(skin, ButtonLook::Quiet, status)
-            }),
-        );
-    }
-    suggestions = suggestions.push(control(
-        "\u{e72c}",
-        "More suggestions",
-        Some(Message::Shuffle),
-        skin,
-    ));
-    let expanded = app.source_panel || app.quick_setup;
-    let compact = app.height < 600. || expanded;
-    let empty = app.composer.text().is_empty() && !app.busy_here() && !app.listening();
-
+    let compact = app.height < 560.;
     let progress = if app.reduced() {
         1.
     } else {
         app.entrance.interpolate(0., 1., app.now)
     };
-    let agent = app.in_core() && !app.busy_here();
+    let unable = core && app.model().is_some_and(|m| !m.capabilities.native_tools);
     let stage = column![
-        (!compact && !agent).then(|| container(core_mark(skin, 1.12, progress))
-            .center_x(Fill)
-            .center_y(42)),
-        (!expanded).then(|| if agent {
-            container(core::welcome(app, compact, progress, skin)).padding([0, 20])
-        } else {
-            container(intro).padding([0, 20])
-        }),
+        (!compact && !first).then(|| container(play::Mark { skin, still: app.reduced(), progress }).center_x(Fill)),
+        (!first).then(|| container(
+            text(line)
+                .size(if app.width < 740.0 { 26 } else { 34 })
+                .font(semibold())
+                .width(Fill)
+                .align_x(Alignment::Center)
+        )
+        .padding([0, 20])),
+        first.then(|| container(first_model(app, skin)).padding([0, 18])),
+        unable.then(|| text("This model does not say that it can use tools, and Core needs them. Pick another one at the top.")
+            .size(14.5)
+            .color(skin.bad)
+            .width(Fill)
+            .align_x(Alignment::Center)),
         composer(app, skin, false),
-        (!compact).then(|| {
-            if agent && (empty || app.folder().is_none()) {
-                container(core::ideas(app, skin))
-            } else if empty {
-                container(suggestions.wrap())
-                    .center_x(Fill)
-                    .padding([0, 12])
-            } else {
-                container(Space::new().height(38)).center_x(Fill)
-            }
-        }),
     ]
     .width(Fill)
-    .max_width(if app.reduced() {
-        if expanded { CHAT_WIDTH + 36. } else { 815. }
-    } else {
-        815. + 72. * app.source_motion.interpolate(0., 1., app.now)
-    })
-    .spacing(if compact { 8 } else { 16 });
+    .max_width(815.)
+    .spacing(if compact { 8 } else { 14 });
     column![
         Space::new().height(Length::FillPortion(4)),
         Space::new().height(rise(app)),
@@ -2893,6 +2251,7 @@ fn source_manager(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
 }
 
 fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> {
+    use crate::app::Pop;
     let mut content = column![].spacing(6).width(Fill);
     if app.busy_here()
         && let Some(last) = app.transcript.last()
@@ -2968,283 +2327,10 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
         } else {
             0.
         };
-    if app.quick_setup
-        && let (Some(s), Some(provider)) = (&app.settings, &app.provider)
-    {
-        let mut tabs = row![].spacing(4).align_y(Alignment::Center);
-        for (name, tab) in [
-            ("Context", SetupTab::Context),
-            ("Thinking", SetupTab::Mode),
-            ("Task", SetupTab::Task),
-            ("Project", SetupTab::Project),
-        ]
-        .into_iter()
-        .filter(|(_, tab)| !app.in_core() || matches!(tab, SetupTab::Context | SetupTab::Mode))
-        {
-            tabs = tabs.push(
-                action(
-                    name,
-                    editable.then_some(Message::SetupTab(tab)),
-                    skin,
-                    if tab == app.setup_tab {
-                        ButtonLook::Selected
-                    } else {
-                        ButtonLook::Quiet
-                    },
-                )
-                .padding([6, 10]),
-            );
-        }
-        let mut controls = column![].spacing(10);
-        match app.setup_tab {
-            SetupTab::Mode => {
-                if editable {
-                    controls = controls.push(
-                        row![
-                            subtitle("Thinking", skin),
-                            pick_list(
-                                provider
-                                    .models
-                                    .iter()
-                                    .find(|m| m.id == s.model)
-                                    .map(|m| m.capabilities.reasoning.clone())
-                                    .unwrap_or_default(),
-                                Some(s.reasoning),
-                                Message::PickEffort
-                            )
-                            .width(146)
-                            .style(field_style)
-                            .menu_style(menu_surface)
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .wrap(),
-                    );
-                }
-                if !provider.models.is_empty() && editable {
-                    controls = controls.push(
-                        pick_list(provider.models.as_slice(), app.model(), Message::PickModel)
-                            .width(Fill)
-                            .text_size(14)
-                            .style(field_style)
-                            .menu_style(menu_surface)
-                            .padding(8),
-                    );
-                }
-            }
-            _ if app.in_core() => controls = controls.push(core::context(app, skin)),
-            SetupTab::Context => {
-                if let Some(max) = app.model().and_then(|m| m.context) {
-                    let cap = s.context_window.unwrap_or(max).min(max);
-                    let presets = [4, 8, 16, 32, 64, 128, 256, 400, 512, 768, 1024]
-                        .into_iter()
-                        .map(|k| k * 1024)
-                        .filter(|n| *n <= max)
-                        .map(crate::domain::EngineContext)
-                        .collect::<Vec<_>>();
-                    let chars = app
-                        .transcript
-                        .iter()
-                        .map(|t| t.turn.content.chars().count())
-                        .sum::<usize>()
-                        + app.composer.text().chars().count();
-                    let (used, ratio) = context_estimate(chars, cap as usize);
-                    controls=controls.push(row![
-text(format!("~{used} in chat")).size(19).font(semibold()).width(Fill),
-subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
-            ].align_y(Alignment::Center))
-            .push((used>0).then(||meter(ratio,skin.accent,skin)))
-.push(subtitle(format!("Rough estimate at 4 characters per token, including draft. Excludes system, tools and sources. Output limit {}.",if s.output=="auto"{"automatic".to_owned()}else{format!("{} tokens",s.max_tokens)}),skin));
-                    if !presets.is_empty() && editable {
-                        controls = controls.push(
-                            row![
-                                subtitle("Chat cap", skin),
-                                pick_list(
-                                    presets,
-                                    Some(crate::domain::EngineContext(cap)),
-                                    Message::PickCap
-                                )
-                                .text_size(14)
-                                .style(field_style)
-                                .menu_style(menu_surface)
-                                .padding(7),
-                                action(
-                                    "Allocation and limits",
-                                    Some(Message::OpenAdvanced),
-                                    skin,
-                                    ButtonLook::Line
-                                )
-                            ]
-                            .align_y(Alignment::Center)
-                            .spacing(10)
-                            .wrap(),
-                        );
-                    }
-                } else {
-                    controls = controls.push(subtitle(
-                        "Connect a model to see its available context.",
-                        skin,
-                    ));
-                }
-                if let Some(turn) = app
-                    .transcript
-                    .iter()
-                    .rev()
-                    .find(|t| t.turn.role == Role::Assistant)
-                    .map(|t| &t.turn)
-                {
-                    let metric = |k: &str| {
-                        turn.metrics
-                            .get(k)
-                            .map_or_else(|| "—".to_string(), |m| format!("{:.0}", m.value))
-                    };
-                    if let Some(ctx) = &turn.context {
-                        for note in &ctx.budget_notes {
-                            if note.starts_with("Approx. tokens")
-                                || note.starts_with("Earlier user notes")
-                            {
-                                controls = controls.push(subtitle(note.as_str(), skin));
-                            }
-                        }
-                    }
-                    if let Some(usage) = turn.metrics.get("context_utilization") {
-                        controls = controls.push(
-                            text(format!(
-                                "Last request used {:.1}% of its context",
-                                usage.value
-                            ))
-                            .size(14)
-                            .color(if usage.value >= 90. {
-                                skin.bad
-                            } else {
-                                skin.muted
-                            }),
-                        );
-                    }
-                    if let Some(context) = turn
-                        .context
-                        .as_ref()
-                        .filter(|c| !c.omitted_message_ids.is_empty())
-                    {
-                        controls = controls.push(subtitle(
-                            format!(
-                                "{} older messages omitted from the last request",
-                                context.omitted_message_ids.len()
-                            ),
-                            skin,
-                        ));
-                    }
-                    controls = controls.push(subtitle(
-                        format!(
-                            "Last reply · {} input · {} output · {} tokens/s",
-                            metric("input_tokens"),
-                            metric("output_tokens"),
-                            metric("decode_tokens_per_second")
-                        ),
-                        skin,
-                    ));
-                }
-            }
-            SetupTab::Task => {
-                if s.auto_verify && s.verification != Verification::Off {
-                    controls = controls.push(action(
-                        if app.test_options {
-                            "Hide acceptance tests"
-                        } else {
-                            "Add or edit acceptance tests"
-                        },
-                        Some(Message::ToggleTestOptions),
-                        skin,
-                        ButtonLook::Line,
-                    ));
-                    if app.test_options {
-                        controls = controls
-                    .push(subtitle(
-                        "Use test_* functions. Approve each check or allow Python for one turn under +.",
-                        skin,
-                    ))
-                    .push(
-                        text_editor(&app.verification_tests)
-                            .placeholder("from candidate import …")
-                            .height(96)
-                            .size(14)
-                            .on_action(Message::EditVerificationTests),
-                    );
-                    }
-                }
-                if !s.auto_verify && s.verification != Verification::Off {
-                    controls = controls.push(subtitle(
-                        "Enable automatic verification in Agents & tools to attach tests.",
-                        skin,
-                    ));
-                }
-            }
-            SetupTab::Project => {
-                if app.projects.is_empty() {
-                    controls=controls.push(subtitle("Personal chats are separate from projects. Create a project from the sidebar to share instructions and sources.",skin));
-                }
-                if !app.projects.is_empty() && editable {
-                    controls = controls
-                        .push(subtitle(
-                            "Start a new chat in another project. This draft stays here.",
-                            skin,
-                        ))
-                        .push(
-                            row![
-                                pick_list(app.projects.as_slice(), app.project.clone(), |p| {
-                                    Message::PickProject(Some(p))
-                                })
-                                .placeholder("Choose project")
-                                .width(Fill)
-                                .text_size(14)
-                                .padding(8),
-                                app.project.as_ref().map(|_| action(
-                                    "Personal",
-                                    Some(Message::PickProject(None)),
-                                    skin,
-                                    ButtonLook::Line
-                                ))
-                            ]
-                            .spacing(6),
-                        );
-                }
-            }
-        }
-        let extra =
-            if app.error.is_some() || app.provider.as_ref().is_some_and(|p| p.detail.is_some()) {
-                78.
-            } else {
-                0.
-            } + if app.edit.is_some() {
-                42.
-            } else {
-                0.
-            } + if app.allow_execution { 26. } else { 0. };
-        let preferred = 196.;
-
-        let extent =
-            (app.height - if show_hint { 402. } else { 354. } - extra).clamp(46., preferred);
-        let open = if app.reduced() {
-            1.
-        } else {
-            app.source_motion.interpolate(0., 1., app.now)
-        };
-        let sheet = column![
-            tabs.wrap(),
-            divider(skin),
-            scrollable(container(controls).padding([0, 14]).width(Fill))
-                .id("setup-scroll")
-                .height(Fill)
-        ]
-        .spacing(9);
-        content = content
-            .push(container(sheet).height((extent + 52.) * open).clip(true))
-            .push(divider(skin));
-    }
     if app.allow_execution {
         content = content.push(subtitle("Sandbox Python authorized for this turn", skin));
     }
-    if !app.source_panel && !app.quick_setup && !app.sources.is_empty() && app.height > 565. {
+    if !app.source_panel && !app.sources.is_empty() && app.height > 565. {
         let shown = if room < 600. { 1 } else { 2 };
         let mut chips = row![].spacing(7).align_y(Alignment::Center);
         for source in app.sources.iter().take(shown) {
@@ -3315,21 +2401,16 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
         content = content.push(waiting);
     }
     let ready = app.has_message();
-    let sheet = app.source_panel || app.quick_setup;
     let editor = text_editor(&app.composer)
         .id(COMPOSER)
         .height(Length::Shrink)
         // One line at rest. It grows with the draft, then scrolls.
-        .min_height(if show_hint || sheet || app.height < 620. {
+        .min_height(if show_hint || app.height < 620. {
             42.
         } else {
             60.
         })
-        .max_height(if sheet && app.height < 630. {
-            52.
-        } else {
-            (app.height * 0.38).clamp(112., 320.)
-        })
+        .max_height((app.height * 0.38).clamp(112., 320.))
         .wrapping(text::Wrapping::WordOrGlyph)
         .padding([10, 8])
         .size(BODY)
@@ -3347,7 +2428,7 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
                 if show_hint {
                     "Ask for a follow-up"
                 } else {
-                    "Describe a task. Core does the work in this folder."
+                    "Describe a task"
                 }
             } else {
                 if show_hint {
@@ -3358,7 +2439,7 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             }
         })
         .key_binding(move |key| {
-            if app.more || app.plus.is_some() || app.search_open || app.palette.is_some() {
+            if app.more || app.menu.is_some() || app.plus.is_some() || app.search_open || app.palette.is_some() {
                 return None;
             }
             if key.key == Key::Named(Named::Tab) {
@@ -3394,9 +2475,6 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             label,
         )
     };
-    let quiet = |label: String, message: Option<Message>| {
-        Press::new(text(label).size(14), message, Tone::Bare, skin, still).padding(8., 11.)
-    };
     let mut bar = row![]
         .width(Fill)
         .align_y(Alignment::Center)
@@ -3407,114 +2485,52 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
             "Add image, files or text",
             (editable || app.busy()).then_some(Message::AttachMenu),
         ))
-        .id("attach-anchor"),
+        .id(Pop::Attach.anchor()),
     );
-    if let Some(s) = &app.settings {
-        if app.in_core() {
-            bar = bar.push(core::folder_chip(app, room, skin));
-            bar = bar.push((room > 470.).then(|| core::access_pick(app, skin)));
-        }
-        if !app.in_core() && s.verification == Verification::Off && room > 640. {
-            bar = bar.push(subtitle("Direct", skin));
-        }
-        if app.quick_setup {
-            bar = bar.push(quiet(
-                "Done".into(),
-                editable.then_some(Message::QuickSetup),
-            ));
-        } else {
-            // Quiet until it matters: a smaller cap, or a chat that is filling up.
-            let note = app.model().and_then(|m| m.context).and_then(|loaded| {
-                let cap = s.context_window.unwrap_or(loaded).min(loaded);
-                let size: usize = app.transcript.iter().map(|t| t.turn.content.len()).sum();
-                let (_, ratio) = context_estimate(size, cap as usize);
-                if ratio >= 0.6 {
-                    Some(format!("{:.0}% full", ratio * 100.))
-                } else if cap < loaded && cap % 1024 == 0 {
-                    Some(format!("{} cap", crate::domain::EngineContext(cap).short()))
-                } else {
-                    None
-                }
-            });
-            let note = if app.in_core() { core::context_note(app) } else { note };
-            let open = editable.then_some(Message::QuickSetup);
-            let about = if app.in_core() {
-                "Context in use and where it is tidied up  ·  Ctrl+."
-            } else {
-                "Context, thinking, task and project  ·  Ctrl+."
-            };
-            bar = bar.push(match note.filter(|_| room > 480.) {
-                Some(note) => hint(quiet(note, open), about),
-                None => round("\u{e9e9}", about, open),
-            });
-        }
+    // A word and a small arrow right behind it. The list opens above.
+    let picker = |code: Option<&'static str>, label: Cow<'static, str>, pop: Pop| {
+        container(
+            Press::new(
+                row![
+                    code.map(|code| icon(code, 15.).color(skin.muted)),
+                    text(label).size(14),
+                    icon("\u{e70d}", 8.).color(skin.muted)
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+                editable.then_some(Message::Popup(pop)),
+                Tone::Bare,
+                skin,
+                still,
+            )
+            .padding(8., 10.),
+        )
+        .id(pop.anchor())
+    };
+    if app.settings.is_some() && app.in_core() {
+        bar = bar.push(core::folder_chip(app, room, skin));
+        bar = bar.push((room > 470.).then(|| hint(picker(None, app.access().to_string().into(), Pop::Access), app.access().about())));
+    } else if !app.projects.is_empty() || app.project.is_some() {
+        let name = match &app.project {
+            Some(p) => Cow::Owned(ellipsize(&p.name, if room < 530. { 9 } else { 20 }).into_owned()),
+            None => Cow::Borrowed("Project"),
+        };
+        bar = bar.push(hint(picker(Some("\u{e8b7}"), name, Pop::Project), "The project of a new chat"));
     }
     bar = bar.push(Space::new().width(Fill));
-    if let Some(p) = &app.project
-        && room >= 780.
-        && !app.quick_setup
+    bar = bar.push(context::ring(app, room, skin));
+    if let (Some(model), Some(settings)) = (app.model(), &app.settings)
+        && model.capabilities.reasoning.len() > 1
+        && room > if app.in_core() { 560. } else { 400. }
     {
         bar = bar.push(hint(
-            quiet(
-                ellipsize(&p.name, 11).into_owned(),
-                editable.then_some(Message::SetupTab(SetupTab::Project)),
+            picker(
+                None,
+                if settings.reasoning == crate::domain::Effort::Default { "Thinking".into() } else { settings.reasoning.to_string().into() },
+                Pop::Effort,
             ),
-            "Project scope",
+            "How hard the model thinks",
         ));
-    }
-    if let (Some(model), Some(settings)) = (app.model(), &app.settings) {
-        if room > 960.
-            && app.project.is_none()
-            && !app.in_core()
-            && settings.verification != Verification::Off
-            && settings.auto_verify
-            && !app.verification_tests.text().trim().is_empty()
-        {
-            bar = bar.push(subtitle("Tests attached", skin));
-        }
-        if room > 600.
-            && !(app.in_core() && room < 760.)
-            && !app.quick_setup
-            && model.capabilities.reasoning.len() > 1
-        {
-            // The list stays in place while a reply runs, so the bar never jumps.
-            if editable {
-                bar = bar.push(hint(
-                    pick_list(
-                        model.capabilities.reasoning.as_slice(),
-                        Some(settings.reasoning),
-                        Message::PickEffort,
-                    )
-                    .width(136)
-                    .text_size(14)
-                    .menu_style(menu_surface)
-                    .padding([8, 11])
-                    .style(move |_, status| pick_list::Style {
-                        text_color: if matches!(status, pick_list::Status::Active) {
-                            skin.muted
-                        } else {
-                            skin.ink
-                        },
-                        placeholder_color: skin.muted,
-                        handle_color: skin.muted,
-                        background: if matches!(status, pick_list::Status::Active) {
-                            Color::TRANSPARENT
-                        } else {
-                            skin.hover
-                        }
-                        .into(),
-                        border: border::rounded(11),
-                    }),
-                    "Reasoning effort",
-                ));
-            } else {
-                bar = bar.push(
-                    container(subtitle(settings.reasoning.to_string(), skin))
-                        .padding([8, 11])
-                        .width(136),
-                );
-            }
-        }
     }
     if !app.busy() {
         bar = bar.push(if app.listening() {
@@ -3606,7 +2622,7 @@ subtitle(format!("{cap} chat limit  ·  {max} loaded"),skin)
         ]
         .spacing(9)
         .width(Fill)
-        .max_width(if show_hint || sheet { CHAT_WIDTH } else { 760. }),
+        .max_width(if show_hint { CHAT_WIDTH } else { 760. }),
     )
     .center_x(Fill)
     .padding([8, 18])
@@ -3645,8 +2661,8 @@ fn endpoint_form<'a>(app: &'a CoreApp, skin: Skin, endpoint: &str) -> Element<'a
     let connection = row![
         app.inference.as_ref().map(|_| action(
             match app.adapter {
-                "openai" => "OpenAI local",
-                "anthropic" => "Messages local",
+                "openai" => "Ollama, LM Studio, other",
+                "anthropic" => "Messages API",
                 _ => "PolyStrata",
             },
             Some(Message::ToggleAdapter),
@@ -3833,24 +2849,23 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             Status::Complete => "Complete",
         },
     );
-    let mut metrics = column![
-        row![
-            action(
-                "Reply details",
-                Some(Message::InspectorSettings(false)),
-                skin,
-                ButtonLook::Line
-            ),
-            action(
-                "Settings",
-                Some(Message::InspectorSettings(true)),
-                skin,
-                ButtonLook::Quiet
-            ),
-        ]
-        .spacing(6)
-    ]
-    .spacing(9);
+    let mut metrics = column![text("Reply details").size(20).font(semibold())].spacing(9);
+    let tile = |name: &'static str, key: &str, speed: bool| {
+        let value = turn.and_then(|t| t.metrics.get(key)).map_or_else(
+            || "–".to_owned(),
+            |m| if speed { format!("{:.1} t/s", m.value) } else { crate::steps::thousands(m.value) },
+        );
+        container(column![subtitle(name, skin).size(13), text(value).size(19).font(semibold())].spacing(4))
+            .padding([12, 14])
+            .width(Fill)
+            .style(move |_| flat(skin.surface, 12.))
+    };
+    if turn.is_some() {
+        metrics = metrics
+            .push(row![tile("Decode speed", "decode_tokens_per_second", true), tile("Prefill speed", "prefill_tokens_per_second", true)].spacing(8))
+            .push(row![tile("Tokens in", "input_tokens", false), tile("Tokens out", "output_tokens", false)].spacing(8));
+    }
+    let mut copy = None;
     if let Some(t) = turn {
         let mut payload = serde_json::Map::new();
         for key in [
@@ -3881,14 +2896,10 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             }
         }
         let json = serde_json::to_string_pretty(&payload).unwrap_or_default();
-        metrics = metrics
-            .push(action(
-                "Copy timing and usage JSON",
-                Some(Message::CopyDiagnostics(json)),
-                skin,
-                ButtonLook::Line,
-            ))
-            .push(subtitle("Only numbers and metric names are copied.", skin));
+        copy = Some(hint(
+            action("Copy numbers as JSON", Some(Message::CopyDiagnostics(json)), skin, ButtonLook::Line),
+            "Only numbers and metric names are copied",
+        ));
     }
     let local_only = turn
         .and_then(|t| t.metrics.get("inference_rounds"))
@@ -3912,7 +2923,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                     .get(k)
                     .map_or_else(|| "—".into(), |m| format!("{:.2}s", m.value / 1000.))
             };
-            metrics=metrics.push(container(column![text(format!("{} total",seconds("completion_ms"))).font(semibold()).size(21),subtitle(format!("{} model    {} decisions    {} checks",seconds("inference_ms"),seconds("approval_ms"),seconds("verification_ms")),skin),subtitle("First events start after preparation. An early draft can precede the final response. Tool durations can overlap. A dash means no measurement.",skin)].spacing(8)).padding(16).width(Fill).style(move |_|flat(skin.accent_bg,14.)));
+            metrics=metrics.push(container(column![text(format!("{} total",seconds("completion_ms"))).font(semibold()).size(21),subtitle(format!("{} model    {} decisions    {} checks",seconds("inference_ms"),seconds("approval_ms"),seconds("verification_ms")),skin)] .spacing(8)).padding(16).width(Fill).style(move |_|flat(skin.accent_bg,14.)));
         }
         if let Some(reason) = &turn.finish_reason {
             metrics = metrics.push(subtitle(format!("Stop reason  {reason}"), skin));
@@ -3930,10 +2941,8 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         }
     }
     for (key, name, unit) in [
-        ("input_tokens", "Input tokens, all requests added up", ""),
         ("cached_tokens", "Cached input", ""),
         ("uncached_tokens", "Uncached input", ""),
-        ("output_tokens", "Output tokens, all requests added up", ""),
         ("reasoning_tokens", "Reasoning tokens, all requests added up", ""),
         ("answer_tokens", "Final-answer tokens", ""),
         ("draft_tokens", "Speculative draft tokens", ""),
@@ -3946,11 +2955,9 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         ("inference_ms", "Model inference time", "ms"),
         ("completion_ms", "End to end", "ms"),
         ("total_ms", "Generation and tools", "ms"),
-        ("prefill_tokens_per_second", "Prefill", "t/s"),
-        ("decode_tokens_per_second", "Decode", "t/s"),
         ("context_utilization", "Context used by the last request", "%"),
     ] {
-        if local_only && turn.is_some_and(|t| !t.metrics.contains_key(key)) {
+        if turn.is_none_or(|t| !t.metrics.contains_key(key)) {
             continue;
         }
         metrics = metrics.push(metric_row(
@@ -4115,7 +3122,7 @@ fn inspector(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     } else if let Some(limit) = app.model().and_then(|model| model.context) {
         metrics = metrics.push(subtitle(format!("Context window  {limit}"), skin));
     }
-    let padded = container(metrics).width(Fill).padding(iced::Padding {
+    let padded = container(metrics.push(copy)).width(Fill).padding(iced::Padding {
         top: if app.reduced() {
             0.0
         } else {
@@ -4352,7 +3359,7 @@ fn metric_row<'a>(
     .into()
 }
 
-fn ellipsize(value: &str, limit: usize) -> Cow<'_, str> {
+pub fn ellipsize(value: &str, limit: usize) -> Cow<'_, str> {
     value.char_indices().nth(limit).map_or_else(
         || Cow::Borrowed(value),
         |(index, _)| Cow::Owned(format!("{}…", &value[..index])),

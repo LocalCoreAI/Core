@@ -27,7 +27,7 @@ from .identity import enforced, said_before, set_days, stamped
 from .record import streams, true_output
 from .spans import right_steps
 from .persona import closing, included, today_line
-from .providers import ProviderEvent
+from .providers import ProviderEvent, sized
 from .reasoning import LoopGuard, notes, stuck
 from .tool_registry import WEB_PERMISSIONS, ToolCall, ToolContext, ToolFailure, ToolOutput, compact, execute, failed, record_for
 from .tool_routing import unavailable
@@ -166,14 +166,15 @@ async def start(harness, chat, action, settings, provider, config, disconnected)
     if model is None:
         raise AppError("The selected model is unavailable. Choose an available model in settings.", 422)
     if not model.capabilities.native_tools or not hasattr(provider, "stream_with_tools"):
-        raise AppError("Core needs a model that can use tools. Load Qwen 4 with PolyStrata, or use a Thread chat.", 422)
+        raise AppError("This model does not say that it can use tools, and Core needs them. Choose another model, such as Qwen 4 with PolyStrata, or use a Thread chat.", 422)
     if history[-1].images and not model.capabilities.images:
         raise AppError("This model cannot see images yet. Add image support in the message box, or remove the image.", 422)
+    model = await sized(provider, model, settings)
     window = min(filter(None, (settings.context_window, model.context)), default=None)
     if window is None:
         raise AppError("The provider does not publish a context size. Set the model's context window in settings.", 422)
     if window < 8192:
-        raise AppError("Core needs a context of at least 8,192 tokens. Load a larger one in Settings.", 422)
+        raise AppError(f"Core needs a context of at least 8,192 tokens, and this model has {window:,}. Make it larger where the model runs: in Ollama under Settings, in LM Studio when you load the model.", 422)
 
     denied = load_sources(harness.store, chat.id, policy=True)[2]
     web = tuple(p for p in settings.tool_permissions if p in WEB_PERMISSIONS and p not in denied)

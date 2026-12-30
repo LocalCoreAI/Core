@@ -3,10 +3,11 @@ import json
 import logging
 import os
 import secrets
-from . import artifacts, core_agent, core_tools, files, images, knowledge, lab, memory, resources, speech as speech_module, tasks, transfer, vision
+from . import artifacts, core_agent, core_tools, files, images, knowledge, lab, memory, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision
 from .scheduler import BackgroundQueue
 from collections.abc import Callable
-from contextlib import asynccontextmanager, suppress
+from datetime import datetime
+from contextlib import aclosing, asynccontextmanager, suppress
 from pathlib import Path
 from uuid import UUID
 
@@ -18,11 +19,12 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .contracts import (
-    AppError, ContextChange, ContextChanged, Conversation, CoreChange, NewConversation, ConversationDetail, ConversationTitle,
-    Generate, GenerationEvent, HistorySearch, NetworkChange, PromptMessage, ProviderConfig, ProviderStatus, Settings, ToolAvailability, UsageWindow,
+    AppError, ContextChange, ContextChanged, Conversation, CoreChange, FoundServer, NewConversation, ConversationDetail, ConversationTitle,
+    Generate, GenerationEvent, HistorySearch, Message, NetworkChange, PromptMessage, ProviderConfig, ProviderStatus, Settings, ToolAvailability, UsageDay, UsageWindow,
 )
 from .engine_profiles import SUPPORTED_PROFILES as PROFILES
-from .harness import Harness
+from .harness import Harness, prepare
+from .llama import LlamaProvider
 from .providers import InferenceProvider, PolyStrataProvider, make_provider
 from .store import Store
 from .tool_registry import ToolRegistry
@@ -31,6 +33,10 @@ from .tools import DISCOVER, REGISTRY
 
 ROOT = Path(__file__).resolve().parents[1]
 ProviderFactory = Callable[[httpx.AsyncClient, ProviderConfig, str], InferenceProvider]
+
+
+# Where the usual programs listen.
+SERVERS = (("Ollama", 11434), ("LM Studio", 1234), ("Local server", 8080), ("Jan", 1337), ("KoboldCpp", 5001), ("Local server", 8000))
 
 
 def create_app(
@@ -71,12 +77,16 @@ def create_app(
             app.state.harness = harness
             if manager:
                 await manager.start(store)
-            queue.start(run_title,lambda row:tasks.run(row,store,harness,provider_for))
+            queue.start(run_title, (lambda row: tasks.run(row, store, harness, provider_for)) if tasks.enabled() else None)
             sweeper = asyncio.create_task(tidy())
+            app.state.early = asyncio.create_task(when_loaded()) if manager else None
             try:
                 yield
             finally:
                 sweeper.cancel()
+                if app.state.early:
+                    app.state.early.cancel()
+                await pilot.close()
                 await parts.close()
                 await workspace.stop()
                 await queue.close()
@@ -154,6 +164,56 @@ def create_app(
                 pass
         return status
 
+    async def read_early():
+        """Lets the engine read what every new chat begins with, once the model is loaded. The first message then starts as fast as later ones."""
+        with suppress(AppError, OSError, httpx.HTTPError):
+            provider = provider_for(store.provider())
+            if harness.busy or pilot.running or not isinstance(provider, PolyStrataProvider):
+                return
+            saved = store.settings()
+            models = await provider.list_models()
+            model = next((m for m in models if m.id == saved.model), None if saved.model else next(iter(models), None))
+            if model is None:
+                return
+            if saved.memory != "off":
+                saved = saved.model_copy(update={"tool_permissions": (*(p for p in saved.tool_permissions if p != "documents"), "memory")})
+            hello = Message(id="early", role="user", content="Hello", created_at=datetime.now().astimezone().isoformat())
+            plan = await prepare(provider, model, [hello], saved, None, registry=registry)
+            brief = plan.settings.model_copy(update={"max_tokens": 1})
+            async with aclosing(provider.stream_with_tools(plan.messages, brief, tuple(tool.spec() for tool in plan.tools), allow_calls=True)) as events:
+                async for _ in events:
+                    pass
+
+    async def when_loaded():
+        for _ in range(900):
+            if manager.state in ("ready", "external", "failed"):
+                break
+            await asyncio.sleep(1)
+        if manager.state == "ready":
+            await asyncio.sleep(1)
+            await read_early()
+
+    app.state.read_early = read_early
+
+    async def title_inside(conversation_id: str, provider: InferenceProvider, model: str) -> str | None:
+        """Asks at the end of the chat itself. A request of its own would push the chat out of the engine's memory, and the next reply would read everything again."""
+        sent, harness.sent = harness.sent, None
+        if not isinstance(provider, PolyStrataProvider) or not sent or sent[0] != conversation_id or sent[2].model != model:
+            return None
+        _, said, settings, tools = sent
+        provider.pictures = await asyncio.to_thread(images.load, store, [image.id for item in said for image in getattr(item, "images", ())])
+        ask = PromptMessage(role="user", content=(
+            "Name this chat for the sidebar: the topic of my first message in 3 to 7 words. Keep the language that message is written in, do not translate. "
+            "Do not answer it again and do not call a tool. Output only the title."))
+        chosen = settings.model_copy(update={"max_tokens": 160, "temperature": .2} | ({"reasoning_budget_tokens": 24} if settings.reasoning != "instant" else {}))
+        title = ""
+        async with aclosing(provider.stream_with_tools([*said, ask], chosen, tools, allow_calls=True)) as events:
+            async for event in events:
+                if event.type == "answer":
+                    title += event.text or ""
+        title = " ".join(title.split()).strip("`*\"'“”‘’# ").removesuffix(".")
+        return title if 1 <= len(title) <= 72 and len(title.split()) <= 12 else None
+
     async def summarize_title(conversation_id: str, provider: InferenceProvider, model: str = "") -> bool:
         generate_title = getattr(provider, "summarize_title", None)
         source = store.title_source(conversation_id) if generate_title is not None else None
@@ -173,7 +233,9 @@ def create_app(
                     if not available:
                         return False
                     model = available[0].id
-                value = await generate_title(messages, model)
+                value = await title_inside(conversation_id, provider, model)
+                if not value:
+                    value = await generate_title(messages, model)
             if not isinstance(value, str) or not value.strip():
                 return False
             title = " ".join(value.split()).strip("`*\"'“”‘’# ").removesuffix(".")
@@ -188,10 +250,15 @@ def create_app(
     async def run_title(chat):
         return await summarize_title(chat, provider_for(store.provider()))
 
+    pilot = pilot_module.Pilot(store, harness, provider_for)
+    speech.names = pilot.apps.spoken
+    app.state.pilot = pilot
+    pilot_module.routes(app, pilot, queue)
     artifacts.routes(app,store)
     knowledge.routes(app, store, storable)
     lab.routes(app, workspace, provider_for, queue)
-    tasks.routes(app, store, queue)
+    if tasks.enabled():
+        tasks.routes(app, store, queue)
     transfer.routes(app, store, editable)
     images.routes(app, store)
     files.routes(app, store, speech)
@@ -202,6 +269,10 @@ def create_app(
     @app.get("/api/work")
     async def work():
         return queue.list_recent()
+
+    @app.get("/api/profile/days")
+    def usage_days() -> list[UsageDay]:
+        return store.daily_usage()
 
     @app.get("/api/profile/usage")
     def profile_usage() -> list[UsageWindow]:
@@ -245,6 +316,27 @@ def create_app(
         if manager:
             await manager.start(store)
         return config
+
+    @app.get("/api/provider/find")
+    async def find_servers() -> list[FoundServer]:
+        """Model servers that run on this PC at their usual address. Nothing outside this PC is asked."""
+        async def look(name: str, port: int) -> FoundServer | None:
+            address = f"http://127.0.0.1:{port}/v1"
+            with suppress(AppError, httpx.HTTPError, ValueError, OSError):
+                # Windows takes two seconds to say that nobody listens.
+                async with asyncio.timeout(.6):
+                    _, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.close()
+                async with asyncio.timeout(6):
+                    health = {}
+                    with suppress(AppError):
+                        health = await LlamaProvider(app.state.inference, ProviderConfig(kind="openai", base_url=address))._tell("GET", "/health")
+                    kind = "polystrata" if health.get("service") == "strata" else "openai"
+                    models = await make_provider(app.state.inference, ProviderConfig(kind=kind, base_url=address)).list_models()
+                    return FoundServer(name="PolyStrata" if kind == "polystrata" else name, kind=kind, base_url=address, models=len(models),
+                                       tools=sum(model.capabilities.native_tools for model in models))
+            return None
+        return [found for found in await asyncio.gather(*(look(name, port) for name, port in SERVERS)) if found]
 
     @app.get("/api/provider/status")
     async def provider_status() -> ProviderStatus:

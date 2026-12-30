@@ -174,3 +174,68 @@ def test_real_recogniser_reads_a_recording(tmp_path, monkeypatch):
     value = asyncio.run(go())
     print(json.dumps(value))
     assert value["phrases"] and value["text"]
+
+
+def test_a_clipped_stop_is_still_a_stop():
+    """The detector starts late. The sound before it belongs to a spoken order."""
+    import array
+    from backend.speech_worker import Phrases, RATE
+
+    class Recogniser:
+        api, asked = None, []
+
+        def detector(self, orders):
+            assert orders
+
+        def text(self, sound, terms):
+            self.asked.append((len(sound), tuple(terms)))
+            return self.says(terms)
+    r = Recogniser()
+    p = Phrases(r, ["Qwen"], orders=True)
+    p.past, p.gone = array.array("f", bytes(4 * 5 * RATE)), 2 * RATE
+    r.says = lambda terms: "Stop." if "stop" in terms else "Job."
+    assert p.order(4 * RATE, RATE // 3) == "Stop."
+    assert r.asked[0][0] == RATE // 3 + int(.35 * RATE)
+    r.says = lambda terms: "Yes."
+    assert p.order(4 * RATE, RATE // 3) == "Yes."
+    # A whole sentence is read once, and sound that is gone is no reason to fail.
+    r.asked.clear()
+    assert p.order(4 * RATE, 2 * RATE) == "Yes." and len(r.asked) == 1
+    assert p.order(0, RATE) is None
+
+
+def test_a_real_microphone_comes_before_a_webcam():
+    from backend.speech_worker import best
+    names = ["Microphone (USB 2.0 Camera)", "CABLE Output (VB-Audio Virtual ", "Microphone (fifine Microphone)", "Headset"]
+    assert best(names, "", names[0]) == names[2] and best(names, "gone", names[0]) == names[2]
+    assert best(names, "Headset", names[0]) == "Headset" and best(names, "", "Headset") == "Headset"
+    assert best(names, names[0], "Headset") == names[0]
+    assert best(names[:2], "", names[0]) == names[0] and best(names, "", "") == names[2]
+
+
+def test_an_order_with_a_pause_stays_one_order(monkeypatch):
+    import array
+    from backend import speech_worker as w
+    said = []
+    monkeypatch.setattr(w, "emit", lambda kind, **fields: said.append((kind, fields["text"])))
+
+    class Recogniser:
+        api = None
+
+        def detector(self, orders):
+            return 1
+
+        def text(self, sound, terms):
+            return "Open Brave and look for cards." if len(sound) > 3 * w.RATE else "Open Brave and"
+    p = w.Phrases(Recogniser(), [], orders=True)
+    p.past = array.array("f", bytes(4 * 20 * w.RATE))
+    p.gather("Open Brave and", 1 * w.RATE, 1 * w.RATE)
+    p.gather("Look for cards.", 3 * w.RATE, 2 * w.RATE)
+    assert said == [("partial", "Open Brave and"), ("partial", "Open Brave and look for cards.")]
+    p.deliver()
+    assert said[-1] == ("phrase", "Open Brave and look for cards.") and not p.said
+    # A stop waits for nothing, not even in the middle of an order.
+    p.gather("Write to", 6 * w.RATE, w.RATE)
+    p.gather("Stop.", 8 * w.RATE, w.RATE)
+    assert said[-1] == ("phrase", "Stop.") and not p.said
+    assert w.DANGLING.search("Open Brave and.") and w.DANGLING.search("No, wait.") and not w.DANGLING.search("Open the first result.")

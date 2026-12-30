@@ -18,7 +18,7 @@ from .contracts import (
     AnswerCheck, AppError, ContextReport, Generate, GenerationEvent, InferenceRound, Message, Metric, Metrics, Model,
     PolicyReport, ProgressNote, PromptMessage, ProviderConfig, Settings, VerificationReport,
 )
-from .providers import InferenceProvider, ProviderEvent
+from .providers import InferenceProvider, ProviderEvent, sized
 from .images import load as load_images
 from .optimization import OPTIMIZATION_REVISION, classify, optimize
 from . import documents as documents_module, memory
@@ -147,6 +147,7 @@ async def prepare(
     if settings.reasoning_budget_tokens is not None and not model.capabilities.reasoning_budget:
         raise AppError("This model does not declare support for a native thinking budget.", 422)
 
+    model = await sized(provider, model, settings)
     settings = settings.sized_for(settings.context_window or model.context)
     if any(message.images for message in history) and not model.capabilities.images:
         if history[-1].images:
@@ -162,7 +163,7 @@ async def prepare(
     selection = await select_tools(
         current, optimization.route or classify(current.strip(), is_followup=len(users) > 1).route,
         settings, explicit_tools,
-        model.capabilities.native_tools and model.capabilities.reasoning_budget and tuned.max_tokens >= 128,
+        model.capabilities.native_tools and (model.capabilities.reasoning_budget or not model.capabilities.tool_transport) and tuned.max_tokens >= 128,
         registry=registry, independent_tests=bool(trusted_tests and settings.auto_verify),
         previous=users[-2] if len(users) > 1 else "", allow_answer_check=not continuation,
         basics=tuned.max_tokens >= 2048 and (settings.context_window or model.context or 0) >= 8192,
@@ -356,6 +357,8 @@ class Harness:
         self.allowed: dict[str, set] = {}
         # Maintenance that only names a chat.
         self.naming = False
+        # What the model was sent last and what it answered: (chat, messages, settings, tools). It still has all of this in memory.
+        self.sent: tuple | None = None
 
     @property
     def busy(self):
@@ -743,11 +746,13 @@ class Harness:
         async def plain():
             """A request without tools. A dropped connection or circular thinking gets one fresh start."""
             try:
+                context.state["sent"] = (list(plan.messages), plan.settings, ())
                 terminal, _, answer = await run_round(provider.stream(plan.messages, plan.settings), plan.settings)
             except AppError as error:
                 if not getattr(error, "transient", False) or not getattr(error, "unseen", False):
                     raise
                 await asyncio.sleep(RETRY_SECONDS)
+                context.state["sent"] = (list(plan.messages), plan.settings, ())
                 terminal, _, answer = await run_round(provider.stream(plan.messages, plan.settings), plan.settings)
             spent = terminal.finish_reason == "length" and not answer.strip() and plan.settings.output == "auto"
             if (terminal.finish_reason == "stalled" or spent) and plan.can_use_instant:
@@ -1007,6 +1012,9 @@ class Harness:
                     value=round(elapsed + message.metrics["preparation_ms"].value, 1), source="app",
                 )
                 self.store.save_message(job.conversation_id, message)
+                sent = context.state.get("sent")
+                self.sent = (job.conversation_id, [*sent[0], PromptMessage(role="assistant", content=message.content)], sent[1], sent[2]) if (
+                    sent and message.status == "complete" and message.content.strip()) else None
             except Exception as error:
                 log.error(json.dumps({"event": "generation_persistence_error", "generation_id": message.id,
                                       "error_type": type(error).__name__}))

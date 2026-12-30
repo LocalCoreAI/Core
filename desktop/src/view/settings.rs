@@ -26,7 +26,7 @@ const CHEVRON: &str = "\u{e76c}";
 const CHECK: &str = "\u{e73e}";
 
 /// Name, icon, introduction and search words for each section.
-const SECTIONS: [(&str, &str, &str, &str); 10] = [
+const SECTIONS: [(&str, &str, &str, &str); 12] = [
     (
         "Appearance",
         "\u{e790}",
@@ -34,10 +34,16 @@ const SECTIONS: [(&str, &str, &str, &str); 10] = [
         "general theme light dark system gpu renderer motion",
     ),
     (
-        "Profile",
+        "Personal",
         "\u{e77b}",
-        "Your name, how Core talks to you, and what you have used.",
-        "personalization core personality assistant name date time tone system prompt custom instructions display name neutral greeting verbosity length",
+        "What Core calls you and how it talks. Kept on this PC, no account.",
+        "profile personalization core personality assistant name date time tone system prompt custom instructions display name neutral greeting verbosity length",
+    ),
+    (
+        "Usage",
+        "\u{e9d9}",
+        "Tokens your model has read and written, counted from the chats on this PC.",
+        "tokens statistics history days replies input output profile",
     ),
     (
         "Models",
@@ -64,16 +70,22 @@ const SECTIONS: [(&str, &str, &str, &str); 10] = [
         "offline connected network backup export import security data telemetry sharing",
     ),
     (
+        "Archived chats",
+        "\u{e7b8}",
+        "Chats you put away. Open them, bring them back or delete them.",
+        "archive restore unarchive delete remove old chats",
+    ),
+    (
         "Voice",
         "\u{e720}",
         "Dictation that stays on this PC.",
         "dictation microphone audio speech recognizer vocabulary transcription words",
     ),
     (
-        "Benchmarks",
-        "\u{e9d9}",
+        "Performance lab",
+        "\u{e9f5}",
         "Measure your setup.",
-        "performance lab tests measurements",
+        "benchmarks tests measurements speed",
     ),
     (
         "Advanced",
@@ -371,8 +383,8 @@ pub fn page(app: &CoreApp, skin: Skin) -> El<'_> {
     let kit = Kit {
         skin,
         still: app.reduced(),
-        big: app.width >= 1640. && !app.profile_page,
-        roomy: app.width >= 940. || (app.profile_page && app.width >= 720.),
+        big: app.width >= 1640.,
+        roomy: app.width >= 940.,
         live: app.settings_editable(),
         steady: app.settings_editable() || app.saving,
     };
@@ -401,16 +413,9 @@ pub fn page(app: &CoreApp, skin: Skin) -> El<'_> {
         };
     } else {
         let intro = SECTIONS.iter().find(|s| s.0 == section).map_or("", |s| s.2);
-        let title = if !app.profile_page {
-            section
-        } else if app.name().is_empty() {
-            "Local profile"
-        } else {
-            app.name()
-        };
         body = body.push(
             column![
-                text(title)
+                text(section)
                     .size(if split { 32 } else { 26 })
                     .font(semibold()),
                 text(intro)
@@ -477,11 +482,7 @@ pub fn page(app: &CoreApp, skin: Skin) -> El<'_> {
             Some(Message::ToggleInspector),
             skin
         ),
-        text(if app.profile_page {
-            "My profile"
-        } else {
-            "Settings"
-        })
+        text("Settings")
         .font(semibold())
         .size(20),
         // The slot is always here, so a saved note never moves the page.
@@ -493,21 +494,6 @@ pub fn page(app: &CoreApp, skin: Skin) -> El<'_> {
             kit.still,
         ))
         .center_x(Fill),
-        kit.button(
-            if app.profile_page {
-                "Settings"
-            } else if wide {
-                "Last reply details"
-            } else {
-                "Last reply"
-            },
-            Some(if app.profile_page {
-                Message::OpenSettings
-            } else {
-                Message::InspectorSettings(false)
-            }),
-            Tone::Bare,
-        ),
         kit.button("Done", Some(Message::ToggleInspector), Tone::Soft)
     ]
     .spacing(12)
@@ -525,9 +511,7 @@ pub fn page(app: &CoreApp, skin: Skin) -> El<'_> {
     ))
     .height(Fill)
     .width(Fill);
-    let main: El<'_> = if app.profile_page {
-        page.into()
-    } else if wide {
+    let main: El<'_> = if wide {
         row![
             column![find, scrollable(container(rail).padding(4)).height(Fill)]
                 .spacing(12)
@@ -568,7 +552,7 @@ pub fn page(app: &CoreApp, skin: Skin) -> El<'_> {
             main
         ]
         .spacing(18)
-        .max_width(if app.profile_page { 780. } else { 2400. })
+        .max_width(2400.)
         .height(Fill),
     )
     .center_x(Fill)
@@ -594,9 +578,11 @@ fn content<'a>(app: &'a CoreApp, kit: &Kit, section: &str, search: &str) -> Vec<
         "Projects & memory" => {
             return remembered(app, kit);
         }
-        "Benchmarks" => {
+        "Archived chats" => return archive(app, kit),
+        "Usage" => return usage(app, kit),
+        "Performance lab" => {
             return vec![kit.card([kit.door(
-                "Performance lab",
+                "Open the lab",
                 "Compare direct requests, agent work and context retrieval using temporary chats.",
                 kit.live.then_some(Message::Lab("open")),
             )])];
@@ -607,7 +593,7 @@ fn content<'a>(app: &'a CoreApp, kit: &Kit, section: &str, search: &str) -> Vec<
         return vec![kit.card([padded(kit.working("Connecting to Core…"))])];
     };
     match section {
-        "Profile" => profile(app, kit, settings),
+        "Personal" => personal(app, kit, settings),
         "Models" => models(app, kit, settings),
         "Agents & tools" => agents(app, kit, settings),
         "Advanced" => advanced(app, kit, settings, search),
@@ -705,7 +691,7 @@ fn appearance<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
     ]
 }
 
-fn profile<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
+fn usage<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
     const RANGES: [Option<u32>; 4] = [Some(1), Some(7), Some(30), None];
     let skin = kit.skin;
     let ranges = Choice::track(
@@ -718,41 +704,181 @@ fn profile<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a
         kit.still,
     )
     .on_pick(true, |i| Message::UsageDays(RANGES[i]));
-    let usage: El<'_> = match &app.usage {
-        Some(Ok(rows)) => match rows.iter().find(|r| r.days == app.usage_days) {
-            Some(r) => {
-                let (caption, total) = match (r.input_tokens, r.output_tokens) {
-                    (Some(a), Some(b)) => ("Tokens used", compact_tokens(a.saturating_add(b))),
-                    (Some(n), None) => ("Input tokens only", compact_tokens(n)),
-                    (None, Some(n)) => ("Output tokens only", compact_tokens(n)),
-                    (None, None) => ("Tokens used", "No counts available".into()),
-                };
-                let size = if r.input_tokens.is_none() && r.output_tokens.is_none() {
-                    20
-                } else {
-                    36
-                };
-                column![
-                    subtitle(caption, skin),
-                    text(total).size(size).font(semibold()),
-                    text(format!(
-                        "{} of {} saved replies have both counts. Includes available counts across chats, projects and archives. Excludes deleted or replaced replies, tasks and lab runs.",
-                        r.measured, r.replies
-                    ))
-                    .size(13)
-                    .color(skin.muted)
-                ]
-                .spacing(5)
-                .into()
-            }
-            None => subtitle("No usage for this period. Choose another time range.", skin).into(),
-        },
-        Some(Err(e)) => text(format!("Usage unavailable · {e}"))
-            .size(14)
-            .color(skin.bad)
-            .into(),
-        None => kit.working("Loading profile usage…"),
+    let tile = |name: &'static str, value: String| {
+        container(column![text(value).size(26).font(semibold()), text(name).size(13).color(skin.muted)].spacing(3)).width(Fill)
     };
+    let count = |n: Option<u64>| n.map_or_else(|| "–".to_owned(), compact_tokens);
+    let mut note = None;
+    let body: El<'_> = match &app.usage {
+        Some(Ok(rows)) => match rows.iter().find(|r| r.days == app.usage_days).filter(|r| r.replies > 0) {
+            Some(r) => {
+                let total = r.input_tokens.zip(r.output_tokens).map(|(a, b)| a.saturating_add(b)).or(r.input_tokens).or(r.output_tokens);
+                note = (r.measured < r.replies).then(|| {
+                    text(format!("{} of {} replies have counts. The others are not in these numbers.", r.measured, r.replies))
+                        .size(13)
+                        .color(skin.muted)
+                });
+                let first = row![tile("Tokens", count(total)), tile("Replies", r.replies.to_string())].spacing(14);
+                let second = row![tile("Read by the model", count(r.input_tokens)), tile("Written by the model", count(r.output_tokens))].spacing(14);
+                if kit.roomy {
+                    row![first, second].spacing(14).into()
+                } else {
+                    column![first, second].spacing(16).into()
+                }
+            }
+            None => subtitle("Nothing in this period yet.", skin).into(),
+        },
+        Some(Err(e)) => text(format!("Usage unavailable · {e}")).size(14).color(skin.bad).into(),
+        None => kit.working("Counting…"),
+    };
+    let refresh = hint(
+        Press::new(icon("\u{e72c}", 14.), Some(Message::Section("Usage")), Tone::Bare, skin, kit.still).padding(10., 10.),
+        "Count again",
+    );
+    let totals = padded(
+        column![
+            row![container(ranges).width(Fill), refresh].spacing(8).align_y(Alignment::Center),
+            Reveal::new(format!("{:?}{}", app.usage_days, app.usage.is_some()), container(body).width(Fill), 6., skin.surface, kit.still),
+            note
+        ]
+        .spacing(18),
+    );
+    let mut page = vec![kit.card([totals])];
+    if app.daily.len() > 1 {
+        page.push(kit.group("Last 30 days", [padded(days(app, kit))]));
+    }
+    page.push(
+        subtitle("Counted from saved chats, projects and the archive. Deleted chats no longer count. Nothing here leaves this PC.", skin).into(),
+    );
+    page
+}
+
+/// A bar for each day. Tokens the model wrote sit on top of the ones it read.
+fn days<'a>(app: &'a CoreApp, kit: &Kit) -> El<'a> {
+    const TALL: f32 = 110.;
+    let skin = kit.skin;
+    let most = app.daily.iter().map(|d| d.input + d.output).max().unwrap_or(1).max(1) as f32;
+    let bars = crate::day::last_days(30).into_iter().map(|date| {
+        let day = app.daily.iter().find(|d| d.day == date);
+        let part = |n: u64| if n == 0 { 0. } else { (n as f32 / most * TALL).max(2.) };
+        let block = |height: f32, tint: iced::Color| container(Space::new().height(height)).width(Fill).style(move |_| flat(tint, 2.));
+        let (read, wrote) = day.map_or((0, 0), |d| (d.input, d.output));
+        let bar = column![
+            Space::new().height(Fill),
+            (wrote > 0).then(|| block(part(wrote), skin.accent)),
+            block(if read > 0 { part(read) } else { 2. }, if read > 0 { skin.muted.scale_alpha(0.55) } else { skin.line })
+        ]
+        .spacing(1)
+        .height(TALL + 6.);
+        let label = match day {
+            Some(d) => format!("{}  ·  {} read, {} written, {} {}", date, compact_tokens(d.input), compact_tokens(d.output), d.replies, if d.replies == 1 { "reply" } else { "replies" }),
+            None => format!("{date}  ·  nothing"),
+        };
+        iced::widget::tooltip(bar, text(label).size(13).color(iced::Color::WHITE), iced::widget::tooltip::Position::Top)
+            .padding(7)
+            .snap_within_viewport(true)
+            .style(|_| flat(iced::Color::BLACK, 7.))
+            .into()
+    });
+    let key = |tint: iced::Color, label: &'static str| {
+        row![container(Space::new().width(9).height(9)).style(move |_| flat(tint, 2.)), text(label).size(13).color(skin.muted)]
+            .spacing(7)
+            .align_y(Alignment::Center)
+    };
+    column![
+        row(bars).spacing(if kit.roomy { 5 } else { 2 }),
+        row![key(skin.muted.scale_alpha(0.55), "Read"), key(skin.accent, "Written"), Space::new().width(Fill), text("Today").size(13).color(skin.muted)]
+            .spacing(18)
+            .align_y(Alignment::Center)
+    ]
+    .spacing(12)
+    .into()
+}
+
+fn archive<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    use crate::app::Forget;
+    let skin = kit.skin;
+    let words = app.archive_query.trim().to_lowercase();
+    let all = app.conversations.iter().filter(|c| c.archived);
+    let total = all.clone().count();
+    if total == 0 {
+        return vec![kit.card([padded(subtitle("Nothing in the archive. Put a chat away with Archive in its ⋯ menu.", skin))])];
+    }
+    let today = crate::day::today();
+    let found: Vec<_> = all.filter(|c| c.title.to_lowercase().contains(&words)).collect();
+    let live = |message: Message| kit.live.then_some(message);
+    let sure = |label: String, help: &'static str| {
+        padded(
+            row![
+                kit.words("Delete for good?", format!("{label} {help}")),
+                kit.button("Keep", Some(Message::Forget(None)), Tone::Soft),
+                kit.button("Delete", live(Message::ForgetNow), Tone::Strong)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+    };
+    let shown = 100;
+    let rows = found.iter().take(shown).map(|chat| {
+        if app.forgetting == Some(Forget::One(chat.id)) {
+            return sure(format!("“{}”", ellipsize(&chat.title, 40)), "and its messages cannot be brought back.");
+        }
+        let place = match (&chat.folder, chat.project_id.and_then(|id| app.projects.iter().find(|p| p.id == id))) {
+            (Some(folder), _) => format!("Core  ·  {}", super::core::folder_name(folder)),
+            (None, Some(project)) => format!("Thread  ·  {}", project.name),
+            _ => "Thread".to_owned(),
+        };
+        let when = crate::day::heading(&chat.updated_at, today).map_or(String::new(), |day| format!("  ·  {day}"));
+        let open = Press::new(
+            kit.words(&chat.title, format!("{place}{when}")),
+            app.can_browse().then_some(Message::Open(chat.id)),
+            Tone::Bare,
+            skin,
+            kit.still,
+        )
+        .padding(9., 10.)
+        .radius(11.)
+        .width(Fill);
+        let small = |code: &'static str, label: &'static str, message: Option<Message>| {
+            hint(Press::new(icon(code, 15.), message, Tone::Bare, skin, kit.still).padding(10., 10.), label)
+        };
+        container(
+            row![
+                open,
+                small("\u{e7a7}", "Bring back", live(Message::Archive(chat.id, false))),
+                small("\u{e74d}", "Delete…", live(Message::Forget(Some(Forget::One(chat.id)))))
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 8])
+        .into()
+    });
+    let list: El<'_> = if found.is_empty() {
+        kit.card([padded(subtitle("No archived chat has this in its title.", skin))])
+    } else {
+        kit.card(rows)
+    };
+    let head: El<'_> = if app.forgetting == Some(Forget::All) {
+        kit.card([sure(
+            if total == 1 { "The archived chat".to_owned() } else { format!("All {total} archived chats") },
+            "and their messages cannot be brought back.",
+        )])
+    } else {
+        row![
+            input(skin, "Find by title", &app.archive_query).on_input(Message::ArchiveQuery).size(14).padding([9, 12]).width(Fill),
+            kit.button("Delete all…", live(Message::Forget(Some(Forget::All))), Tone::Soft)
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    let more = (found.len() > shown).then(|| subtitle(format!("The newest {shown} of {} are shown. Use the search to find others.", found.len()), skin).into());
+    [head, list].into_iter().chain(more).collect()
+}
+
+fn personal<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
+    let skin = kit.skin;
     let name = row![
         input(skin, "Display name", app.name())
             .on_input(Message::ProfileName)
@@ -819,42 +945,9 @@ fn profile<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a
     }
     vec![
         kit.group(
-            "Usage",
+            "You",
             [
-                padded(
-                    column![
-                        row![
-                            container(ranges).width(Fill),
-                            hint(
-                                Press::new(
-                                    icon("\u{e72c}", 14.),
-                                    Some(Message::Section("Profile")),
-                                    Tone::Bare,
-                                    skin,
-                                    kit.still
-                                )
-                                .padding(10., 10.),
-                                "Refresh usage"
-                            )
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                        Reveal::new(
-                            format!("{:?}{}", app.usage_days, app.usage.is_some()),
-                            container(usage).width(Fill),
-                            6.,
-                            skin.surface,
-                            kit.still
-                        )
-                    ]
-                    .spacing(18),
-                ),
-            ],
-        ),
-        kit.group(
-            "Personalization",
-            [
-                kit.wide("Name", "Shown in greetings. With the system prompt on, the model knows it too.", name),
+                kit.wide("Your name", "Shown in greetings. With the system prompt on, the model knows it too.", name),
                 kit.switch(
                     "Neutral greeting",
                     "Leave your name and the time of day out of the greeting.",
@@ -1502,7 +1595,7 @@ fn voice<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
                 if settings.devices.is_empty() {
                     "Windows found no microphone."
                 } else {
-                    "If the chosen one is not connected, Core uses the Windows default."
+                    "Automatic takes the Windows default, but a real microphone before a webcam."
                 },
                 pick_list(devices, Some(chosen), |name| {
                     Message::Dictation(Dictation::Device(name))
@@ -1761,16 +1854,19 @@ fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
     if let State::Ready(offer) | State::Downloading(offer) = &app.update
         && !offer.notes.trim().is_empty()
     {
-        // Plain text: notes come from the network and need no links or images here.
-        let notes = offer.notes.replace("**", "").replace('`', "");
         updates.push(padded(
             column![
                 text(format!("What’s new in {}", offer.version))
                     .size(15)
                     .font(semibold()),
-                text(ellipsize(notes.trim(), 1500).to_string())
-                    .size(14)
-                    .color(skin.muted)
+                app.release.as_ref().map(|notes| {
+                    // Pictures in the notes stay alt text, and links ask the browser. Nothing is loaded here.
+                    let mut style = super::answer::settings(14., app.theme(), skin);
+                    style.h1_size = 19.into();
+                    style.h2_size = 17.into();
+                    style.h3_size = 15.into();
+                    iced::widget::markdown::view_with(notes.items(), style, &super::answer::Reader(skin))
+                })
             ]
             .spacing(8),
         ));

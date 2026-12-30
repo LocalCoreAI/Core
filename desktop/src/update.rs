@@ -132,7 +132,7 @@ impl Offer {
     pub fn sample() -> Self {
         Self {
             version: Version::parse("0.1.0-alpha.9").unwrap(),
-            notes: "Example notes.\n\n- **Faster** search\n- A fix".into(),
+            notes: "# Core Alpha 9\n\nA calmer window.\n\n## What changed\n\n- **Sidebar:** only the chats scroll\n- **Menus:** File, Edit, View and Help\n\n## Fixed\n\n- `Maximize` lights up under the mouse. See the [notes](https://example.com)".into(),
             url: String::new(),
             sha256: String::new(),
             size: 1,

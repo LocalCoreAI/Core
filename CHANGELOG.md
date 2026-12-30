@@ -1,5 +1,57 @@
 # Release notes
 
+## 0.1.0-alpha.9 · December 30, 2026
+
+### Added
+
+**Pilot (beta): the model can use this PC with the mouse and keyboard.** It is a work in progress and makes mistakes, so watch it while it works.
+
+- **Island:** the Pilot button or Ctrl+3 turns Core into a small island at the top of the screen. Type a task, or press the microphone and talk.
+- **Change your mind:** add or correct something while it works, by voice or by typing. Esc or "stop" ends it.
+- **Voice:** Pilot starts to think at your first pause and can take harmless steps, such as opening a tab, before the sentence is over. It knows the names of the apps in your Start menu.
+- **Reading the screen:** it reads the real buttons, fields and switches of web pages, Discord and Windows apps, and can read whole pages at once. It takes a picture only when it needs one.
+- **Mouse and typing:** it clicks, drags, scrolls to what it needs, sets sliders, changes single words in longer texts and checks what it typed where the app allows it.
+- **Several steps in one go:** each one is checked before the next. The idea is from [openSkydive](https://github.com/ThinkFlowLab/openSkydive).
+- **Short flashes:** it notices places that light up for a moment, which memory games need.
+- **Checks:** it compares the place with your task before it sends, looks again at similar buttons, and quotes what is on the screen before it says it is done.
+- **Permission:** your request counts as permission. Pilot asks with a button before steps such as deleting, buying or uninstalling, and before sending something you never spoke of. The check knows English words only.
+- **Off limits:** password fields, saved passwords, password managers, command lines and system tools. Asked to sign in, it leaves that to you.
+- **Fast starts:** it reads the instructions and the window ahead. After a task it shortens what it remembers, so later tasks start as fast as the first.
+- **Pictures on the graphics card:** with a Radeon RX 9000 card and PolyStrata's ROCm engine, a picture is read in 0.1 to 0.2 seconds. This keeps about 1.3 GB of VRAM. Other cards read on the processor.
+- **Log:** `pilot.log` in the profile lists the steps and how long they took. It has your words only if you turn on "Log: with words".
+- **Models:** Qwen 4 with PolyStrata is recommended. Other models behind an OpenAI-compatible endpoint work if they can call tools, but are less tested.
+
+Known limits: Pilot was tested on one PC. In the last long test it got 31 of 34 practice tasks right. It is slower while a game uses the graphics card.
+
+**Core now works with Ollama, LM Studio and llama.cpp, not only with PolyStrata.**
+
+- **Finds your model:** without a connected model, the start page lists the model programs that run on this PC, each with a Connect button. If none runs, it says what to do.
+- **Tools and the Core space:** models that can use tools now get web search, the calculator and Python in Thread, and can work in the Core space. Before, they could only chat. Models that can see images get them.
+- **Ollama:** the first message no longer fails because Ollama does not name its context size. Core asks for it after the model has loaded. Models that think can also answer without thinking.
+- **Starts on a fresh Windows:** Core no longer needs the Microsoft Visual C++ package. Earlier versions could fail with "VCRUNTIME140.dll was not found".
+- **Clearer messages** when a server is off, the context is too small or a model cannot use tools.
+- **Setup guide** with steps for each program and a table of what works where.
+
+Ollama and llama.cpp were each tested with one small model on the processor. LM Studio has not been tested with the real program yet.
+
+### Improved
+
+- **Dictation:** Core listened through the Windows default, which is often a webcam. A real microphone now comes first, and the island shows and changes which one listens. A microphone that sends nothing is reported.
+- **One model at a time:** when another Core or PolyStrata still has the model loaded, Core waits for it. Before, a second copy ran without VRAM, several times slower, and filled the system RAM.
+- **Changing chats is much faster:** the engine now keeps several chats, Core and Pilot in RAM at once. Going back to one, or opening a new chat, starts after about 0.3 seconds instead of 2 to 4 with Qwen 4. This takes up to about 1.4 GB of RAM, and the engine keeps less when little is free. Nothing is written to a file.
+- **The second message of a chat starts sooner:** naming the chat in the sidebar no longer makes the engine read the chat again, and the name stays in the language you write in.
+- **Sidebar:** a full-width Thread and Core switch and New chat stay at the top. Only the chats scroll. Dates, folders and pinned chats have clear headings, and the project list is easier to read. Search, Commands, Workspace and Archived chats are no longer buttons there.
+- **Title bar:** a sidebar button, Back, Forward and the menus File, Edit, View and Help. The maximize button lights up under the mouse, and Close turns red.
+- **Message box:** a ring shows how full the context is and turns red before it is full. Click it for the numbers and the limit. The project, the thinking level and Core's permissions open from the box itself. The options sheet with its four tabs is gone.
+- **Start page:** a different greeting each time, from more than 250. The Core mark can be hovered, pulled and clicked. The starter buttons and the extra text are gone.
+- **Settings:** Personal and Usage replace the profile page. Usage shows tokens and replies for each period and a bar for each of the last 30 days. Archived chats can be searched, opened, brought back and deleted there.
+- **Reply details**, such as decode and prefill speed, open from the ⋯ menu of a chat. Values that were not measured are left out.
+- Release notes in About show headings, lists and bold text.
+
+### Removed
+
+- Local tasks. Saved tasks stay in the database and do not run.
+
 ## 0.1.0-alpha.8 · December 29, 2026
 
 ### Improved

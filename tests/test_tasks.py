@@ -11,6 +11,37 @@ from backend.providers import ProviderEvent
 from test_workbench import Fake
 
 
+@pytest.fixture(autouse=True)
+def tasks_on(monkeypatch):
+    monkeypatch.setenv("CORE_LOCAL_TASKS", "1")
+
+
+def test_switched_off_tasks_stay_untouched(tmp_path, monkeypatch):
+    path = tmp_path/"off.db"
+    with TestClient(create_app(path, factory=lambda *_: Fake()), base_url="http://localhost") as client:
+        client.post("/api/tasks", json={"operation":"create","minutes":60,"prompt":"later"}).raise_for_status()
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE task_text SET due=?", (time.time()-5,))
+    monkeypatch.delenv("CORE_LOCAL_TASKS")
+
+    class Titled(Fake):
+        async def summarize_title(self, *_, **__):
+            return "A greeting"
+
+    with TestClient(create_app(path, factory=lambda *_: Titled()), base_url="http://localhost") as client:
+        assert client.get("/api/tasks").status_code == 404
+        # Titles still use the queue, and the saved task neither runs nor changes.
+        chat = client.post("/api/conversations").json()["id"]
+        client.post(f"/api/conversations/{chat}/generate", json={"content":"Hello there"})
+        for _ in range(150):
+            with sqlite3.connect(path) as db:
+                rows = dict(db.execute("SELECT kind,state FROM work").fetchall())
+            if rows.get("title") not in (None, "queued", "running"):
+                break
+            time.sleep(.04)
+        assert rows["task"] == "queued" and rows.get("title") not in (None, "queued", "running"), rows
+
+
 def wait_state(client, states):
     for _ in range(150):
         row=client.get("/api/tasks").json()[0]
@@ -72,3 +103,22 @@ def test_sources_and_scheduling_live(tmp_path):
         messages=c.get(thread).json()["messages"]
         assert "ALPHA-679" not in messages[0]["content"] and "ALPHA-679" in messages[-1]["content"]
         assert any("card.txt" in note for note in messages[-1]["context"]["budget_notes"])
+
+
+def test_usage_by_day(tmp_path):
+    import json
+    path = tmp_path/"days.db"
+    with TestClient(create_app(path, factory=lambda *_: Fake()), base_url="http://localhost") as client:
+        chat = client.post("/api/conversations").json()["id"]
+        for text in ("One", "Two", "Three"):
+            client.post(f"/api/conversations/{chat}/generate", json={"content":text})
+        with sqlite3.connect(path) as db:
+            rows = db.execute("SELECT rowid,document FROM messages WHERE role='assistant' ORDER BY rowid").fetchall()
+            for (key, document), (days, source) in zip(rows, ((0, "backend"), (0, "estimate"), (45, "backend"))):
+                data = json.loads(document)
+                data["metrics"] = {name: {"value": value, "source": source} for name, value in (("input_tokens", 100), ("output_tokens", 7))}
+                data["created_at"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - days*86400))
+                db.execute("UPDATE messages SET document=? WHERE rowid=?", (json.dumps(data), key))
+        found = client.get("/api/profile/days").json()
+    # An estimate counts as a reply but not as tokens. The old one is outside the 30 days.
+    assert found == [{"day": time.strftime("%Y-%m-%d"), "input": 100, "output": 7, "replies": 2}]

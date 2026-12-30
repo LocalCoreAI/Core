@@ -8,7 +8,7 @@ from backend.store import Store
 
 
 def test_only_default_endpoint_can_receive_private_key(tmp_path):
-    manager=managed.Manager(tmp_path)
+    manager=managed.Manager(tmp_path,engines=int)
     manager.state="loading"
     with pytest.raises(AppError):
         manager.route(None,ProviderConfig(),None)
@@ -38,7 +38,7 @@ def test_failed_switch_rolls_back_and_crash_retries_once(tmp_path,monkeypatch):
         engine.process=None
 
     async def run():
-        manager=managed.Manager(tmp_path,tmp_path)
+        manager=managed.Manager(tmp_path,tmp_path,int)
         monkeypatch.setattr(managed.Engine,"launch",launch)
         monkeypatch.setattr(managed.Engine,"stop",stop)
         for n in (8192,16384):
@@ -63,7 +63,11 @@ def test_the_engine_starts_from_a_faster_copy():
     def args(tokens, *more):
         return {"args": ["--max-context", str(tokens), "--vram-reserve-mib", "1024", "--kv", "q8_0", *more], "env": {"STRATA_WDDM_MARGIN_MIB": "1024"}, "backend": "hip"}
     slow = args(262144, "--kv-block-cache")
-    assert tuned(slow) == args(262144, "--vram-pool") and tuned(tuned(slow)) == tuned(slow) and "--kv-block-cache" in slow["args"]
+    from backend.engine_profiles import KEEPING
+    assert tuned(slow) == args(262144, *KEEPING, "--vram-pool") and tuned(tuned(slow)) == tuned(slow) and "--kv-block-cache" in slow["args"]
+    # Values someone chose for the memory of chats stay, and nothing of a chat goes to a file.
+    own = args(262144, "--conversation-cache-mib", "0", "--vram-pool")
+    assert tuned(own) == own and not any("dir" in arg or "disk" in arg for arg in KEEPING)
     # Very large sizes, settings made by hand and other profiles stay as they are.
     for profile in (args(409600, "--kv-block-cache"), args(131072, "--kv-block-cache", "1024"), args(131072, "--kv-block-cache", "--kv-block-stage-above", "0"), args(32768, "--kv-whole"), args(65536) | {"backend": "cuda"}, {}, {"args": None}):
         assert tuned(profile) is profile
@@ -72,7 +76,7 @@ def test_the_engine_starts_from_a_faster_copy():
 def test_existing_provider_untouched(tmp_path):
     store=Store(tmp_path/"test.db")
     store.initialize(ProviderConfig(kind="openai"))
-    manager=managed.Manager(tmp_path,tmp_path)
+    manager=managed.Manager(tmp_path,tmp_path,int)
     asyncio.run(manager.start(store))
     assert manager.engine is None and manager.state=="external"
 
@@ -95,7 +99,7 @@ def test_occupied_default_loopback_does_not_claim_server(tmp_path, monkeypatch):
     monkeypatch.delenv("CORE_MANAGED",raising=False)
     store=Store(tmp_path/"test.db")
     store.initialize(ProviderConfig())
-    manager=managed.Manager(tmp_path,tmp_path)
+    manager=managed.Manager(tmp_path,tmp_path,int)
     with socket.socket() as listener:
         try:
             listener.bind(("127.0.0.1",8080))
@@ -113,7 +117,7 @@ def test_occupied_default_loopback_does_not_claim_server(tmp_path, monkeypatch):
 
 
 def test_missing_shard_fails_before_launch(tmp_path):
-    manager=managed.Manager(tmp_path,tmp_path)
+    manager=managed.Manager(tmp_path,tmp_path,int)
     name=config_filename(8192)
     shard=tmp_path/"demo-00001-of-00002.gguf"
     shard.touch()
@@ -176,7 +180,7 @@ def test_new_profiles_start_at_400k_and_fall_back(tmp_path, monkeypatch):
         def connect_ex(self,_): return 1
 
     async def run():
-        manager=managed.Manager(tmp_path,tmp_path)
+        manager=managed.Manager(tmp_path,tmp_path,int)
         with monkeypatch.context() as patch:
             patch.setattr(managed.socket,"socket",Vacant)
             await manager.start(store)
@@ -189,3 +193,23 @@ def test_new_profiles_start_at_400k_and_fall_back(tmp_path, monkeypatch):
     async def ready(manager):
         while manager.state!="ready": await asyncio.sleep(.01)
     asyncio.run(run())
+
+
+def test_a_second_engine_waits_for_the_first(tmp_path, monkeypatch):
+    """Two copies of the model at once leave the second one without VRAM until it is closed."""
+    from types import SimpleNamespace
+    running, seen = [1,1,0], []
+    rest = asyncio.sleep
+    monkeypatch.setattr(managed.asyncio,"sleep",lambda seconds: rest(0))
+    manager=managed.Manager(tmp_path,tmp_path,lambda: running.pop(0))
+    name=config_filename(8192)
+    model=tmp_path/"demo.gguf"
+    model.touch()
+    (tmp_path/name).write_text(json.dumps({"args":["--model",str(model)],"exe":__file__}))
+
+    async def launch():
+        seen.append((list(running),manager.detail))
+        raise RuntimeError
+    manager.engine=SimpleNamespace(profile=tmp_path/name,launch=launch)
+    asyncio.run(manager.watch())
+    assert seen==[([],"Loading local model… Your chats are available.")]

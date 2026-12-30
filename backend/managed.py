@@ -15,6 +15,32 @@ from . import vision
 from .engine_profiles import tuned
 
 
+def engines() -> int:
+    """How many PolyStrata engines run on this PC. A second one would find no VRAM and crawl in system RAM until it is closed."""
+    if os.name != "nt":
+        return 0
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class Entry(c.Structure):
+        _fields_ = [("size",w.DWORD),("usage",w.DWORD),("pid",w.DWORD),("heap",c.c_size_t),("module",w.DWORD),("threads",w.DWORD),
+                    ("parent",w.DWORD),("priority",w.LONG),("flags",w.DWORD),("name",w.WCHAR*260)]
+    kernel = c.WinDLL("kernel32")
+    kernel.CreateToolhelp32Snapshot.restype = c.c_void_p
+    shot = kernel.CreateToolhelp32Snapshot(2,0)
+    if shot in (None,c.c_void_p(-1).value):
+        return 0
+    entry, count = Entry(size=c.sizeof(Entry)), 0
+    try:
+        more = kernel.Process32FirstW(c.c_void_p(shot),c.byref(entry))
+        while more:
+            count += entry.name.lower()=="strata-poly.exe"
+            more = kernel.Process32NextW(c.c_void_p(shot),c.byref(entry))
+    finally:
+        kernel.CloseHandle(c.c_void_p(shot))
+    return count
+
+
 class Engine:
     def __init__(self, terminal, profile, folder, python=sys.executable):
         self.terminal = Path(terminal).resolve()
@@ -65,7 +91,10 @@ class Engine:
         env = {k:v for k,v in os.environ.items() if k.upper() in {
             "SYSTEMROOT","WINDIR","LOCALAPPDATA","APPDATA","USERPROFILE","TEMP","TMP","PROGRAMDATA",
             "PROGRAMFILES","PROGRAMFILES(X86)","NUMBER_OF_PROCESSORS","PROCESSOR_ARCHITECTURE","COMSPEC"}}
-        env.update(PATH=str(Path(env["SYSTEMROOT"])/"System32"), STRATA_OWNER_ATTEST_KEY=nonce.hex(),
+        path = str(Path(env["SYSTEMROOT"])/"System32")
+        if (started.get("vision") or {}).get("gpu") and (libraries := vision.libraries(profile)):
+            path += os.pathsep + str(libraries)
+        env.update(PATH=path, STRATA_OWNER_ATTEST_KEY=nonce.hex(),
                    STRATA_API_KEY=self.key, STRATA_OFFLINE="1", STRATA_NO_ACQUIRE="1", HF_HUB_OFFLINE="1")
         with (self.folder/"engine.log").open("wb") as log:
             self.process = await asyncio.create_subprocess_exec(
@@ -85,6 +114,7 @@ class Engine:
                             raise RuntimeError("Engine ownership check failed.")
                         if health.json()["model"]!=profile["model_name"]:
                             raise RuntimeError("Loaded model does not match the selected profile.")
+                        vision.fast = bool((started.get("vision") or {}).get("gpu")) and b"pictures are read on the CPU" not in (self.folder/"engine.log").read_bytes()
                         return health.json()
                     except httpx.RequestError:
                         continue
@@ -94,7 +124,7 @@ class Engine:
             raise
 
     async def stop(self):
-        process = self.process
+        process, vision.fast = self.process, False
         if process:
             process.stdin.close()
             try:
@@ -108,7 +138,8 @@ class Engine:
 
 class Manager:
     """Only manage the configured local installation when the default port is vacant."""
-    def __init__(self, folder, terminal=None):
+    def __init__(self, folder, terminal=None, engines=engines):
+        self.engines = engines
         self.folder = Path(folder)
         self.terminal = terminal or Path.home()/"AI Harness/PolyStrata/terminal"
         self.engine = None
@@ -173,6 +204,13 @@ class Manager:
                 if not Path(cfg["exe"]).is_file():
                     self.state,self.detail="failed","Local inference executable is missing. Restore the HIP package."
                     return
+                if await asyncio.to_thread(self.engines):
+                    self.detail="Qwen is already loaded by another program, such as a second Core window. Close that one, and it loads here."
+                    while await asyncio.to_thread(self.engines):
+                        await asyncio.sleep(1)
+                    # Windows takes a moment to give the VRAM back.
+                    await asyncio.sleep(2)
+                    self.detail="Loading local model… Your chats are available."
                 health=await self.engine.launch()
                 self.allocation=health["max_context"]
                 self.state,self.detail="ready",""

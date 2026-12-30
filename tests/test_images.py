@@ -150,6 +150,16 @@ def test_the_engine_gets_a_reader_only_when_every_part_is_there(tmp_path, monkey
     path.write_bytes(b"part")
     found = vision.section(profile)
     assert found["mmproj"] == str(path) and found["gpu"] is False
+    # The reader for the graphics card needs its program and the engine's AMD libraries. The other one stays as the way back.
+    fast, engine = reader.with_name("strata-vision-hip.exe"), tmp_path / "engine/strata-poly.exe"
+    monkeypatch.setattr(vision, "GPU_READER", fast)
+    fast.write_bytes(b"x")
+    card = {**profile, "backend": "hip", "exe": str(engine)}
+    assert vision.section(card)["gpu"] is False
+    (engine.parent / "rocm/bin").mkdir(parents=True)
+    (engine.parent / "rocm/bin/hipblas.dll").write_bytes(b"x")
+    found = vision.section(card)
+    assert found["gpu"] is True and found["exe"] == str(fast) and found["cpu_exe"] == str(reader) and vision.section({**card, "backend": "cuda"})["gpu"] is False
     assert vision.section({**profile, "vision": {}, "arch": "other"}) is None
     assert vision.section({**profile, "vision": {"exe": "own"}}) is None, "a profile's own reader is left alone"
 

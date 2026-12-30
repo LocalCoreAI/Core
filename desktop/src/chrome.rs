@@ -2,8 +2,19 @@
 //! Only the caption layout moves into the client area.
 pub const HEIGHT: f32 = 42.0;
 pub const BUTTON: f32 = 48.0;
+/// The left side of the title bar: a margin, three buttons and four menus. The rest moves the window.
+pub const EDGE: f32 = 8.0;
+pub const TOOL: f32 = 36.0;
+pub const MENU: f32 = 50.0;
+const LEFT: f32 = EDGE + 3.0 * TOOL + 4.0 * MENU;
+
+/// The island has no title bar and no edges to pull.
+static ISLAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn hit(x: i32, y: i32, w: i32, h: i32, dpi: i32, zoom: bool) -> isize {
+    if ISLAND.load(std::sync::atomic::Ordering::Relaxed) {
+        return 1;
+    }
     let px = |n: i32| (n * dpi + 48) / 96;
     if !zoom {
         let b = px(6);
@@ -20,6 +31,9 @@ fn hit(x: i32, y: i32, w: i32, h: i32, dpi: i32, zoom: bool) -> isize {
         }
     }
     if y < px(HEIGHT as i32) {
+        if x < px(LEFT as i32) {
+            return 1;
+        }
         let from_right = w - x;
         if from_right > px(3 * BUTTON as i32) {
             return 2;
@@ -33,7 +47,24 @@ fn hit(x: i32, y: i32, w: i32, h: i32, dpi: i32, zoom: bool) -> isize {
 
 #[cfg(windows)]
 mod native {
-    use std::ffi::c_void;
+    use std::{
+        ffi::c_void,
+        sync::atomic::{AtomicBool, Ordering::Relaxed},
+    };
+    /// The mouse is on the maximize button. Windows owns that button, so Iced only hears about it from here.
+    static OVER: AtomicBool = AtomicBool::new(false);
+    #[repr(C)]
+    struct Track {
+        size: u32,
+        flags: u32,
+        window: Handle,
+        time: u32,
+    }
+    #[repr(C)]
+    struct Spot {
+        x: i32,
+        y: i32,
+    }
     type Handle = *mut c_void;
     #[repr(C)]
     #[derive(Default)]
@@ -52,6 +83,8 @@ mod native {
     }
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn TrackMouseEvent(track: *mut Track) -> i32;
+        fn ScreenToClient(hwnd: Handle, spot: *mut Spot) -> i32;
         fn GetWindowRect(hwnd: Handle, r: *mut Rect) -> i32;
         fn GetDpiForWindow(hwnd: Handle) -> u32;
         fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
@@ -123,6 +156,26 @@ mod native {
                     return 0;
                 }
                 0xa2 if w == 9 => return 0,
+                // Moving onto the button. Iced gets the move as well, so the button lights up.
+                0xa0 if w == 9 => {
+                    let mut spot = Spot { x: (l as i16).into(), y: ((l >> 16) as i16).into() };
+                    if ScreenToClient(hwnd, &mut spot) != 0 {
+                        OVER.store(true, Relaxed);
+                        // TME_LEAVE | TME_NONCLIENT
+                        let mut track = Track { size: size_of::<Track>() as u32, flags: 0x12, window: hwnd, time: 0 };
+                        TrackMouseEvent(&mut track);
+                        DefSubclassProc(hwnd, 0x200, 0, ((spot.y as u16 as isize) << 16) | spot.x as u16 as isize);
+                    }
+                }
+                // Another part of the frame, or out of the window.
+                0xa0 | 0x2a2 => {
+                    if OVER.swap(false, Relaxed) {
+                        DefSubclassProc(hwnd, 0x2a3, 0, 0);
+                    }
+                }
+                // For Windows the mouse has left the inside of the window. It is still on the button.
+                0x2a3 if OVER.load(Relaxed) => return 0,
+                0x200 => OVER.store(false, Relaxed),
                 0x82 => {
                     RemoveWindowSubclass(hwnd, proc, id);
                 }
@@ -131,6 +184,250 @@ mod native {
             DefSubclassProc(hwnd, msg, w, l)
         }
     }
+    /// A window that is never shown takes the messages Windows sends for the maximize button.
+    #[test]
+    fn the_maximize_button_tells_iced_about_the_mouse() {
+        use std::sync::Mutex;
+        static SEEN: Mutex<Vec<(u32, isize)>> = Mutex::new(Vec::new());
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateWindowExW(
+                ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
+                parent: Handle, menu: Handle, instance: Handle, param: Handle,
+            ) -> Handle;
+            fn DestroyWindow(hwnd: Handle) -> i32;
+            fn SendMessageW(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize;
+        }
+        unsafe extern "system" fn record(hwnd: Handle, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
+            if matches!(msg, 0x200 | 0x2a3) {
+                SEEN.lock().unwrap().push((msg, l));
+                return 0;
+            }
+            unsafe { DefSubclassProc(hwnd, msg, w, l) }
+        }
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let none = std::ptr::null_mut();
+        let seen = || std::mem::take(&mut *SEEN.lock().unwrap());
+        unsafe {
+            // WS_POPUP, without WS_VISIBLE.
+            let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0x8000_0000, 100, 200, 900, 600, none, none, none, none);
+            assert!(!hwnd.is_null());
+            // Iced sits below, so it is there first.
+            assert_ne!(SetWindowSubclass(hwnd, record, 2, 0), 0);
+            assert!(install(hwnd as isize));
+            seen();
+            let at = |x: isize, y: isize| (y << 16) | x;
+            SendMessageW(hwnd, 0xa0, 9, at(930, 220));
+            assert_eq!(seen(), [(0x200, at(830, 20))], "the move arrives, inside the window");
+            SendMessageW(hwnd, 0x2a3, 0, 0);
+            assert!(seen().is_empty(), "Windows says the mouse left. It is still on the button");
+            SendMessageW(hwnd, 0x2a2, 0, 0);
+            assert_eq!(seen(), [(0x2a3, 0)]);
+            // Straight on to Close: only the move counts.
+            SendMessageW(hwnd, 0xa0, 9, at(930, 220));
+            SendMessageW(hwnd, 0x200, 0, at(880, 20));
+            SendMessageW(hwnd, 0x2a2, 0, 0);
+            assert_eq!(seen().iter().map(|m| m.0).collect::<Vec<_>>(), [0x200, 0x200]);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Placement {
+        length: u32,
+        flags: u32,
+        show: u32,
+        points: [i32; 4],
+        normal: [i32; 4],
+    }
+    #[repr(C)]
+    struct Screen {
+        size: u32,
+        whole: [i32; 4],
+        work: [i32; 4],
+        flags: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowPlacement(hwnd: Handle, place: *mut Placement) -> i32;
+        fn SetWindowPlacement(hwnd: Handle, place: *const Placement) -> i32;
+        fn MonitorFromWindow(hwnd: Handle, flags: u32) -> Handle;
+        fn GetMonitorInfoW(screen: Handle, info: *mut Screen) -> i32;
+        fn ShowWindow(hwnd: Handle, how: i32) -> i32;
+        fn SetWindowDisplayAffinity(hwnd: Handle, how: u32) -> i32;
+        fn AllowSetForegroundWindow(process: u32) -> i32;
+    }
+    #[repr(C)]
+    struct Behind {
+        flags: u32,
+        on: i32,
+        region: Handle,
+        maximized: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> usize;
+        fn SetWindowRgn(hwnd: Handle, region: Handle, redraw: i32) -> i32;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> Handle;
+        fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> Handle;
+        fn DeleteObject(thing: Handle) -> i32;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmEnableBlurBehindWindow(hwnd: Handle, how: *const Behind) -> i32;
+    }
+    static BEFORE: std::sync::Mutex<Option<Placement>> = std::sync::Mutex::new(None);
+    /// The screen the island is on, and how often it was found somewhere else.
+    static HOME: std::sync::Mutex<(isize, u32)> = std::sync::Mutex::new((0, 0));
+
+    /// With this, Windows uses the transparency of the picture. The round corners become smooth.
+    unsafe fn see_through(window: Handle, yes: bool) {
+        unsafe {
+            let region = CreateRectRgn(0, 0, -1, -1);
+            DwmEnableBlurBehindWindow(window, &Behind { flags: 3, on: yes.into(), region, maximized: 0 });
+            DeleteObject(region);
+        }
+    }
+
+    /// Where the island belongs on this screen: at the top, in the middle.
+    unsafe fn spot(window: Handle, screen: Handle, (width, height): (f32, f32)) -> [i32; 4] {
+        unsafe {
+            let mut info = Screen { size: size_of::<Screen>() as u32, whole: [0; 4], work: [0; 4], flags: 0 };
+            GetMonitorInfoW(screen, &mut info);
+            let scale = GetDpiForWindow(window) as f32 / 96.;
+            let (w, h) = ((width * scale).round() as i32, (height * scale).round() as i32);
+            [(info.work[0] + info.work[2] - w) / 2, info.work[1] + (8. * scale) as i32, w, h]
+        }
+    }
+
+    unsafe fn put(window: Handle, screen: Handle, size: (f32, f32)) {
+        unsafe {
+            let [x, y, w, h] = spot(window, screen, size);
+            // HWND_TOPMOST, without taking the keys from another window.
+            SetWindowPos(window, -1isize as Handle, x, y, w, h, 0x10 | 0x20);
+            // One pixel more than what is drawn, so that this hard edge stays out of sight.
+            let round = (56. * GetDpiForWindow(window) as f32 / 96.) as i32;
+            SetWindowRgn(window, CreateRoundRectRgn(-1, -1, w + 2, h + 2, round, round), 1);
+        }
+    }
+
+    /// Turns the window into the island, or back into what it was.
+    pub fn island(hwnd: isize, size: Option<(f32, f32)>) {
+        const SAME: u32 = 0x1 | 0x2; // SWP_NOSIZE | SWP_NOMOVE
+        let window = hwnd as Handle;
+        let mut before = BEFORE.lock().unwrap();
+        unsafe {
+            if let Some(size) = size {
+                let mut home = HOME.lock().unwrap();
+                if before.is_none() {
+                    let mut place = Placement { length: size_of::<Placement>() as u32, flags: 0, show: 0, points: [0; 4], normal: [0; 4] };
+                    if GetWindowPlacement(window, &mut place) != 0 {
+                        *before = Some(place);
+                    }
+                    *home = (MonitorFromWindow(window, 2) as isize, 0);
+                    if IsZoomed(window) != 0 {
+                        ShowWindow(window, 1);
+                    }
+                    see_through(window, true);
+                }
+                put(window, home.0 as Handle, size);
+            } else if let Some(place) = before.take() {
+                SetWindowRgn(window, std::ptr::null_mut(), 1);
+                see_through(window, false);
+                // HWND_NOTOPMOST
+                SetWindowPos(window, -2isize as Handle, 0, 0, 0, 0, SAME | 0x20);
+                SetWindowPlacement(window, &place);
+            }
+        }
+    }
+
+    /// Goes to the screen the user is working on, and back to its place after it had to step aside.
+    pub fn follow(hwnd: isize, size: (f32, f32)) {
+        let window = hwnd as Handle;
+        if BEFORE.lock().unwrap().is_none() {
+            return;
+        }
+        let mut home = HOME.lock().unwrap();
+        unsafe {
+            let front = GetForegroundWindow() as Handle;
+            if !front.is_null() && front != window {
+                let screen = MonitorFromWindow(front, 2) as isize;
+                if screen != home.0 {
+                    *home = (screen, 0);
+                    return put(window, screen as Handle, size);
+                }
+            }
+            let mut r = Rect::default();
+            GetWindowRect(window, &mut r);
+            let [x, y, ..] = spot(window, home.0 as Handle, size);
+            home.1 = if (r.left, r.top) == (x, y) { 0 } else { home.1 + 1 };
+            if home.1 > 2 {
+                home.1 = 0;
+                put(window, home.0 as Handle, size);
+            }
+        }
+    }
+
+    /// Leaves the window out of screenshots, so that Pilot does not see itself.
+    pub fn unseen(hwnd: isize, yes: bool) {
+        unsafe {
+            SetWindowDisplayAffinity(hwnd as Handle, if yes { 0x11 } else { 0 });
+        }
+    }
+
+    /// Only the app in front may hand the front to another process.
+    pub fn let_others_front() {
+        unsafe {
+            AllowSetForegroundWindow(u32::MAX);
+        }
+    }
+
+    #[test]
+    #[ignore = "shows a window: run it on a desktop of its own"]
+    fn the_island_goes_to_the_top_and_back() {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateWindowExW(
+                ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32,
+                parent: Handle, menu: Handle, instance: Handle, param: Handle,
+            ) -> Handle;
+            fn DestroyWindow(hwnd: Handle) -> i32;
+        }
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let none = std::ptr::null_mut();
+        for large in [false, true] {
+            unsafe {
+                let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0x10CF_0000, 100, 120, 900, 600, none, none, none, none);
+                ShowWindow(hwnd, if large { 3 } else { 1 });
+                let place = || {
+                    let mut r = Rect::default();
+                    GetWindowRect(hwnd, &mut r);
+                    (r.left, r.top, r.right - r.left, r.bottom - r.top)
+                };
+                let before = place();
+                island(hwnd as isize, Some((460., 54.)));
+                let top = place();
+                assert!(top.1 < 40 && (top.2, top.3) == (460, 54) && IsZoomed(hwnd) == 0, "{top:?}");
+                island(hwnd as isize, Some((460., 200.)));
+                assert_eq!(place(), (top.0, top.1, 460, 200));
+                // Pushed aside, it comes back after a while and not at once.
+                SetWindowPos(hwnd, none, 5, 300, 460, 200, 0x14);
+                follow(hwnd as isize, (460., 200.));
+                assert_eq!(place().0, 5);
+                follow(hwnd as isize, (460., 200.));
+                follow(hwnd as isize, (460., 200.));
+                assert_eq!(place(), (top.0, top.1, 460, 200));
+                island(hwnd as isize, None);
+                assert_eq!((place(), IsZoomed(hwnd) != 0), (before, large));
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+
     pub fn install(hwnd: isize) -> bool {
         unsafe {
             let handle = hwnd as Handle;
@@ -151,6 +448,41 @@ pub fn install(window: &dyn iced::window::Window) -> bool {
         return native::install(w.hwnd.get());
     }
     false
+}
+
+#[cfg(windows)]
+fn handle_of(window: &dyn iced::window::Window) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        iced::window::raw_window_handle::RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+        _ => None,
+    }
+}
+
+pub fn island(window: &dyn iced::window::Window, size: Option<(f32, f32)>) {
+    ISLAND.store(size.is_some(), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(windows)]
+    if let Some(handle) = handle_of(window) {
+        native::island(handle, size);
+    }
+}
+
+pub fn follow(window: &dyn iced::window::Window, size: (f32, f32)) {
+    #[cfg(windows)]
+    if let Some(handle) = handle_of(window) {
+        native::follow(handle, size);
+    }
+}
+
+pub fn unseen(window: &dyn iced::window::Window, yes: bool) {
+    #[cfg(windows)]
+    if let Some(handle) = handle_of(window) {
+        native::unseen(handle, yes);
+    }
+}
+
+pub fn let_others_front() {
+    #[cfg(all(windows, not(test)))]
+    native::let_others_front();
 }
 
 pub fn icon() -> Option<iced::window::Icon> {
@@ -178,6 +510,10 @@ fn caption_regions_scale_without_stealing_buttons() {
         let dp = |x| x * scale / 96;
         let test = |x, y| hit(dp(x), dp(y), dp(900), dp(650), scale, false);
         assert_eq!(test(400, 20), 2);
+        // The menus take clicks. Only the space behind them moves the window.
+        assert_eq!(test(12, 20), 1);
+        assert_eq!(test(LEFT as i32 - 4, 20), 1);
+        assert_eq!(test(LEFT as i32 + 4, 20), 2);
         assert_eq!(test(875, 20), 1);
         assert_eq!(test(830, 20), 9);
         assert_eq!(test(775, 20), 1);

@@ -4,17 +4,33 @@
 
 # Core
 
-**Local AI for Windows that answers questions and works on your code**
+**Local AI for Windows that answers questions, works on your code and uses your PC**
 
 Runs with a model on your own PC. No account and no cloud model.
 
-[Download Alpha 8](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.8/Core-Setup-0.1.0-alpha.8-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
+[Download Alpha 9](https://github.com/jeremymhayes/Core/releases/download/v0.1.0-alpha.9/Core-Setup-0.1.0-alpha.9-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/jeremymhayes/Core/issues/new)
 
 </div>
 
 ![Core fixing a bug: a plan, a failing test, the edited lines and the tests running again](docs/images/core-run.png)
 
-> **Early alpha for Windows x64.** The build is unsigned, so Windows may show a warning. You need your own local model server. Core does not include a model. Back up your profile before you upgrade.
+> **Early alpha for Windows x64, and a work in progress.** Things break and change between versions. The build is unsigned, so Windows may show a warning. Core does not include a model. You need one from a program such as [Ollama or LM Studio](docs/SETUP.md#connect-a-model). Back up your profile before you upgrade.
+
+## New: Pilot (beta)
+
+**Say or type what you want, and the model does it with your mouse and keyboard.** Core shrinks to a small island at the top of the screen and shows each step while it works.
+
+![The Pilot island: the steps of a task, a correction while the user speaks, and a question before a file is replaced](docs/images/pilot.png)
+
+- **Works in your apps.** Pilot reads the window in front, then clicks, types and scrolls. It works in browsers, Discord and ordinary Windows apps.
+- **Listens while it works.** Change your mind in the middle of a task, out loud or by typing. Esc or a spoken "stop" ends it.
+- **Asks when it matters.** Your request counts as permission. Pilot asks before steps that are hard to take back, such as deleting or buying.
+- **Has limits.** It does not type passwords, and it stays out of command lines, system tools and password managers.
+- **Stays on your PC.** The model you run sees the screen as text, or as a picture when it needs one. Core does not save either.
+
+**Pilot is early and makes mistakes.** It got 31 of 34 practice tasks right in the last long test, on made-up web pages with Qwen 4. It can click the wrong thing or say it is done too soon, so watch it and keep it away from anything important. It recognizes risky buttons by English words only. [What Pilot can see and do](SECURITY.md#pilot)
+
+Press **Ctrl+3** or the Pilot button to start. Qwen 4 with PolyStrata is recommended. Other models can work if they can use tools, but that is little tested.
 
 ## Two spaces
 
@@ -30,7 +46,7 @@ Runs with a model on your own PC. No account and no cloud model.
 - **Undo.** Each reply lists its changed files. Undo puts them back, including most files changed by a command. [What Undo leaves out](SECURITY.md)
 - **Say what was tested.** A line under the reply tells you if tests passed, if the code only ran, or if nothing was checked. Ask for a double check and Core reads its changes a second time.
 
-Commands run with your Windows account and are not isolated. Read them before you allow them. The Core space needs Qwen 4 with PolyStrata.
+Commands run with your Windows account and are not isolated. Read them before you allow them. The Core space needs a model that can use tools and a context of at least 8,192 tokens. It is built and tested with Qwen 4 in PolyStrata, and small models make more mistakes.
 
 ## What Thread can do
 
@@ -42,15 +58,15 @@ Commands run with your Windows account and are not isolated. Read them before yo
 
 ![An answer about an attached report that names the page and says how many pages were read](docs/images/files.png)
 
-Core also has projects, scheduled tasks and a Performance Lab for testing your own model setup. **Ctrl+K** opens all commands.
+Core also has projects, token usage counted on your PC and a Performance Lab for testing your own model setup. **Ctrl+K** opens all commands.
 
 ## Get started
 
-1. Download the [installer and its checksum](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.8) and run it under your normal Windows account.
-2. Start your model server. In **Settings → Models**, check the address. The default is `http://127.0.0.1:8080/v1`.
-3. Press **Ctrl+1** for Thread or **Ctrl+2** for Core.
+1. Download the [installer and its checksum](https://github.com/jeremymhayes/Core/releases/tag/v0.1.0-alpha.9) and run it under your normal Windows account.
+2. Start a model on your PC, for example with Ollama, LM Studio, llama.cpp or PolyStrata. Core finds it and shows a **Connect** button. [Step by step](docs/SETUP.md#connect-a-model)
+3. Press **Ctrl+1** for Thread, **Ctrl+2** for Core or **Ctrl+3** for Pilot.
 
-Thread also works with other OpenAI-compatible servers on your PC. Image support (0.9 GB) and dictation (0.5 GB) are optional downloads. Core can keep itself up to date if you turn that on. [More about setup](docs/SETUP.md)
+You need Windows x64. How much memory and which graphics card you need depends on the model. So far Core has only been tested on one PC, so [tell me](https://github.com/jeremymhayes/Core/issues/new) what breaks on yours. Image support for PolyStrata (0.9 GB) and dictation (0.5 GB) are optional downloads. Talking to Pilot needs dictation. Core can keep itself up to date if you turn that on. [More about setup](docs/SETUP.md)
 
 ## Speed on one RX 9070 XT
 
@@ -66,4 +82,4 @@ Chats, memories and backups are stored on your PC as plain text, without encrypt
 
 The desktop app is written in Rust with Iced. A local Python service handles chats, models and tools. See the [build guide](docs/BUILD.md), [architecture](docs/ARCHITECTURE.md) and [known limits](docs/SETUP.md#alpha-limits).
 
-<sub>The screenshots are drawn by the Alpha 8 app itself with made-up examples.</sub>
+<sub>The screenshots are drawn by the Alpha 9 app itself with made-up examples.</sub>

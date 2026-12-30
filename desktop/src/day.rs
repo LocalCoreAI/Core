@@ -118,6 +118,30 @@ pub fn today() -> (i64, u32, u32) {
     local((year, month, day, hour, minute)).unwrap_or((year, month, day))
 }
 
+/// The last days up to today, oldest first, as "2026-12-29".
+pub fn last_days(count: i64) -> Vec<String> {
+    let (year, month, day) = self::today();
+    let today = number(year, month, day);
+    (0..count)
+        .rev()
+        .map(|back| {
+            let (year, month, day) = civil(today - back);
+            format!("{year:04}-{month:02}-{day:02}")
+        })
+        .collect()
+}
+
+/// The hour on this PC's clock, from 0 to 23.
+pub fn hour() -> Option<u8> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let (year, month, day) = civil((seconds / 86_400) as i64);
+    let utc = (year, month, day, (seconds / 3600 % 24) as u32, (seconds / 60 % 60) as u32);
+    clock(utc).map(|(_, _, _, hour, _)| hour as u8)
+}
+
 /// A moment in local time, such as "2026-12-29 17:05".
 pub fn stamp(seconds: u64) -> String {
     let (year, month, day) = civil((seconds / 86_400) as i64);
