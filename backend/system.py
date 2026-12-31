@@ -28,6 +28,16 @@ def temporary() -> Path:
     return Path(os.environ.get("TEMP") or tempfile.gettempdir()).resolve()
 
 
+def linkless() -> bool:
+    """Whether Windows keeps Core from following folder links. A program inherits this from an installer that opened it."""
+    if not WINDOWS:
+        return False
+    import ctypes
+    kernel, flags = ctypes.WinDLL("kernel32"), ctypes.c_uint32()
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    return bool(kernel.GetProcessMitigationPolicy(ctypes.c_void_p(kernel.GetCurrentProcess()), 16, ctypes.byref(flags), 4) and flags.value & 1)
+
+
 def hold(file) -> bool:
     """Keeps a second Core from opening the same profile. The system lets go when Core ends, also after a crash."""
     try:

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import httpx
 
-from . import own_engine, vision
+from . import own_engine, system, vision
 from .contracts import AppError
 from .engine_profiles import tuned
 
@@ -223,7 +223,9 @@ class Manager:
                 model=Path(args[args.index("--model")+1])
                 if not model.is_file() or ("00001-of-00002" in model.name and not model.with_name(
                         model.name.replace("00001-of-00002","00002-of-00002")).is_file()):
-                    self.state,self.detail="failed","A model shard is missing. Restore both installed GGUF files."
+                    self.state,self.detail="failed",(
+                        "Core cannot reach the model from here, because an installer opened it. Close Core and open it from the Start menu." if system.linkless() else
+                        "A model file is missing. Core looked for " + str(model) + (" and its second part." if "00001-of-00002" in model.name else "."))
                     return
                 if not Path(cfg["exe"]).is_file():
                     self.state,self.detail="failed","Local inference executable is missing. Restore the HIP package."

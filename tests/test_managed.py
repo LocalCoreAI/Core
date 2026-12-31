@@ -125,7 +125,7 @@ def test_missing_shard_fails_before_launch(tmp_path):
     manager.engine=managed.Engine(tmp_path,name,tmp_path)
     asyncio.run(manager.monitor())
     assert manager.engine.process is None and manager.state=="failed"
-    assert "shard" in manager.detail
+    assert "missing" in manager.detail and str(shard) in manager.detail
 
 
 def test_large_contexts_are_added_once_and_keep_existing_files(tmp_path):
@@ -213,3 +213,13 @@ def test_a_second_engine_waits_for_the_first(tmp_path, monkeypatch):
     manager.engine=SimpleNamespace(own=False,profile=tmp_path/name,launch=launch)
     asyncio.run(manager.watch())
     assert seen==[([],"Loading local model… Your chats are available.")]
+
+
+def test_a_core_opened_by_an_installer_says_how_to_reach_the_model(tmp_path, monkeypatch):
+    name=config_filename(8192)
+    (tmp_path/name).write_text(json.dumps({"args":["--model",str(tmp_path/"linked/demo.gguf")],"exe":__file__}))
+    manager=managed.Manager(tmp_path,tmp_path,int)
+    manager.engine=managed.Engine(tmp_path,name,tmp_path)
+    monkeypatch.setattr(managed.system,"linkless",lambda: True)
+    asyncio.run(manager.monitor())
+    assert manager.state=="failed" and "Start menu" in manager.detail
