@@ -4,6 +4,7 @@ mod app;
 mod assist;
 mod bridge;
 mod chrome;
+mod cloud;
 mod day;
 mod domain;
 mod flight;

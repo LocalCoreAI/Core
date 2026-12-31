@@ -354,6 +354,15 @@ impl Bridge {
         .await
     }
 
+    /// A request whose answer is read as the wanted type.
+    pub async fn call<T: serde::de::DeserializeOwned>(&self, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<T, Error> {
+        let mut request = self.http.request(method, self.endpoint(path));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        self.json_with_timeout(request, Duration::from_secs(45)).await
+    }
+
     pub async fn pilot(&self, since: i64) -> Result<crate::flight::Snapshot, Error> {
         self.json_with_timeout(self.http.get(self.endpoint(&format!("/api/pilot?since={since}&opened={}&own={}", since < 0, std::process::id()))), Duration::from_secs(30)).await
     }

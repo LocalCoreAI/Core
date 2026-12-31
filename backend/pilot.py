@@ -759,6 +759,8 @@ class Pilot:
 
     async def model(self):
         config = self.store.provider()
+        if config.remote:
+            raise AppError("Pilot shows the model your screen, so it only works with a model on this PC. Choose one in Settings under Models.", 422)
         provider = self.provider_for(config)
         if config.kind == "openai":
             # Any model that can call tools may fly. Qwen 4 with PolyStrata is what Pilot is built and tested with.

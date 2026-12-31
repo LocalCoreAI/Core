@@ -362,6 +362,7 @@ pub struct CoreApp {
     /// Model servers on this PC, looked for while none is connected.
     pub servers: Option<Vec<crate::domain::Found>>,
     pub model_file: Option<crate::model_file::ModelFile>,
+    pub desk: crate::cloud::Desk,
     pub composer: text_editor::Content,
     pub verification_tests: text_editor::Content,
     pub tool_catalog: Vec<AvailableTool>,
@@ -520,6 +521,7 @@ pub enum Message {
     Probed(Result<String, String>, bool),
     ServersFound(Vec<crate::domain::Found>),
     ModelFile(crate::model_file::Step),
+    Cloud(crate::cloud::Act),
     UseServer(String, String),
     EditEndpoint,
     ToggleAdapter,
@@ -833,6 +835,7 @@ impl CoreApp {
             provider: None,
             servers: None,
             model_file: None,
+            desk: Default::default(),
             composer: text_editor::Content::with_text(
                 preferences
                     .prompts
@@ -2049,6 +2052,7 @@ impl CoreApp {
                 | Message::Refreshed(_)
                 | Message::ServersFound(_)
                 | Message::ModelFile(crate::model_file::Step::Look | crate::model_file::Step::Came(_))
+                | Message::Cloud(crate::cloud::Act::Look | crate::cloud::Act::Came(_) | crate::cloud::Act::Starter | crate::cloud::Act::Started(_))
                 | Message::Probed(_, _)
                 | Message::Scrolled(_)
                 | Message::Resize(..)
@@ -3176,6 +3180,7 @@ impl CoreApp {
             }
             Message::ServersFound(servers) => self.servers = Some(servers),
             Message::ModelFile(step) => return self.file_step(step),
+            Message::Cloud(act) => return self.cloud_step(act),
             Message::UseServer(kind, url)
                 if !self.busy() && !self.switching() && !self.saving =>
             {
@@ -3329,7 +3334,9 @@ impl CoreApp {
                             self.transcript.clear();
                         }
                         let file = self.file_step(crate::model_file::Step::Look);
-                        return Task::batch([focus_box(), self.load_usage(), self.find_servers(), file]);
+                        let cloud = self.cloud_step(crate::cloud::Act::Look);
+                        let starter = if self.modelless() { self.cloud_step(crate::cloud::Act::Starter) } else { Task::none() };
+                        return Task::batch([focus_box(), self.load_usage(), self.find_servers(), file, cloud, starter]);
                     }
                     Err(error) => {
                         self.provider = None;
@@ -5024,6 +5031,17 @@ mod tests {
                 let ready = scene.starts_with("models-file");
                 app.model_file = Some(crate::model_file::ModelFile { active: ready, model: r"D:\Models\Example-35B-Q4_K_M.gguf".into(), size: 21_166_323_776, images: true,
                     program: if ready { r"C:\llama.cpp\llama-server.exe".into() } else { String::new() }, ..Default::default() });
+            }
+            if scene == "first-starter" || scene.starts_with("models") {
+                let service = |id: &str, name: &str, saved| crate::cloud::Service { id: id.into(), name: name.into(), base_url: format!("https://{id}/v1"), keys: "https://x".into(), saved };
+                app.desk.cloud = Some(crate::cloud::Cloud { services: vec![service("openai", "OpenAI", false), service("anthropic", "Anthropic (Claude)", true)], ..Default::default() });
+                app.desk.starter = Some(crate::cloud::Starter { graphics: 12., memory: 32., offers: vec![crate::cloud::Offer { tag: "gemma4:12b".into(), name: "Gemma 4 12B".into(), size: 8. }], ..Default::default() });
+            }
+            if scene == "models-cloud" {
+                app.inference = Some(crate::domain::Endpoint { kind: "chatgpt".into(), base_url: "https://api.openai.com/v1".into() });
+                let plan = &mut app.desk.cloud.as_mut().unwrap().chatgpt;
+                (plan.state, plan.account) = ("ready".into(), "alex@example.com".into());
+                app.desk.picked = Some(app.desk.cloud.as_ref().unwrap().services[0].clone());
             }
             if scene.starts_with("about") {
                 app.inspector_open = true;

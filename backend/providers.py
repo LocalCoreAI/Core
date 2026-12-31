@@ -19,6 +19,7 @@ class ProviderError(AppError):
 @dataclass(frozen=True)
 class ToolReasoning:
     text: str
+    raw: dict | None = None      # what a service on the internet wants back unchanged
 
 
 ReplayItem = PromptMessage | ToolReasoning | ToolCall | ToolOutput
@@ -154,8 +155,15 @@ class OpenAIProvider:
         self.pictures: dict[str, str] = {}
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
 
+    def failure(self, status: int, raw: bytes = b"") -> ProviderError:
+        return _provider_http_error(status)
+
+    async def ready(self):
+        """Runs before every request."""
+
     async def _json(self, method: str, url: str, body: dict | None = None, *, optional: bool = False,
                     timeout: float = 10) -> dict:
+        await self.ready()
         try:
             response = await self.client.request(
                 method, url, json=body, headers=self.headers, timeout=httpx.Timeout(timeout, connect=3)
@@ -165,7 +173,7 @@ class OpenAIProvider:
         if response.status_code != 200:
             if optional and response.status_code in (404, 405, 501):
                 return {}
-            raise _provider_http_error(response.status_code)
+            raise self.failure(response.status_code, response.content)
         try:
             data = response.json()
         except ValueError:
@@ -223,6 +231,7 @@ class OpenAIProvider:
         return {"max_tokens": settings.max_tokens, **self.sampling(settings)}
 
     async def _events(self, path: str, body: dict) -> AsyncIterator[dict]:
+        await self.ready()
         try:
             async with self.client.stream(
                 "POST", self.base_url + path, json=body, headers=self.headers
@@ -233,10 +242,10 @@ class OpenAIProvider:
                     if b"stream_options" in raw.lower() or b"include_usage" in raw.lower():
                         fallback = {key: value for key, value in body.items() if key != "stream_options"}
                     else:
-                        raise _provider_http_error(response.status_code)
+                        raise self.failure(response.status_code, raw)
                 else:
                     if response.status_code != 200:
-                        raise _provider_http_error(response.status_code)
+                        raise self.failure(response.status_code, await response.aread())
                     if "text/event-stream" not in response.headers.get("content-type", ""):
                         raise ProviderError("The inference provider did not open an SSE stream.", 502)
                     async for event in sse_data(response):

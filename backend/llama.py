@@ -23,6 +23,7 @@ class LlamaProvider(OpenAIProvider):
     countless: set[str] = set()      # older llama.cpp servers that cannot count
     quiet: frozenset[str] = frozenset()      # models that Ollama can also run without thinking
     trusting = False   # Pilot tries a model also when nobody says that it can call tools
+    extras: dict[str, dict] = {}     # what a service wants back with a call
     asked: dict[tuple[str, str], tuple[float, dict]] = {}
     silent: set[tuple[str, str]] = set()     # models whose server never tells the context
 
@@ -196,6 +197,10 @@ class LlamaProvider(OpenAIProvider):
                     call["call_id"] = part.get("id") or call["call_id"]
                     call["name"] += function.get("name") or ""
                     call["arguments"] += function.get("arguments") or ""
+                    if isinstance(part.get("extra_content"), dict) and call["call_id"]:
+                        if len(self.extras) > 2000:
+                            self.extras.clear()
+                        self.extras[call["call_id"]] = part["extra_content"]
                 finish = choice.get("finish_reason") or finish
         if not finish:
             raise ProviderError("The model stopped before its answer was complete.", 502)

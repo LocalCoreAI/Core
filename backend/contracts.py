@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, ValidationInfo, field_validator, model_validator
 
 
 class Contract(BaseModel):
@@ -115,14 +115,19 @@ class Settings(Contract):
 
 
 class ProviderConfig(Contract):
-    kind: Literal["polystrata", "openai", "anthropic"] = "polystrata"
+    kind: Literal["polystrata", "openai", "anthropic", "cloud", "chatgpt"] = "polystrata"
     base_url: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = (
         "http://127.0.0.1:8080/v1"
     )
 
+    @property
+    def remote(self) -> bool:
+        """Whether chats leave this PC."""
+        return self.kind in ("cloud", "chatgpt")
+
     @field_validator("base_url")
     @classmethod
-    def local_endpoint(cls, value: str) -> str:
+    def endpoint(cls, value: str, info: ValidationInfo) -> str:
         if any(char.isspace() or ord(char) < 32 for char in value) or "\\" in value:
             raise ValueError("Enter a valid local inference URL.")
         try:
@@ -130,6 +135,13 @@ class ProviderConfig(Contract):
             valid_port = url.port is None or 1 <= url.port <= 65535
         except ValueError:
             raise ValueError("Enter a valid local inference URL.") from None
+        if info.data.get("kind") in ("cloud", "chatgpt"):
+            if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+                    or url.query or url.fragment or not valid_port):
+                raise ValueError("Enter an address that starts with https://, without a key in it.")
+            if info.data["kind"] == "chatgpt" and value.rstrip("/") != "https://api.openai.com/v1":
+                raise ValueError("A ChatGPT plan works only with OpenAI.")
+            return value.rstrip("/")
         if (
             url.scheme not in ("http", "https")
             or url.hostname not in ("127.0.0.1", "localhost", "::1")

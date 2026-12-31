@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import secrets
-from . import artifacts, core_agent, core_tools, files, images, knowledge, lab, memory, own_engine, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision
+from . import artifacts, cloud as cloud_module, starter as starter_module, learn, core_agent, core_tools, files, images, knowledge, lab, memory, own_engine, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision
 from .scheduler import BackgroundQueue
 from collections.abc import Callable
 from datetime import datetime
@@ -25,6 +25,7 @@ from .contracts import (
 from .engine_profiles import SUPPORTED_PROFILES as PROFILES
 from .harness import Harness, prepare
 from .llama import LlamaProvider
+from .vault import Vault
 from .providers import InferenceProvider, PolyStrataProvider, make_provider
 from .store import Store
 from .tool_registry import ToolRegistry
@@ -87,6 +88,9 @@ def create_app(
                 sweeper.cancel()
                 if app.state.early:
                     app.state.early.cancel()
+                await learner.close()
+                await clouds.account.cancel()
+                await app.state.puller.close()
                 await pilot.close()
                 await parts.close()
                 await workspace.stop()
@@ -135,13 +139,18 @@ def create_app(
         field = ".".join(str(part) for part in error.errors()[0]["loc"] if part != "body")
         return JSONResponse({"detail": f"Check the value for {field or 'the request'}."}, status_code=422)
 
+    clouds = cloud_module.Cloud(Vault(store.path.parent))
+
     def provider_for(config: ProviderConfig) -> InferenceProvider:
+        if config.remote:
+            return clouds.provider(app.state.inference, config)
         if manager and (owned := manager.route(app.state.inference,config,factory)):
             return owned
         # The optional key belongs only to the operator-configured endpoint.
         return factory(app.state.inference, config, key if config.base_url == default_provider.base_url else "")
 
     def editable():
+        learner.drop()
         if harness.busy:
             raise AppError("Wait for the current generation or model change before making this change.", 409)
 
@@ -271,6 +280,8 @@ def create_app(
     async def run_title(chat):
         return await summarize_title(chat, provider_for(store.provider()))
 
+    learner = app.state.learner = learn.Learner(store, harness, provider_for, keeps)
+    queue.others.append(learner.give_way)
     pilot = pilot_module.Pilot(store, harness, provider_for)
     speech.names = pilot.apps.spoken
     app.state.pilot = pilot
@@ -285,6 +296,8 @@ def create_app(
     files.routes(app, store, speech)
     speech_module.routes(app, speech, parts)
     memory.routes(app, store)
+    cloud_module.routes(app, clouds, editable)
+    starter_module.routes(app)
     vision.routes(app, manager, editable)
     own_engine.routes(app, manager, store, editable, loaded)
 
@@ -334,6 +347,7 @@ def create_app(
         editable()
         if manager:
             await manager.close()
+        clouds.leaving(store.provider(), config)
         store.configure_provider(config)
         if manager:
             await manager.start(store)
@@ -525,6 +539,8 @@ def create_app(
                         else:
                             if getattr(provider, "summarize_title", None) and (source := store.title_source(str(conversation_id))):
                                 queue.enqueue(str(conversation_id), source[0])
+                    if event.type == "generation_finished" and saved.memory == "auto":
+                        learner.note(str(conversation_id), harness.sent if harness.sent and harness.sent[0] == str(conversation_id) else None)
                     yield f"data: {event.model_dump_json(exclude_none=True)}\n\n"
                     if event.type in ("generation_finished", "generation_cancelled", "generation_error"):
                         return

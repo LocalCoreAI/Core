@@ -52,7 +52,7 @@ pub struct Export {
     pub directory: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Endpoint {
     pub kind: String,
     pub base_url: String,
@@ -244,7 +244,7 @@ impl MemoryMode {
         (
             Self::Auto,
             "Automatic",
-            "Core saves lasting facts and preferences you mention, and tells you when it does.",
+            "Core picks out lasting facts and preferences you mention, also a little after a chat. They are all listed here.",
         ),
         (
             Self::Ask,

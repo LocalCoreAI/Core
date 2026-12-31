@@ -1170,7 +1170,7 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
     );
     let active = app.inference.as_ref().map_or_else(
         || "The server Core sends prompts to.".into(),
-        |e| if app.runs_file() { "llama.cpp, run by Core".into() } else { format!("{} · {}", e.kind, e.base_url) },
+        |e| if app.runs_file() { "llama.cpp, run by Core".into() } else if app.leaves().is_some() { "Not used now. A service on the internet answers.".into() } else { format!("{} · {}", e.kind, e.base_url) },
     );
     let mut window = engine_window(app, kit);
     if window.is_empty() {
@@ -1190,9 +1190,10 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
     let editing = app.endpoint_edit.is_some();
     vec![
         kit.card(rows),
+        online(app, kit),
         kit.group("Context window", window),
         kit.group(
-            "Local inference",
+            "On this PC",
             [column![
                 kit.row(
                     "Server",
@@ -1226,6 +1227,94 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
             .chain(model_file(app, kit)),
         ),
     ]
+}
+
+/// Services on the internet. Nothing is sent there before someone signs in and chooses one.
+fn online<'a>(app: &'a CoreApp, kit: &Kit) -> El<'a> {
+    use crate::cloud::{Act, Service};
+    let skin = kit.skin;
+    let Some(cloud) = &app.desk.cloud else {
+        return Space::new().into();
+    };
+    let send = |act| kit.live.then_some(Message::Cloud(act));
+    let here = |url: &str, kind: &str| app.inference.as_ref().is_some_and(|e| e.kind == kind && e.base_url == url);
+    let mut rows = Vec::new();
+    if let Some(name) = app.leaves() {
+        rows.push(kit.row(
+            "Your chats leave this PC",
+            format!("Messages, attached files, matching memories and tool results go to {name}. Pilot stays off, because it would send your screen."),
+            kit.button("Use this PC", send(Act::Local), Tone::Strong),
+        ));
+    }
+    let plan = &cloud.chatgpt;
+    let using = app.inference.as_ref().is_some_and(|e| e.kind == "chatgpt");
+    rows.push(match plan.state.as_str() {
+        "ready" => kit.row(
+            "ChatGPT plan",
+            if plan.account.is_empty() { "Signed in.".to_owned() } else { format!("Signed in as {}.", plan.account) },
+            row![
+                (!using).then(|| kit.button("Use it", kit.live.then(|| Message::UseServer("chatgpt".into(), "https://api.openai.com/v1".into())), Tone::Strong)),
+                using.then(|| kit.button("Manage usage", Some(Message::OpenLink(plan.manage.clone())), Tone::Soft)),
+                kit.button("Sign out", send(Act::SignOut), Tone::Bare),
+            ]
+            .spacing(8),
+        ),
+        "waiting" => kit.row("ChatGPT plan", "Finish the sign-in in your browser.", kit.button("Open again", send(Act::SignIn), Tone::Soft)),
+        _ => kit.row(
+            "ChatGPT plan",
+            if plan.detail.is_empty() { "Use the GPT models of your own ChatGPT account. You sign in on the page of OpenAI, and Core never sees your password." } else { plan.detail.as_str() },
+            kit.button("Continue with ChatGPT", send(Act::SignIn), Tone::Strong),
+        ),
+    });
+    if using && !plan.noticed {
+        rows.push(kit.row("You’re using your ChatGPT plan", "Replies in Core count toward the limits of your plan.", kit.button("Got it", Some(Message::Cloud(Act::Noticed)), Tone::Soft)));
+    }
+    for service in cloud.services.iter().filter(|s| s.saved) {
+        let active = here(&service.base_url, "cloud");
+        rows.push(kit.row(
+            &service.name,
+            if active { "In use, with your API key." } else { "Your API key is saved, encrypted for your Windows account." },
+            row![
+                (!active).then(|| kit.button("Use it", kit.live.then(|| Message::UseServer("cloud".into(), service.base_url.clone())), Tone::Soft)),
+                kit.button("Remove key", send(Act::Forget(service.base_url.clone())).filter(|_| !active), Tone::Bare),
+            ]
+            .spacing(8),
+        ));
+    }
+    let mut choices: Vec<Service> = cloud.services.iter().filter(|s| !s.saved).cloned().collect();
+    choices.push(Service { id: "custom".into(), name: "Another service".into(), base_url: String::new(), keys: String::new(), saved: false });
+    rows.push(kit.row(
+        "API key",
+        "For a service you have an account with. It bills you for what you use.",
+        pick_list(choices, app.desk.picked.clone(), |s| Message::Cloud(Act::Pick(s)))
+            .placeholder("Choose a service")
+            .text_size(14)
+            .padding(8)
+            .style(field_style)
+            .menu_style(menu_surface),
+    ));
+    if let Some(service) = &app.desk.picked {
+        let custom = service.id == "custom";
+        rows.push(under(
+            column![
+                custom.then(|| super::input(skin, "Address, such as https://example.com/v1", &app.desk.address).on_input(|t| Message::Cloud(Act::Address(t))).size(14)),
+                row![
+                    super::input(skin, "Paste the key", &app.desk.key)
+                        .secure(true)
+                        .on_input(|t| Message::Cloud(Act::Key(t)))
+                        .on_submit(Message::Cloud(Act::Save))
+                        .size(14)
+                        .width(Fill),
+                    kit.button("Save and use", send(Act::Save).filter(|_| !app.desk.key.trim().is_empty()), Tone::Strong),
+                    (!custom).then(|| kit.button("Get a key", Some(Message::OpenLink(service.keys.clone())), Tone::Bare)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+            ]
+            .spacing(8),
+        ));
+    }
+    kit.group("On the internet", rows)
 }
 
 /// The model file that Core runs itself, and llama.cpp when it is missing.

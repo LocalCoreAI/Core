@@ -67,11 +67,11 @@ def similar(text: str, rows: list[dict]) -> tuple[dict | None, bool]:
     return (best, False) if score >= .6 else (None, False)
 
 
-def add(store, text: str, *, project=None, kind="fact", origin="user", chat=None, message=None) -> dict:
+def add(store, text: str, *, project=None, kind="fact", origin="user", chat=None, message=None, topics="") -> dict:
     text = tidy(text)
     if sensitive(text):
         raise AppError("Core does not store passwords, keys, or payment and identity numbers. Use a password manager.", 422)
-    row = dict(id=str(uuid4()), project_id=project, kind=kind, text=text, previous=None, origin=origin, chat=chat, message=message, created=now(), updated=now())
+    row = dict(id=str(uuid4()), project_id=project, kind=kind, text=text, previous=None, origin=origin, chat=chat, message=message, created=now(), updated=now(), topics=topics)
     with store.connection() as db:
         if db.execute("SELECT count(*) FROM memories").fetchone()[0] >= LIMIT:
             raise AppError("Memory is full. Remove entries you no longer need in Settings.", 422)
@@ -79,30 +79,48 @@ def add(store, text: str, *, project=None, kind="fact", origin="user", chat=None
     return row
 
 
-def change(store, key: str, text: str, *, chat=None, message=None) -> bool:
+def make_room(store):
+    """Core forgets what it saved by itself and has used least, but never what the person wrote or asked for."""
+    with store.connection() as db:
+        if db.execute("SELECT count(*) FROM memories").fetchone()[0] >= LIMIT:
+            db.execute("DELETE FROM memories WHERE id=(SELECT id FROM memories WHERE origin='learned' ORDER BY uses, coalesce(used,updated) LIMIT 1)")
+
+
+def change(store, key: str, text: str, *, chat=None, message=None, topics="") -> bool:
     text = tidy(text)
     if sensitive(text):
         raise AppError("Core does not store passwords, keys, or payment and identity numbers. Use a password manager.", 422)
     with store.connection() as db:
-        return bool(db.execute("UPDATE memories SET previous=text, text=?, updated=?, chat=coalesce(?,chat), message=coalesce(?,message) WHERE id=?",
-                               (text, now(), chat, message, key)).rowcount)
+        return bool(db.execute("UPDATE memories SET previous=text, text=?, updated=?, chat=coalesce(?,chat), message=coalesce(?,message), topics=coalesce(nullif(?,''),topics) WHERE id=?",
+                               (text, now(), chat, message, topics, key)).rowcount)
 
 
 def as_docs(rows):
-    return [dict(id=row["id"] + row["updated"], name="", body=row["text"], kind="memory", info={}, row=row) for row in rows]
+    return [dict(id=row["id"] + row["updated"], name="", body=row["text"] + ("\n" + row["topics"] if row.get("topics") else ""), kind="memory", info={}, row=row) for row in rows]
 
 
-def relevant(store, project: str | None, request: str) -> list[dict]:
-    """Preferences always count. Facts only when they share something meaningful with the request."""
+ANYWAY = re.compile(r"\bwho am i\b|\babout me\b|\b(?:know|remember) (?:about )?me\b", re.I)
+
+
+def relevant(store, project: str | None, request: str, count=True) -> list[dict]:
+    """Preferences always count. Facts only when they, or the situations noted with them, share something meaningful with the request.
+    Among facts that fit about equally, one that was useful before goes first."""
     rows = visible(store, project)
     chosen = [row for row in rows if row["kind"] == "preference"][:4]
-    chosen += [doc["row"] for _, doc, _ in rank(as_docs([row for row in rows if row["kind"] != "preference"]), request[:2000])]
+    facts = [row for row in rows if row["kind"] != "preference"]
+    ranked = sorted(((score * (1 + min(row["uses"], 10) * .02), row) for score, doc, _ in rank(as_docs(facts), request[:2000]) for row in (doc["row"],)), key=lambda item: -item[0])
+    chosen += list({row["id"]: row for _, row in ranked}.values())
+    if ANYWAY.search(request[:2000]):
+        chosen += [row for row in sorted(facts, key=lambda row: -row["uses"]) if row not in chosen]
     out, used = [], 0
     for row in chosen[:SHOWN]:
         used += len(row["text"]) + 30
         if used > BUDGET:
             break
         out.append(row)
+    if out and count:
+        with store.connection() as db:
+            db.executemany("UPDATE memories SET uses=uses+1, used=? WHERE id=?", [(now(), row["id"]) for row in out])
     return out
 
 
@@ -137,6 +155,7 @@ def block(rows: list[dict]) -> str:
 class Remember(Contract):
     text: Annotated[str, Field(max_length=LENGTH, description="One self-contained fact about the user, in the third person. Empty to forget.")] = ""
     kind: Annotated[Literal["fact", "preference"], Field(description="A preference applies to every chat.")] = "fact"
+    topics: Annotated[str, Field(max_length=200, description="5 to 8 everyday words for situations where this matters, such as: cooking recipe dinner restaurant food.")] = ""
     replaces: Annotated[str | None, Field(max_length=12, description="Label of the saved memory to update or forget, such as m2.")] = None
 
 
@@ -170,8 +189,8 @@ def remember(args, context):
                 db.execute("DELETE FROM memories WHERE id=?", (target["id"],))
             return Remembered(status="forgotten", text=target["text"])
         if target:
-            if not change(store, target["id"], text, **source):
-                add(store, text, project=project, kind=args.kind, origin="chat", **source)
+            if not change(store, target["id"], text, topics=args.topics, **source):
+                add(store, text, project=project, kind=args.kind, origin="chat", topics=args.topics, **source)
             return Remembered(status="updated", text=text, previous=target["text"])
         near, same = similar(text, visible(store, project))
         if same:
@@ -182,7 +201,7 @@ def remember(args, context):
             if near not in known:
                 known.append(near)
             return Remembered(status="similar entry exists", text=near["text"], label=f"m{known.index(near) + 1}")
-        add(store, text, project=project, kind=args.kind, origin="chat", **source)
+        add(store, text, project=project, kind=args.kind, origin="chat", topics=args.topics, **source)
         return Remembered(status="saved", text=text)
     except AppError as error:
         raise ToolFailure("not_stored", str(error)) from None

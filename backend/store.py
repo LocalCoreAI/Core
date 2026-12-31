@@ -63,6 +63,9 @@ MIGRATIONS = (
     ALTER TABLE conversations ADD COLUMN access TEXT NOT NULL DEFAULT 'edit';
     CREATE TABLE core_context(chat TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
         after TEXT NOT NULL, document TEXT NOT NULL);""",
+    """ALTER TABLE memories ADD COLUMN topics TEXT NOT NULL DEFAULT '';
+    ALTER TABLE memories ADD COLUMN uses INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE memories ADD COLUMN used TEXT;""",
 )
 
 

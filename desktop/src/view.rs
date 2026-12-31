@@ -1245,7 +1245,7 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 .snap_within_viewport(true)
                 .style(move |_| panel(skin, skin.surface, 14.)),
             )
-            .push((app.width > 930.).then(|| {
+            .push((app.width > 930. && !(app.leaves().is_some() && app.model().is_some())).then(|| {
                 subtitle(
                     if app.checking {
                         "Connecting…"
@@ -1261,6 +1261,10 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                     skin,
                 )
             }))
+            .push(app.leaves().map(|name| hint(
+                action(format!("Using {name}"), Some(Message::Preferences("Models")), skin, ButtonLook::Quiet),
+                "Chats, attached files and tool results go to this service over the internet",
+            )))
             .push(Space::new().width(Fill));
         if app.inspector_open {
             header = header.push(control(
@@ -1474,11 +1478,38 @@ fn update_banner(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
 /// What someone sees who has just installed Core and has no model connected.
 use crate::model_file::{Part, Step};
 
+/// A model that fits this PC. Ollama fetches it, and only after a click.
+fn starter(app: &CoreApp, live: bool, skin: Skin) -> Option<Element<'_, Message>> {
+    use crate::cloud::Act;
+    let starter = app.desk.starter.as_ref()?;
+    let best = starter.offers.first()?;
+    let ollama = app.servers.as_ref().is_some_and(|all| all.iter().any(|s| s.name == "Ollama"));
+    let mut part = column![
+        text(format!("Fits this PC: {}", best.name)).size(15).font(semibold()),
+        subtitle(format!("You have {}. This model answers questions, reads images and can use tools.", starter.machine()), skin),
+    ]
+    .spacing(8);
+    part = part.push(if !starter.active.is_empty() {
+        row![text(starter.progress()).size(14).width(Fill), action("Stop", Some(Message::Cloud(Act::StopPull)), skin, ButtonLook::Quiet)].align_y(Alignment::Center)
+    } else if ollama {
+        starter.offers.iter().enumerate().fold(row![].spacing(8), |list, (i, offer)| {
+            let look = if i == 0 { ButtonLook::Primary } else { ButtonLook::Line };
+            list.push(action(format!("Get {} · {} GB", offer.name, offer.size), live.then(|| Message::Cloud(Act::Pull(offer.tag.clone()))), skin, look))
+        })
+    } else {
+        row![subtitle("First get Ollama below and start it. Core then offers the download here.", skin)]
+    });
+    if !starter.detail.is_empty() {
+        part = part.push(text(starter.detail.as_str()).size(14).color(skin.bad));
+    }
+    Some(container(part).width(Fill).padding([12, 14]).style(move |_| panel(skin, skin.hover, 10.)).into())
+}
+
 fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let live = app.settings_editable();
     let mut card = column![
         text("Connect a model").size(22).font(semibold()),
-        text("Core does not come with a model. It uses one from a program on this PC, such as Ollama or LM Studio, or runs a GGUF model file itself.")
+        text("Core does not come with a model. Run one on this PC, which is free and private, or use a service on the internet.")
             .size(14.5)
             .color(skin.muted),
     ]
@@ -1507,6 +1538,10 @@ fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
         );
     }
     let started = app.model_file.as_ref().is_some_and(|file| file.needs_program());
+    let empty = servers.iter().all(|s| s.models == 0);
+    if empty && !started {
+        card = card.push(starter(app, live, skin));
+    }
     if servers.is_empty() && !started {
         card = card.push(
             text(if app.servers.is_none() {
@@ -1541,6 +1576,23 @@ fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .padding([12, 14])
             .style(move |_| panel(skin, skin.hover, 10.0)),
         );
+    }
+    if let Some(plan) = app.desk.cloud.as_ref().map(|c| &c.chatgpt) {
+        use crate::cloud::Act;
+        let waiting = plan.state == "waiting";
+        card = card.push(
+            row![
+                action(if waiting { "Waiting for your browser…" } else { "Continue with ChatGPT" }, (live && !waiting).then_some(Message::Cloud(Act::SignIn)), skin, ButtonLook::Line),
+                action("Use an API key", live.then_some(Message::Preferences("Models")), skin, ButtonLook::Quiet),
+                subtitle("These send your chats over the internet.", skin),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+        );
+        if !plan.detail.is_empty() {
+            card = card.push(text(plan.detail.as_str()).size(14).color(skin.bad));
+        }
     }
     let link = |label: &'static str, url: &str| action(label, Some(Message::OpenLink(url.to_owned())), skin, ButtonLook::Line);
     card = card.push(
