@@ -85,6 +85,8 @@ enum Request {
     Chase { #[serde(flatten)] spot: Spot, count: u32 },
     /// Things on the page that Windows has no name for, with their exact places.
     Drawn,
+    /// The thing right beside a place where nothing is, for a place that was read off a picture.
+    Beside(Spot),
     /// Moves the pointer without a click: to a place, or so many thousandths of the window from where it is.
     Move { #[serde(flatten)] spot: Spot, #[serde(default)] across: f64, #[serde(default)] down: f64 },
     Rest,
@@ -458,6 +460,18 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             }
             Ok(json!({"ok": true, "hits": hits}))
         }
+        Request::Beside(spot) => {
+            let (x, y, target) = scene.place(spot)?;
+            let inside = |t: &reader::Target| (t.area.0..t.area.2).contains(&x) && (t.area.1..t.area.3).contains(&y) && !matches!(t.role, "text" | "");
+            if target.is_some() || scene.targets.iter().any(inside) {
+                return Ok(json!({}));
+            }
+            let v = scene.view;
+            // Rounded up, because the way back rounds down.
+            let share = |at: i32, from: i32, to: i32| ((i64::from(at - from) * 1000 + i64::from(to - from) - 1) / i64::from((to - from).max(1))) as i32;
+            let now = eyes::picture(HWND(scene.window as _))?.cut(v);
+            Ok(reflex::beside(&now, (x, y)).map_or(json!({}), |(x, y)| json!({"x": share(x, v.left, v.right), "y": share(y, v.top, v.bottom)})))
+        }
         Request::Drawn => {
             let v = scene.view;
             let now = eyes::picture(HWND(scene.window as _))?.cut(v);
@@ -504,6 +518,7 @@ mod tests {
             r#"{"n":8,"do":"aim","id":2}"#,
             r#"{"n":9,"do":"rest"}"#,
             r#"{"n":10,"do":"shown"}"#,
+            r#"{"n":15,"do":"beside","x":0.5,"y":0.5}"#,
             r#"{"n":13,"do":"strike","x":0.5,"y":0.5,"most":9000}"#,
             r#"{"n":14,"do":"chase","x":0.5,"y":0.5,"count":30}"#,
             r#"{"n":11,"do":"click","id":4,"keep":true}"#,

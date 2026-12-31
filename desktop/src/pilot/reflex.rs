@@ -130,6 +130,43 @@ pub fn drawn(p: &Picture, known: &[(i32, i32)]) -> Vec<RECT> {
     whole
 }
 
+/// The one thing right beside a place that shows nothing but background. A model reads a small thing on a large screen a little off.
+/// `None` when something is drawn at the place itself, when nothing is near, or when it could be two things.
+pub fn beside(p: &Picture, (x, y): (i32, i32)) -> Option<(i32, i32)> {
+    let reach = (p.width as i32 / 50).clamp(16, 52);
+    let around = p.cut(RECT { left: x - reach * 6, top: y - reach * 6, right: x + reach * 6, bottom: y + reach * 6 });
+    let color = |u: i32, v: i32| {
+        let at = (v as usize * around.width + u as usize) * 4;
+        [i32::from(around.pixels[at]), i32::from(around.pixels[at + 1]), i32::from(around.pixels[at + 2])]
+    };
+    let (u, v) = (x - around.area.left, y - around.area.top);
+    if !(6..around.width as i32 - 6).contains(&u) || !(6..around.height as i32 - 6).contains(&v) {
+        return None;
+    }
+    let plain = color(u, v);
+    if (-1..=1).any(|a| (-1..=1).any(|b| far(color(u + a, v + b), plain, 24))) {
+        return None;
+    }
+    let mut near: Vec<(i32, RECT)> = pieces(&around, |a, b| far(color(a, b), plain, 24))
+        .into_iter()
+        .map(|r| {
+            let (a, b) = ((r.left - x).max(x - r.right).max(0), (r.top - y).max(y - r.bottom).max(0));
+            (f64::from(a * a + b * b).sqrt() as i32, r)
+        })
+        .collect();
+    near.sort_by_key(|(gap, _)| *gap);
+    let (gap, thing) = *near.first()?;
+    let (w, h) = size(&thing);
+    // Cut off at the edge means that it is larger than what a small mistake would miss. Inside of a frame is not beside it.
+    let whole = thing.left > around.area.left + GRID && thing.top > around.area.top + GRID && thing.right < around.area.right - GRID && thing.bottom < around.area.bottom - GRID;
+    // The corner of the box around a round thing is beside it as well.
+    let (mx, my) = middle(&thing);
+    let within = (f64::from(x - mx) * 2. / f64::from(w)).powi(2) + (f64::from(y - my) * 2. / f64::from(h)).powi(2) < 1.;
+    let fits = gap <= reach && !within && whole && w >= 16 && h >= 16 && w <= h * 3 && h <= w * 3;
+    let alone = near.get(1).is_none_or(|(next, _)| *next >= gap * 2 + 8);
+    (fits && alone).then(|| middle(&thing))
+}
+
 fn by_change(was: &Picture, now: &Picture, clicked: (i32, i32)) -> Option<(i32, i32)> {
     let all = changes(was, now);
     let inside = |r: &&RECT| (r.left - 6..=r.right + 6).contains(&clicked.0) && (r.top - 6..=r.bottom + 6).contains(&clicked.1);
@@ -174,6 +211,20 @@ mod tests {
         let places: Vec<_> = drawn(&p, &[(165, -235)]).iter().map(middle).collect();
         assert_eq!(places.len(), 1, "one has a name, one is too small");
         assert!((places[0].0 - 430).abs() < 4 && (places[0].1 + 70).abs() < 4);
+    }
+
+    #[test]
+    fn a_place_just_beside_a_thing_means_that_thing() {
+        // The page is 600 wide, so 16 pixels are still a small mistake.
+        let p = page(&[(300, 200, 50, 60)]);
+        let hit = beside(&p, (462, -65)).expect("twelve pixels beside it");
+        assert!((hit.0 - 425).abs() < 5 && (hit.1 + 75).abs() < 5, "{hit:?}");
+        assert!(beside(&p, (453, -75)).is_some(), "three pixels beside it");
+        assert_eq!(beside(&p, (425, -75)), None, "it is on the thing already");
+        assert_eq!(beside(&p, (520, -75)), None, "too far away");
+        assert_eq!(beside(&page(&[(300, 200, 50, 60), (374, 200, 50, 60)]), (462, -75)), None, "which one?");
+        assert_eq!(beside(&page(&[(300, 0, 260, 60)]), (390, -200)), None, "a whole panel");
+        assert_eq!(beside(&p, (100, -300)), None, "the corner of the window");
     }
 
     #[test]

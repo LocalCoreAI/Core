@@ -650,12 +650,17 @@ pub fn look(reader: &Reader, scene: &mut Scene, picture: bool, side: u32) -> Res
         "spot": scene.seen.as_ref().zip(scene.clicked.take()).is_some_and(|(last, at)| seen.differs_at(last, at)),
     });
     if picture {
-        let (bytes, width, height) = seen.jpeg(side)?;
+        let (bytes, width, height) = seen.jpeg(sharp(side, seen.width))?;
         reply["picture"] = json!({"jpeg": base64_lite(&bytes), "width": width, "height": height});
     }
     (scene.view, scene.targets, scene.seen) = (view, targets, Some(seen));
     reply["flashes"] = lit(scene).into();
     Ok(reply)
+}
+
+/// A window that fills a 1440p screen would reach the model with things half as large as those of a small window. It gets more pixels.
+fn sharp(side: u32, width: usize) -> u32 {
+    if width > 1600 { side * 4 / 3 } else { side }
 }
 
 /// The middles of what lit up since the last click, with the time in tenths of a second. Told once.
@@ -995,6 +1000,7 @@ mod tests {
         let list = ordered(vec![at(90, 10, "Edit", "menu"), at(10, 12, "File", "menu"), at(12, 13, "File", "text"), at(5, 80, "", "button"), at(5, 90, "", "field")], 9);
         assert_eq!(list.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["File", "Edit", ""]);
         assert_eq!(share(0, -1440, 0), 1000);
+        assert_eq!((sharp(768, 1280), sharp(768, 1920), sharp(768, 2560), sharp(1024, 2560)), (768, 1024, 1024, 1365));
         assert_eq!(share(-720, -1440, 0), 500);
         assert_eq!(clean("a\r\n b\tc", 9), "a b c");
         assert_eq!(clean("abcdef", 3), "abc…");

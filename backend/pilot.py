@@ -1285,6 +1285,7 @@ class Flight:
         self.steps_done, self.last_said = 0, ""
         self.pressed: tuple | None = None     # what was clicked in this step, as it was before
         self.no_cards: set[str] = set()
+        self.exact: list[str] = []     # places that the helper measured
         self.later: list[str] = []      # what the user said after the task
         self.reminded = 0
         self.missed = False
@@ -1532,10 +1533,14 @@ class Flight:
             # The model hears at once when a step had no effect. Otherwise it repeats it.
             spot = bool(self.screen.get("spot"))
             same = self.plain == before and not self.screen.get("changed") and not spot and all(call.name not in ("look", "read_page", "wait", "watch", "move_mouse", "ask_user", "finish", "do_steps", "note") for call in calls) and not all(output.output.startswith("Not ") for output in outputs)
+            unsure = not same and self.plain == before and not spot and self.screen.get("changed") and calls[-1].name == "click" and outputs[-1].output.startswith("Clicked") and not self.revealed.get("changed")
             if same:
                 outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + " Nothing visible changed."})
             elif self.plain == before and spot and not self.screen.get("changed"):
                 outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + " Only the place you clicked looks different now, so it most likely worked. Do not click it again."})
+            elif unsure:
+                # On a page with moving ads something always changes. That says nothing about the click.
+                outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + " Something else in the window moves, but nothing changed at the place you clicked. Check on the screen whether it worked."})
             elif self.plain == before and self.screen.get("changed") and all(call.name not in ("look", "do_steps") for call in calls):
                 outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + " The window looks different now, so this had an effect."})
             elif not quiet:
@@ -1551,7 +1556,7 @@ class Flight:
                 elif len(there) == 1 and there[0]["state"] in ("on", "off") and not self.screen.get("spot") and not any("did not switch" in output.output for output in outputs):
                     outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + f" It did not switch. It is still {there[0]['state']}."})
             self.turned = self.pressed[0] if turned else None
-            self.missed = bool(same and self.hit_place)      # the next picture shows more
+            self.missed = bool((same or unsure) and self.hit_place)      # the next picture shows more
             self.want_picture |= self.missed
             if same and self.hit_place and (near := self.around(*self.hit_place)):
                 outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + f" There is nothing to click at {self.hit_place[0]},{self.hit_place[1]}. Closest to it: {near}. Use a number, or the y of the line it is in."})
@@ -1559,6 +1564,7 @@ class Flight:
                 # Small models read places off a picture wrongly, and the same way each time.
                 with suppress(Trouble):
                     if places := (await self.helper("drawn")).get("places"):
+                        self.exact = [f"{x},{y}" for x, y in places]
                         outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + " Things without a name or number are drawn at " + "; ".join(f"x {x} y {y}" for x, y in places) + ". These places are exact. If one of them is what you want, click with exactly this x and y, without a target."})
             covered = same and self.pressed and self.covered()
             if covered:
@@ -1802,6 +1808,11 @@ class Flight:
             (a.x, a.y), a.target = self.old[a.target], None
         item = self.item(a.target)
         if name == "click":
+            if not item and a.x is not None and a.y is not None and a.button == "left" and f"{a.x},{a.y}" not in (*self.places, *self.clicked_places, *self.exact):
+                # Before the rules look at it, so that they judge what is really clicked.
+                with suppress(Trouble):
+                    if there := await self.helper("beside", x=a.x / 1000, y=a.y / 1000):
+                        a.x, a.y = there.get("x", a.x), there.get("y", a.y)
             spot = self.spot(a, item)
             pilot.step(describe("click", a.model_dump(), item))
             await self.permit_app()
@@ -1826,6 +1837,8 @@ class Flight:
             self.hit_place = None if item else (a.x, a.y)
             self.pressed = (item["name"], item["role"], item["state"], item["value"]) if item and item["name"] else None
             self.lit, self.places = [], []
+            if not self.planned:
+                self.revealed = {}
             turning = (self.game and (self.flipping or self.ends or not self.planned) and a.button == "left" and not a.double
                        and not (item and (item["role"] in ("field", "tab", "link", "menu item") or item["name"] in self.no_cards)))
             await self.helper("click", **spot, right=a.button == "right", count=2 if a.double else 1, **({"keep": True} if turning else {}))

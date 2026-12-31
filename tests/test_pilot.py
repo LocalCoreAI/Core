@@ -228,13 +228,25 @@ def test_small_variations_of_a_useless_step_end_too(tmp_path):
         assert len(s.did("click")) == 8 and "Four steps in a row" in json.dumps(s.asked[4]["input"])
 
 
-def test_a_drawing_that_changed_is_said(tmp_path):
-    with Session(tmp_path, completed(use("click", 1, x=300, y=700)), finish(2)) as s:
+@pytest.mark.parametrize("spot", [True, False])
+def test_an_ad_that_moves_does_not_make_a_miss_look_like_a_hit(tmp_path, spot):
+    with Session(tmp_path, completed(use("click", 1, x=300, y=700)), finish(2), finish(3)) as s:
         screen = s.desk.screen
-        s.desk.screen = lambda: {**screen(), "changed": True}
+        s.desk.screen = lambda: {**screen(), "changed": True, "spot": spot}
+        play(s, lambda do, fields: {"places": [[320, 690]]} if do == "drawn" else None)
         s.begin()
-        s.until("done")
-        assert "so this had an effect" in json.dumps(s.asked[1]["input"])
+        s.until("done", "failed")
+        said = json.dumps(s.asked[1]["input"])
+        assert ("nothing changed at the place you clicked" in said) is not spot
+        assert ("x 320 y 690" in said) is not spot and ("so this had an effect" in said) is spot
+
+
+def test_a_place_beside_a_thing_is_moved_onto_it(tmp_path):
+    with Session(tmp_path, completed(use("click", 1, x=300, y=700)), finish(2), finish(3)) as s:
+        play(s, lambda do, fields: {"x": 312, "y": 690} if do == "beside" else None)
+        s.begin()
+        s.until("done", "failed")
+        assert all((s.did(do)[0][1]["x"], s.did(do)[0][1]["y"]) == (0.312, 0.69) for do in ("aim", "click"))
 
 
 def test_a_question_waits_for_its_answer(tmp_path):
