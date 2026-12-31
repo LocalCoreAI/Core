@@ -646,3 +646,30 @@ pub fn choose_folder() -> Option<std::path::PathBuf> {
 pub fn choose_folder() -> Option<std::path::PathBuf> {
     None
 }
+
+/// The version of Windows as three numbers. Other systems name only themselves.
+#[cfg(windows)]
+pub fn system_version() -> String {
+    #[repr(C)]
+    struct Info {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut Info) -> i32;
+    }
+    let mut info = Info { size: size_of::<Info>() as u32, major: 0, minor: 0, build: 0, platform: 0, pack: [0; 128] };
+    // Fills in the structure above, whose size it checks.
+    unsafe { RtlGetVersion(&mut info) };
+    format!("{}.{}.{}", info.major, info.minor, info.build)
+}
+
+#[cfg(not(windows))]
+pub fn system_version() -> String {
+    String::new()
+}

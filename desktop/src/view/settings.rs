@@ -1812,7 +1812,7 @@ fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
     let version = padded(kit.words(
         "Core",
         format!(
-            "{} · Windows x64. Unsigned development build. Local data is stored in your Windows profile. Third-party notices are in the application folder.",
+            "{} · Unsigned. Copyright © 2026 jeremymhayes and contributors. Free software under the GNU AGPL 3.0, without any warranty. You may share and change it under that license. Your data stays in your own profile.",
             crate::update::CURRENT
         ),
     ));
@@ -1821,9 +1821,27 @@ fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
         crate::update::build(),
         kit.button("Copy", Some(Message::CopyDiagnostics(format!("Core {} · {}", crate::update::CURRENT, crate::update::build()))), Tone::Soft),
     );
+    let source = kit.row(
+        "Source code",
+        "The full source, the license and the notices of the parts from others.",
+        kit.button("Open GitHub", Some(Message::OpenLink("https://github.com/LocalCoreAI/Core".into())), Tone::Soft),
+    );
+    let problems = kit.group(
+        "Problems",
+        [kit.row(
+            "Report a problem",
+            "Copies a report with the version of Core and Windows, the kind of model server and recent crashes. It holds no chats or file names. Nothing is sent until you paste it.",
+            row![
+                kit.button("Copy report", Some(Message::CopyReport), Tone::Soft),
+                kit.button("Open GitHub", Some(Message::OpenLink("https://github.com/LocalCoreAI/Core/issues/new".into())), Tone::Soft),
+            ]
+            .spacing(8),
+        )],
+    );
     if !app.updatable {
         return vec![
-            kit.card([version, build]),
+            kit.card([version, build, source]),
+            problems,
             kit.group(
                 "Updates",
                 [padded(subtitle(
@@ -1904,7 +1922,7 @@ fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
             .spacing(8),
         ));
     }
-    vec![kit.card([version, build]), kit.group("Updates", updates)]
+    vec![kit.card([version, build, source]), kit.group("Updates", updates), problems]
 }
 
 fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &str) -> Vec<El<'a>> {

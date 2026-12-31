@@ -34,7 +34,8 @@ use crate::{
     sources::site,
 };
 
-const CHAT_WIDTH: f32 = 850.;
+/// A column that is easy to read. The message box has the same edges.
+const CHAT_WIDTH: f32 = 768.;
 const INSPECTOR_DOCK_WIDTH: f32 = 1130.0;
 const BODY: f32 = 17.;
 const LABEL: f32 = 14.;
@@ -830,6 +831,13 @@ fn working_line(app: &CoreApp) -> String {
 
 /// The note about a reply that runs, or that ended out of sight.
 fn working_note(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
+    if app.busy() && !app.away() && !app.asks() && !app.stopping() {
+        // The chat on screen shows the rest.
+        let line = row![dots(app, skin), text("Working").size(14).width(Fill), action("Stop", Some(Message::Stop), skin, ButtonLook::Quiet)]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        return Some(hint(container(line).padding([2, 4]).padding(iced::Padding { top: 2., right: 2., bottom: 2., left: 12. }), "You can read other chats meanwhile. New messages wait until this is done"));
+    }
     let go = |chat: Option<uuid::Uuid>| action("Go there", chat.filter(|_| app.can_browse()).map(Message::Open), skin, ButtonLook::Primary);
     let (line, buttons) = if app.busy() {
         (
@@ -2645,6 +2653,7 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     container(
         column![
             (!app.busy_here() && !app.sidebar_open()).then(|| working_note(app, skin)).flatten(),
+            app.in_core().then(|| core::plan(app, skin)).flatten(),
             form,
             (app.notice.is_some() || (show_hint && app.height > 610.))
                 .then(|| container(text(line).size(13).color(tint)).center_x(Fill))

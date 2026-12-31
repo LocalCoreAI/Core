@@ -72,6 +72,17 @@ begin
     Installed := True;
 end;
 
+{ Chats and settings stay unless the person asks for more. The answer that keeps them is the default. }
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  Data: String;
+begin
+  Data := ExpandConstant('{localappdata}\Core');
+  if (Step = usPostUninstall) and not UninstallSilent and DirExists(Data) then
+    if MsgBox('Also delete your chats, memories, settings and downloads of Core?' + #13#10 + #13#10 + Data + #13#10 + #13#10 + 'This cannot be undone. Models of other programs stay.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      DelTree(Data, True, True, True);
+end;
+
 { Nothing is on screen during an update, so a failed one must still bring Core back. It then says what happened. }
 procedure DeinitializeSetup;
 var

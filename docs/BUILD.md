@@ -21,7 +21,7 @@ The script verifies the runtime kit, builds the native executable, assembles the
 
 Installed copies look for a GitHub release that is not a draft, has a higher version than their own and includes the matching Setup file.
 
-1. Set the version in `desktop/Cargo.toml`, `desktop/Core.rc` (text and FILEVERSION) and `backend/mcp.py`. Add a `CHANGELOG.md` section. A native test fails if they disagree. Use `X.Y.Z`, or `X.Y.Z-alpha.N`, `-beta.N` or `-rc.N`.
+1. Set the version in `desktop/Cargo.toml`, `desktop/Core.rc` (text and FILEVERSION) and `backend/__init__.py`. Add a `CHANGELOG.md` section. A native test fails if they disagree. Use `X.Y.Z`, or `X.Y.Z-alpha.N`, `-beta.N` or `-rc.N`.
 2. Run the tests and Build.ps1. Create a draft release tagged `vVERSION`, attach `Core-Setup-VERSION-x64.exe` with its unchanged name, then publish. Final versions are only offered other final versions.
 3. The repository must be public for updates to work. Core sends no GitHub credentials.
 

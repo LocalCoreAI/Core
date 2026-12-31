@@ -84,6 +84,6 @@ The desktop app is written in Rust with Iced. A local Python service handles cha
 
 ## License
 
-Core is free to use, change and share under the [MIT License](LICENSE). Third-party parts keep their own licenses, which Setup installs in the `notices` folder. Models have their own terms.
+Core is free and open source under the [GNU AGPL 3.0](LICENSE). You may use, change and share it. If you publish a changed version, or offer one over a network, you must publish its source under the same license, [credit Core](NOTICE) and use another name. Versions up to Alpha 10 were under the MIT License. Third-party parts keep their own licenses, which Setup installs in the `notices` folder. Models have their own terms.
 
 <sub>The screenshots are drawn by the Alpha 9 app itself with made-up examples.</sub>

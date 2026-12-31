@@ -287,16 +287,6 @@ impl Step {
     fn quiet(&self) -> bool {
         self.state == State::Done && matches!(self.kind, Kind::Folder | Kind::Read | Kind::Search)
     }
-
-    /// Whether the detail is on screen before anyone asks for it.
-    pub fn opens(&self) -> bool {
-        match self.state {
-            State::Failed => true,
-            State::Running => self.kind == Kind::Run,
-            State::Done => matches!(&self.detail, Detail::Diff(lines) if lines.len() <= 24),
-            _ => false,
-        }
-    }
 }
 
 impl Work {
@@ -399,10 +389,10 @@ mod tests {
             panic!("{:?}", work.lines)
         };
         assert_eq!((a.as_str(), b.as_str(), group.len()), ("Start", "Fixing", 2));
-        assert_eq!((edit.verb, edit.stat.as_str(), edit.opens()), ("Edited", "+1 −1", true));
+        assert_eq!((edit.verb, edit.stat.as_str()), ("Edited", "+1 −1"));
         assert_eq!(edit.detail, Detail::Diff(vec![('@', "@@ -1 +1 @@".into()), ('-', "old".into()), ('+', "new".into())]));
         assert_eq!((run.verb, run.stat.as_str(), run.state), ("Ran", "exit 1  ·  1 min 1 s", State::Failed));
-        assert_eq!((denied.verb, denied.state, denied.opens()), ("You declined", State::Declined, false));
+        assert_eq!((denied.verb, denied.state), ("You declined", State::Declined));
     }
 
     #[test]

@@ -38,7 +38,7 @@ Start `llama-server` with `--jinja` and `-c 16384` or more. Core looks at ports 
 
 This is what Core is built and tested with, using Swift Qwen4 35B A3B IQ4_XS on a Radeon RX 9070 XT. Its default address is `http://127.0.0.1:8080/v1`. Core shows it with a **Connect** button when it runs on that port.
 
-Core can also start PolyStrata by itself. This only works with one exact version, the poly.18 Windows HIP build in `%USERPROFILE%\AI Harness\PolyStrata\terminal`, with a matching profile and both model files. Core checks the server and engine files before it runs them. With any other version, start PolyStrata yourself.
+Core can also start PolyStrata by itself. This only works with one exact version, the poly.18 Windows HIP build in `%USERPROFILE%\Core\PolyStrata\terminal`, with a matching profile and both model files. Core checks the server and engine files before it runs them. With any other version, start PolyStrata yourself.
 
 ### What works with which server
 

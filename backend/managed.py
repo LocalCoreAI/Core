@@ -139,12 +139,18 @@ class Engine:
             self.process = None
 
 
+def home():
+    """Where PolyStrata is kept. The folder had another name before."""
+    places = [Path.home()/name/"PolyStrata/terminal" for name in ("Core", "AI Harness")]
+    return next((place for place in places if place.is_dir()), places[0])
+
+
 class Manager:
     """Only manage the configured local installation when the default port is vacant."""
     def __init__(self, folder, terminal=None, engines=engines):
         self.engines = engines
         self.folder = Path(folder)
-        self.terminal = terminal or Path.home()/"AI Harness/PolyStrata/terminal"
+        self.terminal = terminal or home()
         self.engine = None
         self.allocation = None
         self.task = None

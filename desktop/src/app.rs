@@ -649,6 +649,7 @@ pub enum Message {
     Copy(Uuid, bool),
     Select(Uuid, bool),
     CopyDiagnostics(String),
+    CopyReport,
     CopyCode(String),
     Rename,
     RenameInput(String),
@@ -4074,6 +4075,12 @@ impl CoreApp {
                     self.flash("Copied");
                     return clipboard::write(value);
                 }
+            }
+            Message::CopyReport => {
+                let server = self.inference.as_ref().map_or("none", |p| if self.runs_file() { "llama.cpp, run by Core" } else { p.kind.as_str() }).to_owned();
+                let system = format!("{} {}", std::env::consts::OS, crate::chrome::system_version());
+                self.notice = Some("The report is copied. Paste it on GitHub and read it before you send it.".into());
+                return iced::clipboard::write(crate::report::text(&system, &server));
             }
             Message::CopyDiagnostics(data) => {
                 self.flash("Diagnostics copied");

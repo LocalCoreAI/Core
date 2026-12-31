@@ -1,0 +1,22 @@
+Core
+Copyright (C) 2026 jeremymhayes and the contributors to Core
+https://github.com/LocalCoreAI/Core
+
+Core is free software: you can redistribute it and/or modify it under the terms
+of the GNU Affero General Public License, version 3, as published by the Free
+Software Foundation. It comes WITHOUT ANY WARRANTY. The full text is in LICENSE.
+
+Additional terms under section 7 of that license:
+
+1. Credit (7b). Copies and modified versions must keep this notice. If they have
+   a user interface, its About page or legal notices must say: "Based on Core by
+   jeremymhayes, https://github.com/LocalCoreAI/Core".
+2. Origin (7c). Modified versions must be marked as changed and must not be
+   presented as the original Core.
+3. Names (7e). The license gives no right to use the names "Core" by LocalCoreAI
+   or "LocalCoreAI", or the Core logo, as the name or logo of another product.
+   Saying truthfully that something is based on Core is fine.
+
+Core up to version 0.1.0-alpha.10 was published under the MIT License. Copies of
+those versions stay under it. Parts from others keep their own licenses, listed
+in the notices folder of the installed app and in installer/notices.

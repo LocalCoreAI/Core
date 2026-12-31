@@ -107,9 +107,27 @@ async def run(data, checking=False):
                     raise RuntimeError("Core service terminated unexpectedly.")
                 if waiter.result()==0:
                     break
+                record(data, f"window closed with code {waiter.result() & 0xffffffff:#x}")
         finally:
             server.should_exit = True
             await task
+
+
+def record(data, what, exc=None):
+    """Adds a crash to the log. Only places in the code, because a message can hold words from a chat."""
+    import traceback
+    from backend import __version__ as version
+    lines = [f"[{int(time.time())}] {what} · Core {version}"]
+    if exc is not None:
+        lines += [f"  {type(exc).__name__}"] + [f"  {Path(f.filename).name}:{f.lineno} {f.name}" for f in traceback.extract_tb(exc.__traceback__)[-12:]]
+    try:
+        path = Path(data)/"crash.log"
+        if path.exists() and path.stat().st_size > 200*1024:
+            path.unlink()
+        with path.open("a", encoding="utf8") as log:
+            log.write("\n".join(lines)+"\n")
+    except OSError:
+        pass
 
 
 def main():
@@ -121,7 +139,11 @@ def main():
         except OSError:
             ctypes.windll.user32.MessageBoxW(None, 'Close the existing Core session first.', 'Core', 48)
             return
-        asyncio.run(run(data))
+        try:
+            asyncio.run(run(data))
+        except Exception as exc:
+            record(data, "service", exc)
+            raise
 
 
 if __name__ == '__main__':

@@ -470,7 +470,7 @@ if __name__ == "__main__":
     runner = commands.add_parser("run")
     runner.add_argument("--root", default=str(HERE.parent))
     runner.add_argument("--engine", required=True)
-    runner.add_argument("--terminal", default=str(Path.home() / "AI Harness/PolyStrata/terminal"))
+    runner.add_argument("--terminal", default=str(Path.home() / "Core/PolyStrata/terminal"))
     runner.add_argument("--engine-python", default=sys.executable, help="a Python with the packages of the engine, such as runtime/python.exe of an installed Core")
     runner.add_argument("--cases")
     runner.add_argument("--quick", action="store_true", help="leave out the runs without the instruction")

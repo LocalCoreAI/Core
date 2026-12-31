@@ -285,7 +285,7 @@ if __name__ == "__main__":
     runner.add_argument("--out", required=True)
     runner.add_argument("--keep", help="folder for the finished projects and full logs")
     runner.add_argument("--engine", help="file name of an installed engine profile to start")
-    runner.add_argument("--terminal", default=str(Path.home() / "AI Harness/PolyStrata/terminal"))
+    runner.add_argument("--terminal", default=str(Path.home() / "Core/PolyStrata/terminal"))
     runner.add_argument("--engine-python", default=sys.executable, help="a Python with the packages of the engine, such as runtime/python.exe of an installed Core")
     runner.set_defaults(key="")
     commands.add_parser("report").add_argument("file")

@@ -12,6 +12,7 @@ mod math;
 mod model_file;
 mod ocr;
 mod pictures;
+mod report;
 #[cfg(windows)]
 mod pilot;
 mod sources;
@@ -121,6 +122,7 @@ fn main() -> iced::Result {
             std::process::exit(1);
         });
     }
+    report::watch();
     let _ = tracing_subscriber::fmt().with_ansi(false).try_init();
     iced::application(app::CoreApp::boot, app::CoreApp::update, view::render)
         .title("Core")

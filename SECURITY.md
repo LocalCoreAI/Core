@@ -35,8 +35,6 @@ If you choose a model file, Core runs it with llama.cpp. When you press Get, it 
 
 If you turn on automatic updates, the desktop app contacts GitHub over HTTPS, separately from the service and its offline mode. GitHub receives your IP address and the Core version. Core only accepts Setup files from this repository's releases and checks each one against the SHA-256 published by GitHub, once after downloading and again before running it. Updates are not signed with a separate key, so they are only as trustworthy as this repository's GitHub account.
 
-Report sensitive issues directly to the repository owner. Do not upload profiles, tokens, private prompts, diagnostic dumps or raw exports to an issue. The application is an unsigned alpha and has not had an independent security audit.
-
 Attached files are read on this computer by a separate process with memory and time limits. It never runs macros, scripts or links in a file. Core keeps the extracted text, not the file, and leaves your original untouched. Text in a file is untrusted, like a web page, and cannot grant permissions. While web search is on, the model could put words from a file into a search, so turn it off for confidential files.
 
 Dictation runs on this computer. The sound stays in memory and is dropped after each phrase. Speech recognition is an optional 0.5 GB download from the sherpa-onnx releases on GitHub, checked against SHA-256 values built into Core.
@@ -44,3 +42,9 @@ Dictation runs on this computer. The sound stays in memory and is dropped after 
 Memories are plaintext in the same database as the chats. Core refuses text that looks like a password, key, card or identity number, but the check cannot catch everything. Deleting a memory removes it from later chats. The message it came from, backups and exports keep it. Turn memory off in Settings → Projects & memory.
 
 Images you attach are read on this computer. Core stores a reduced copy without the original file’s hidden details, such as location, in the same plaintext database as the chat. Image support is an optional 0.9 GB download from Hugging Face. Core starts it only when you press Download, and uses the file only if its SHA-256 matches the one built into Core. Text inside an image is untrusted, like text on a web page.
+
+`crash.log` in the profile lists crashes of Core: the time, the version and the places in the code. It leaves out messages, because they can hold words from a chat. Core sends nothing by itself.
+
+## Report a security problem
+
+Use [private reporting on GitHub](https://github.com/LocalCoreAI/Core/security/advisories/new), not a public issue. Say what is affected, how to repeat it and what an attacker gains. Leave out profiles, tokens, private prompts and raw exports. Only the newest version gets fixes. Core is an unsigned alpha and has not had an independent security audit.

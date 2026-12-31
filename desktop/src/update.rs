@@ -242,7 +242,7 @@ pub async fn check() -> Result<Option<Offer>, String> {
     look(&source(), Version::current()).await
 }
 
-fn profile() -> Option<PathBuf> {
+pub(crate) fn profile() -> Option<PathBuf> {
     match std::env::var_os("CORE_DATA") {
         Some(data) => Some(data.into()),
         None => Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Core")),
@@ -528,8 +528,8 @@ mod tests {
                 format!("FILEVERSION {a},{b},{c},{}", current.build),
             ),
             (
-                include_str!("../../backend/mcp.py"),
-                format!("version=\"{CURRENT}\""),
+                include_str!("../../backend/__init__.py"),
+                format!("__version__ = \"{CURRENT}\""),
             ),
             (include_str!("../../CHANGELOG.md"), format!("## {CURRENT} ")),
         ] {
