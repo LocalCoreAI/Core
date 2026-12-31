@@ -233,6 +233,10 @@ impl Reader {
 
     /// The control that has the keyboard.
     pub fn keyboard(&self) -> Option<Target> {
+        // Windows would answer for the desktop of the user, after two seconds.
+        if super::hidden() {
+            return None;
+        }
         unsafe { self.ui.GetFocusedElementBuildCache(&self.wanted) }.ok().and_then(|e| Self::describe(&e).ok()).map(|(target, ..)| target)
     }
 
@@ -331,6 +335,10 @@ impl Reader {
     pub fn empty(&self, x: i32, y: i32) -> bool {
         let clear = || unsafe {
             let value: IUIAutomationValuePattern = self.box_at(x, y)?.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+            // Setting it takes a browser two seconds there.
+            if value.CurrentValue().ok()?.is_empty() {
+                return Some(());
+            }
             value.SetValue(&windows::core::BSTR::new()).ok()
         };
         clear().is_some()
@@ -366,6 +374,9 @@ impl Reader {
     }
 
     pub fn password_focused(&self) -> bool {
+        if super::hidden() {
+            return false;
+        }
         unsafe { self.ui.GetFocusedElementBuildCache(&self.wanted).and_then(|e| e.CachedIsPassword()) }.is_ok_and(|p| p.as_bool())
     }
 }
@@ -613,9 +624,11 @@ pub fn look(reader: &Reader, scene: &mut Scene, picture: bool, side: u32) -> Res
             }
         }
     }
-    let text = joined(text);
+    let mut text = joined(text);
     beside(&mut usable, &text);
-    belongs(&mut usable, &text);
+    belongs(&mut usable, &text, 24);
+    let all = text.clone();
+    belongs(&mut text, &all, 12);
     let mut targets = ordered(usable, CONTROLS);
     let count = targets.len();
     targets.extend(ordered(text, LINES));
@@ -693,17 +706,16 @@ fn beside(usable: &mut [Target], text: &[Target]) {
 }
 
 /// A shop has "Add to cart" under every product. Without the words around it, one is like the other.
-fn belongs(usable: &mut [Target], text: &[Target]) {
-    const MOST: usize = 24;
+fn belongs(usable: &mut [Target], text: &[Target], most: usize) {
     let mut often = std::collections::HashMap::new();
     // A browser names what is on its page twice.
     let mut once = std::collections::HashSet::new();
-    for t in usable.iter().filter(|t| matches!(t.role, "button" | "link") && !t.name.is_empty() && once.insert((t.name.clone(), t.x / 8, t.y / 8))) {
+    for t in usable.iter().filter(|t| matches!(t.role, "button" | "link" | "text") && !t.name.is_empty() && once.insert((t.name.clone(), t.x / 8, t.y / 8))) {
         *often.entry((t.role, t.name.clone())).or_insert(0usize) += 1;
     }
     let mut groups: Vec<_> = often.into_iter().filter(|(_, n)| *n > 1).collect();
     groups.sort_by_key(|(key, n)| (*n, key.1.clone()));
-    let mut left = MOST;
+    let mut left = most;
     for ((role, name), n) in groups {
         if n > left {
             break;
@@ -714,11 +726,11 @@ fn belongs(usable: &mut [Target], text: &[Target]) {
             let (l, _, r, _) = t.area;
             // In a table, the words are in the same row. The next twin to the left has its own.
             let edge = twins.iter().filter(|(x, y)| *x < l && (y - t.y).abs() <= 16).map(|(x, _)| *x).max().unwrap_or(i32::MIN);
-            let mut words: Vec<&Target> = text.iter().filter(|w| (w.y - t.y).abs() <= 16 && w.x < l && w.area.0 > edge && !w.name.is_empty()).collect();
+            let mut words: Vec<&Target> = text.iter().filter(|w| (w.y - t.y).abs() <= 16 && w.x < l && w.area.0 > edge && !w.name.is_empty() && w.name != name).collect();
             if words.is_empty() {
                 // On a card, they are above it, down from the twin before.
                 let top = twins.iter().filter(|(x, y)| *y < t.y - 16 && (l..r).contains(x)).map(|(_, y)| *y + 12).max().unwrap_or(i32::MIN).max(t.y - 420);
-                words = text.iter().filter(|w| (top..t.y).contains(&w.y) && w.area.0 < r + 40 && w.area.0 > l - 60 && !w.name.is_empty()).collect();
+                words = text.iter().filter(|w| (top..t.y).contains(&w.y) && w.area.0 < r + 40 && w.area.0 > l - 60 && !w.name.is_empty() && w.name != name).collect();
                 // The words nearest to the button matter. A heading of the page is far away.
                 words.sort_by_key(|w| -w.y);
                 let mut last = t.area.1;
@@ -871,13 +883,18 @@ mod tests {
             usable.push(at("button", "Add to cart", left, top + 80, 120, 36));
         }
         usable.push(at("button", "Checkout", 20, 700, 120, 36));
-        belongs(&mut usable, &text);
+        belongs(&mut usable, &text, 24);
         assert_eq!(usable.iter().map(|t| t.value.as_str()).collect::<Vec<_>>(), ["for “Aria, $39”", "for “Quiet, $189”", "for “Hush, $129”", ""]);
         // Rows of a table.
         let text = [at("text", "report", 20, 100, 90, 20), at("text", "invoice", 20, 140, 90, 20)];
         let mut usable = vec![at("button", "Open", 200, 98, 60, 24), at("button", "Open", 200, 138, 60, 24)];
-        belongs(&mut usable, &text);
+        belongs(&mut usable, &text, 24);
         assert_eq!((usable[0].value.as_str(), usable[1].value.as_str()), ("for “report”", "for “invoice”"));
+        // Cards of which the page says no more than their words.
+        let mut text = vec![at("text", "Verbal Memory", 20, 100, 120, 20), at("text", "Test yourself", 20, 130, 90, 20), at("text", "Aim Trainer", 20, 200, 120, 20), at("text", "Test yourself", 20, 230, 90, 20)];
+        let all = text.clone();
+        belongs(&mut text, &all, 12);
+        assert_eq!(text.iter().map(|t| t.value.as_str()).collect::<Vec<_>>(), ["", "for “Verbal Memory”", "", "for “Aim Trainer”"]);
     }
 
     #[test]

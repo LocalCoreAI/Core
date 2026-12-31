@@ -438,9 +438,15 @@ def test_only_what_changed_is_read_again():
     third = shop("Ada", "Dee", "Cy")
     third["controls"][0]["value"] = "open"
     assert 'now: 1 button "Menu entry number 0" = "open"' in view.read(third)
-    # Another window is read as a whole, with the numbers of the helper.
+    # Another window is read as a whole. Its numbers are new, so that one from the first window hits nothing here.
     other = shop("Ada", window=8)
-    assert "Menu entry number 3" in view.read(other) and other["controls"][-1]["id"] == other["controls"][-1]["ref"] == 32
+    assert "Menu entry number 3" in view.read(other) and other["controls"][-1]["ref"] == 32 and other["controls"][0]["id"] == 39
+    # Back in the first one, its list still holds.
+    back = shop("Ada", "Dee", "Eve")
+    back["controls"][0]["value"] = "open"
+    text = view.read(back)
+    assert "You are back where you were before. The list that begins with number 1 " in text and 'new: 71 text line "Eve"' in text and "Menu entry number 3" not in text
+    assert back["controls"][0]["id"] == 1
 
 
 def test_equal_buttons_without_names_around_them_are_never_mixed_up():
@@ -610,7 +616,7 @@ def test_a_picture_comes_only_when_it_is_asked_for(tmp_path, monkeypatch):
     with Session(tmp_path, completed(use("look", 1)), completed(use("look", 2)), completed(use("scroll", 3, direction="down")), completed(use("scroll", 4, direction="up")), finish(5), finish(6)) as s:
         s.begin("Look around here for the blue one, then tell me")
         s.until("done")
-        assert [bool(fields.get("picture")) for _, fields in s.did("look")][:5] == [False, True, True, False, False]
+        assert [bool(fields.get("picture")) for _, fields in s.did("look")][:4] == [False, True, False, False], "a second look at the same screen shows nothing new"
 
 
 def test_select_all_and_type_is_one_checked_replace():
@@ -1298,3 +1304,207 @@ def test_a_typing_game_without_a_box_does_not_write_into_the_address_field(tmp_p
         s.begin("Do the typing test")
         s.until("done")
         assert [(f["text"], f.get("play"), f.get("id")) for _, f in s.did("type")] == [("the quick", True, None)] and not s.did("click")
+
+
+@pytest.mark.parametrize("words,stopped,rest", [
+    ("No, stop, stop, stop.", True, ""), ("Okay. Uh, stop. You did good.", True, "You did good."), ("Alright, stop.", True, ""), ("Nope, stop. Stop", True, ""),
+    ("No stop stop stop I want you to go to a new tab", True, "I want you to go to a new tab"), ("um stop go back to the main page", True, "go back to the main page"),
+    ("Stop the music.", False, "Stop the music."), ("Tell Sam to stop.", False, "Tell Sam to stop."), ("Go to the next stop on the map", False, "Go to the next stop on the map")])
+def test_stop_is_understood_as_people_say_it(words, stopped, rest):
+    assert pilot_module.last_words(words) == (stopped, rest)
+
+
+def test_a_new_order_ends_a_row_of_equal_clicks(tmp_path):
+    with Session(tmp_path, *[completed(use("click", n, target=3)) for n in range(1, 7)], completed(use("click", 7, target=5)), finish(8), finish(9)) as s:
+        def answers(do, fields):
+            s.desk.saved = len(s.did("click")) % 2 == 1
+            if do == "click" and len(s.did("click")) == 3:
+                s.pilot.words.append("Now go to the message box")
+        play(s, answers)
+        s.begin("Click the button again and again")
+        s.until("done", "failed")
+        said = json.dumps(s.asked[4]["input"], ensure_ascii=False)
+        assert "This comes first" in said and "Do that now." in said and len([1 for _, f in s.did("click") if f.get("id") == 3]) <= 5
+
+
+def test_continue_takes_up_the_last_task(tmp_path):
+    with Session(tmp_path, finish(1), finish(2), finish(3), finish(4)) as s:
+        s.begin("Write the five newest versions into the table")
+        s.until("done")
+        s.begin("Continue.")
+        s.until("done")
+        assert "It goes on with what the user said before: Write the five newest versions" in json.dumps(s.asked[-1]["input"])
+
+
+def test_the_same_look_again_is_not_done(tmp_path):
+    with Session(tmp_path, *[completed(use("move_mouse", n, x=361 + n % 2, y=242)) for n in range(1, 5)], finish(5), finish(6)) as s:
+        s.begin("Find the date of the release")
+        s.until("done", "failed")
+        assert len(s.did("move")) == 1 and "nothing has changed since" in json.dumps(s.asked[2]["input"])
+
+
+def test_a_page_that_was_read_brings_only_the_news():
+    from backend.pilot import page_news, page_text
+    old = "\n".join(f"Message {n}: something about topic {n}" for n in range(400))
+    assert "exactly the text" in page_news(old, old)
+    assert page_news(old + "\nHelper: Task 2, save the sheet", old).endswith("Helper: Task 2, save the sheet")
+    assert page_news("Something else\n" * 50, old) is None
+    # In a chat, the end is what matters.
+    assert "Message 399" in page_text(old, "", 0, newest=True) and "Message 0:" in page_text(old, "", 0) and "Message 0:" in page_text(old, "", 1, newest=True)
+
+
+def test_notes_stay_when_old_screens_go():
+    from backend.pilot import Memory
+    memory = Memory("m", 30_000)
+    memory.say("said", "The task: x")
+    memory.notes = "Alpha 6: Dec 29"
+    memory.trim()
+    assert "Alpha 6: Dec 29" in memory.items[-1][1].content
+
+
+WINDOW = [control(41, "button", "Minimize", x=900, y=10), control(42, "button", "Close", x=980, y=10), control(43, "button", "Close", x=200, y=10), control(44, "button", "New Tab", x=230, y=10),
+          control(45, "button", "Back", x=20, y=40)]
+
+
+@pytest.mark.parametrize("task,did,left", [
+    ("Go back.", ("click", 45), False), ("Okay, open a new tab.", ("click", 44), False), ("Close Order Desk", None, None), ("Close Orderdesk.", ("click", 42), False),
+    ("Scroll down a bit", ("scroll", 3), False), ("Go to a new tab and search for shoes", ("click", 44), True), ("Go back to the main page.", None, None), ("Close all my tabs", None, None)])
+def test_plain_orders_need_no_model(tmp_path, task, did, left):
+    with Session(tmp_path, finish(1), finish(2)) as s:
+        screen = s.desk.screen
+
+        def framed():
+            whole = screen()
+            whole["controls"] += WINDOW
+            whole["title"] += str(len(s.desk.log)) if s.did("click") else ""
+            return whole
+        s.desk.screen = framed
+        s.begin(task)
+        s.until("done", "failed")
+        acted = [(do, f.get("id") or f.get("down")) for do, f in s.did("click", "scroll")]
+        assert acted == ([did] if did else [])
+        asked = [one for one in s.asked if "The task: " in json.dumps(one["input"])]
+        assert bool(asked) == (did is None or left)
+
+
+def test_what_the_user_starts_with_an_assistant_needs_no_second_yes(tmp_path):
+    from backend.pilot_rules import GO, judge
+    screen = {"app": "chatgpt.exe", "title": "ChatGPT", "text": []}
+    box = {"name": "Work with ChatGPT", "role": "field"}
+    send = {"text": "The date is Dec 31", "enter": True}
+    assert judge("type", send, box, screen, "risky", "Go to ChatGPT and do what it wants") is GO
+    assert judge("type", send, box, screen, "risky", "Mute the photos channel").kind == "ask"
+    assert judge("type", send, {"name": "Message #general", "role": "field"}, {**screen, "app": "discord.exe"}, "risky", "Go to ChatGPT and do what it wants").kind == "ask"
+    files, bar = {"app": "explorer.exe", "title": "Home", "text": []}, {"name": "Address Bar", "role": "field"}
+    (tmp_path / "run.exe").write_bytes(b"")
+    for text, kind in (("This PC", "go"), (str(tmp_path), "go"), (str(tmp_path / "run.exe"), "ask"), ("calc", "ask"), ("https://example.com/x.exe", "ask")):
+        assert judge("type", {"text": text, "enter": True}, bar, files, "risky", "Open the folder").kind == kind, text
+
+
+def test_reflexes_are_for_games_only(tmp_path):
+    steps = [{"do": "click", "target": "500,400"}, {"do": "click_change", "target": "500,400"}, {"do": "chase", "target": "300,300"}]
+    for task, done in (("Do the reaction test", ["click", "strike", "chase"]), ("Save the order", ["click"])):
+        folder = tmp_path / task[:4]
+        folder.mkdir()
+        with Session(folder, completed(use("do_steps", 1, steps=steps)), finish(2), finish(3)) as s:
+            play(s, lambda do, fields: {"clicked": True} if do == "strike" else {"hits": 30} if do == "chase" else None)
+            s.begin(task)
+            s.until("done")
+            assert [do for do, _ in s.did("click", "strike", "chase")] == done
+
+
+def test_a_target_that_jumps_is_followed_and_a_button_is_no_card(tmp_path):
+    calls = completed(use("click", 1, x=200, y=300)), completed(use("click", 2, target=3)), completed(use("click", 3, target=3)), finish(4), finish(5)
+    with Session(tmp_path, *calls) as s:
+        play(s, lambda do, fields: ({"changed": True, "blank": True, "like": [], "name": "", "jumped": [700, 410]} if len(s.did("click")) == 1 else
+                                    {"changed": True, "blank": False, "like": [], "name": "Save draft", "jumped": None}) if do == "shown" else None)
+        s.begin("Do the aim trainer")
+        s.until("done")
+        assert 'jumped to 700,410' in outputs(s, 1) and '"do": "chase", "target": "700,410"' in outputs(s, 1)
+        assert "Turned over" not in outputs(s, 2) and len(s.did("shown")) == 2
+
+
+def test_a_pop_up_that_catches_clicks_is_named(tmp_path):
+    with Session(tmp_path, completed(use("click", 1, target=4)), finish(2), finish(3)) as s:
+        screen, s.desk.stuck = s.desk.screen, True
+
+        def shut():
+            whole = screen()
+            whole["controls"] += [control(41, "button", "Close", x=980, y=10), control(42, "field", "Address and search bar", x=300, y=50), control(43, "button", "Close", x=600, y=300)]
+            return whole
+        s.desk.screen = shut
+        s.begin("Delete the order")
+        s.until("asking")
+        s.answer(True)
+        s.until("done", "failed")
+        assert "To close that one first, try 43." in outputs(s, 1)
+
+
+def test_a_wait_in_a_game_ends_when_the_answer_box_is_there(tmp_path):
+    steps = [{"do": "wait", "text": "9"}, {"do": "type", "text": "4871", "enter": True}, {"do": "wait"}, {"do": "type", "text": "93", "enter": True}]
+    with Session(tmp_path, completed(use("do_steps", 1, steps=steps)), finish(2), finish(3)) as s:
+        screen, looks = s.desk.screen, []
+
+        def later():
+            looks.append(1)
+            whole = screen()
+            whole["controls"] = [control(9, "field", "Answer")] if len(looks) > 4 else [control(8, "text line", "4871")]
+            return whole
+        s.desk.screen = later
+        s.begin("Play the number memory game")
+        s.until("done", "failed")
+        assert len(s.did("type")) == 1, "it could not know the next number"
+        assert s.did("type")[0][1]["text"] == "4871" and s.did("type")[0][1]["id"] == 9
+
+
+def test_a_box_is_not_clicked_before_it_is_written_into():
+    from backend.pilot import Step, tidy
+    steps = [Step(do="click", target="5"), Step(do="type", target="5", text="A"), Step(do="click", target="6"), Step(do="type", target="7", text="B")]
+    assert [(s.do, s.target) for s in tidy(steps)] == [("type", "5"), ("click", "6"), ("type", "7")]
+
+
+def test_the_number_of_a_tab_works_on_the_next_page(tmp_path):
+    pages = [("Helper", [control(3, "tab", "Sheet - Memory usage - 20 MB"), control(4, "button", "Next"), control(5, "button", "Send")]),
+             ("Sheet", [control(3, "button", "Print"), control(4, "button", "Undo"), control(5, "button", "Redo"), control(6, "tab", "Sheet - Memory usage - 31 MB"), control(7, "button", "Send"), control(8, "button", "Send")])]
+    with Session(tmp_path, completed(use("click", 1, target=4)), completed(use("click", 2, target=3)), completed(use("click", 3, target=5)), finish(4), finish(5)) as s:
+        def page():
+            title, controls = pages[bool(s.did("click"))]
+            return {"app": "chrome.exe", "title": title, "window": 7, "controls": [dict(item) for item in controls], "text": [], "windows": [], "fps": 30}
+        s.desk.screen = page
+        s.begin("Go to the sheet")
+        s.until("done", "failed")
+        assert [f["id"] for _, f in s.did("click")] == [4, 6], "the tab is found again, and one of two equal buttons is not guessed"
+
+
+def test_numbers_are_not_used_again_after_a_trim():
+    from backend.pilot import Memory
+    memory = Memory("m", 30_000)
+    memory.view.read(shop("Ada"))
+    top = memory.view.top
+    memory.trim()
+    screen = shop("Bob")
+    memory.view.read(screen)
+    assert min(item["id"] for item in screen["controls"]) == top + 1
+
+
+def test_texts_one_by_one_get_a_hint(tmp_path):
+    with Session(tmp_path, completed(use("type_text", 1, text="Ada", target=1)), completed(use("type_text", 2, text="Hello", target=5)), finish(3), finish(4)) as s:
+        s.begin("Fill in the form")
+        s.until("done", "failed")
+        assert "do_steps" not in outputs(s, 1) and "fill all of them now in one do_steps" in outputs(s, 2)
+
+
+def test_reaction_rounds_end_with_the_test(tmp_path):
+    steps = [{"do": "click", "target": "500,400"}, *[{"do": "click_change", "target": "500,400"}] * 4]
+    with Session(tmp_path, completed(use("do_steps", 1, steps=steps)), finish(2), finish(3)) as s:
+        screen = s.desk.screen
+
+        def results():
+            whole = screen()
+            whole["text"] = [control(6, "text", ["Click to start", "21 ms. Click to go on.", "Average 20 ms. The test is over."][min(len(s.did("strike")), 2)], x=300, y=500)]
+            return whole
+        s.desk.screen = results
+        play(s, lambda do, fields: {"clicked": True} if do == "strike" else None)
+        s.begin("Do the reaction test")
+        s.until("done", "failed")
+        assert len(s.did("strike")) == 2 and "21 ms" in outputs(s, 1) and "That looks like the end. The 2 after it were not done." in outputs(s, 1)

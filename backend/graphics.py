@@ -14,6 +14,7 @@ class Use:
     total: int           # of the card, in MiB, like all of these
     taken: int           # by every program
     own: int             # by the engine, on the card
+    outside: int = 0     # by the engine, in system memory
 
     @property
     def free(self) -> int:
@@ -61,7 +62,8 @@ def use(pid: int) -> Use | None:
         return None
     from .starter import graphics
     try:
-        own, cards = counters(rf"\GPU Process Memory(pid_{pid}_*)\Dedicated Usage", r"\GPU Adapter Memory(*)\Dedicated Usage")
+        own, cards, outside = counters(rf"\GPU Process Memory(pid_{pid}_*)\Dedicated Usage", r"\GPU Adapter Memory(*)\Dedicated Usage",
+                                       rf"\GPU Process Memory(pid_{pid}_*)\Shared Usage")
     except (OSError, AttributeError):
         return None
     if not own:
@@ -69,7 +71,7 @@ def use(pid: int) -> Use | None:
     name, most = max(own.items(), key=lambda item: item[1])
     card = re.search(r"luid_\w+", name)
     total, taken = round(graphics() * 1024), cards.get(card[0]) if card else None
-    return Use(total, taken // MIB, most // MIB) if total and taken else None
+    return Use(total, taken // MIB, most // MIB, outside.get(name, 0) // MIB) if total and taken else None
 
 
 def taken() -> int:

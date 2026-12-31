@@ -69,7 +69,7 @@ def test_the_engine_starts_from_a_faster_copy():
         return {"args": ["--max-context", str(tokens), "--vram-reserve-mib", reserve, "--kv", "q8_0", *more], "env": {"STRATA_WDDM_MARGIN_MIB": "1024"}, "backend": "hip"}
     slow = args(262144, "--kv-block-cache")
     from backend.engine_profiles import KEEPING
-    assert tuned(slow) == args(262144, *KEEPING, "--vram-pool", reserve="512") and tuned(tuned(slow)) == tuned(slow) and "--kv-block-cache" in slow["args"]
+    assert tuned(slow) == args(262144, *KEEPING, "--vram-pool", reserve="1024") and tuned(tuned(slow)) == tuned(slow) and "--kv-block-cache" in slow["args"]
     # Values someone chose for the memory of chats stay, and nothing of a chat goes to a file.
     own = args(262144, "--conversation-cache-mib", "0", "--vram-pool", reserve="512")
     assert tuned(own) == own and not any("dir" in arg or "disk" in arg for arg in KEEPING)
@@ -375,13 +375,13 @@ def test_a_full_card_makes_the_engine_give_vram_back(tmp_path,monkeypatch):
     renewing(tmp_path,monkeypatch,check,sizes=((12000,16200),(8000,14600)))
 
 
-def test_the_two_margins_together_leave_a_gigabyte_and_a_half():
+def test_the_two_margins_together_leave_two_gigabytes():
     from backend.engine_profiles import tuned
 
     def reserve(value,margin):
         args=tuned({"backend":"hip","args":["--max-context","262144","--vram-reserve-mib",value],"env":{"STRATA_WDDM_MARGIN_MIB":margin}})["args"]
         return args[args.index("--vram-reserve-mib")+1]
-    assert reserve("1024","1024")=="512"
-    assert reserve("768","768")=="768", "already at the sum"
+    assert reserve("1024","1024")=="1024", "less made Windows move the engine to system memory"
+    assert reserve("1024","1536")=="512" and reserve("768","768")=="768"
     assert reserve("2048","1024")=="2048" and reserve("300","1024")=="300", "chosen by hand"
     assert tuned({"backend":"hip","args":["--max-context","8192"]})["args"][-1]=="--vram-pool"

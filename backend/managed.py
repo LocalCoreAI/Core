@@ -22,6 +22,7 @@ LOOK = 5.            # seconds between two looks at the graphics card
 LASTING = 4          # looks in a row that must find the VRAM free
 WORTH = 1536         # MiB more that are worth a new start of about ten seconds
 TIGHT = 384          # MiB free on the whole card. With less, Windows moves parts of the engine to system memory
+SPILLED = 1200       # MiB of the engine that lie in system memory. A few hundred always do. More halves its speed
 REST = 300.          # seconds before the next one
 
 
@@ -240,7 +241,7 @@ class Manager:
     def begin(self, engine):
         self.engine = engine
         self.state = "loading"
-        self.room, self.tight, self.seen, self.rest = 0, False, [], 0.
+        self.room, self.tight, self.seen, self.rest, self.spilled = 0, False, [], 0., 0
         self.task = asyncio.create_task(self.monitor())
         self.watcher = asyncio.create_task(self.look())
 
@@ -264,7 +265,8 @@ class Manager:
         self.seen = [*self.seen[-(LASTING-1):], found.free] if found else []
         lasted = len(self.seen)==LASTING
         self.room = max(0, min(self.seen)-spare) if lasted else 0
-        self.tight = lasted and max(self.seen) < TIGHT
+        self.spilled = self.spilled+1 if found and found.outside >= SPILLED else 0
+        self.tight = lasted and (max(self.seen) < TIGHT or self.spilled >= LASTING)
 
     def usage(self):
         found = running()
@@ -295,7 +297,7 @@ class Manager:
             # The monitor sees that no engine runs and starts it the usual way. Requests wait for that.
             self.rest, self.state = monotonic()+3600, "restarting"
         finally:
-            self.room, self.tight, self.seen, self.quiet, self.renewing = 0, False, [], monotonic(), None
+            self.room, self.tight, self.seen, self.quiet, self.renewing, self.spilled = 0, False, [], monotonic(), None, 0
             done.set()
 
     @asynccontextmanager

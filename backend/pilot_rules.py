@@ -5,6 +5,7 @@ and sending something in a task that never spoke of it.
 
 The model takes no part in this. It reads whatever a window shows, so a window could talk it into anything.
 """
+import os
 import re
 from dataclasses import dataclass
 
@@ -46,10 +47,13 @@ OUT = re.compile(r"\b(?:send|submit|post|publish|share|tweet|reply|forward|regis
                  r"senden|absenden|veröffentlichen|teilen|envoyer|publier|partager|enviar|publicar|compartir|compartilhar|invia|pubblica|condividi|verzenden|versturen|wyślij|opublikuj|gönder|paylaş|skicka)\b|"
                  r"отправить|опубликовать|发送|發送|提交|发布|送信|投稿|보내기|전송|게시", re.I)
 TOLD = re.compile(r"\b(?:send|sent|sending|submit|post|publish|share|tweet|reply|replies|replying|respond|responds|responding|response|answer|answering|forward|write|writing|type|typing|say|saying|tell|telling|ask|asking|prompt|conversation|text|message|dm|e-?mail|mail|comment|invite|greet|wish|"
-                  r"thank|let \w+ know|chat|talk|talking|fill|register|sign up|install|enter|"
+                  r"thank|let \w+ know|says|introduce|chat|talk|talking|fill|register|sign up|install|enter|"
                   r"schick\w*|send\w*|schreib\w*|antwort\w*|sag\w*|envo\w+|écri\w+|répon\w+|dis|env[ií]\w*|escri\w+|respond\w+|manda\w*|diga|dile|invi\w+|scriv\w+|rispond\w+|stuur|schrijf|wyślij|napisz|gönder|yaz|skicka|skriv)\b|"
                   r"отправ|напиши|ответь|发|發|写|寫|回复|送|書いて|返信|보내|써", re.I)
 PLAIN_YES = re.compile(r"^(?:ok|okay|yes|continue|proceed|apply|finish|confirm|approve|accept|agree|allow)\b", re.I)
+# Another assistant. What goes there reaches no person, so the user who names it and gives it something to do has said yes to the conversation.
+ASSISTANTS = {"chatgpt.exe": "chat ?gpt", "claude.exe": "claude", "copilot.exe": "copilot", "gemini.exe": "gemini"}
+FOLDERS = re.compile(r"(?:this pc|home|desktop|documents|downloads|pictures|music|videos|[a-z]:[\\/]?)", re.I)
 # Places where Enter sends what was typed.
 TALK_APPS = {"discord.exe", "slack.exe", "teams.exe", "ms-teams.exe", "whatsapp.exe", "telegram.exe", "signal.exe", "outlook.exe", "olk.exe", "hxoutlook.exe",
              "thunderbird.exe", "skype.exe", "messenger.exe", "chatgpt.exe", "claude.exe"}
@@ -158,15 +162,25 @@ def judge(kind: str, arguments: dict, target: dict, screen: dict, mode: str, tol
                 return Verdict("ask", f"Press {value} in {where}?")
             if keys.split("+")[-1] == "enter" and (verdict := enter(app, name, role, screen, told)) is not GO:
                 return verdict
-    if kind == "type" and (arguments.get("enter") or "\n" in arguments.get("text", "")) and (verdict := enter(app, name, role, screen, told)) is not GO:
+    if kind == "type" and (arguments.get("enter") or "\n" in arguments.get("text", "")) and (verdict := enter(app, name, role, screen, told, arguments.get("text", ""))) is not GO:
         return verdict
     if mode == "every" and kind in ("click", "type", "keys", "drag"):
         return Verdict("ask", f"{describe(kind, arguments, target)} in {where}?")
     return GO
 
 
-def enter(app: str, name: str, role: str, screen: dict, told: str) -> Verdict:
+def folder(path: str) -> bool:
+    """A place in File Explorer. Going there starts nothing."""
+    path = path.strip().strip('"')
+    return bool(FOLDERS.fullmatch(path)) or bool(re.match(r"[a-z]:[\\/]", path, re.I)) and os.path.isdir(path)
+
+
+def enter(app: str, name: str, role: str, screen: dict, told: str, text: str = "") -> Verdict:
     address = app == "explorer.exe" and "address" in name.lower()
+    if address and folder(text):
+        return GO
+    if app in ASSISTANTS and re.search(ASSISTANTS[app], told, re.I):
+        return GO
     if SEARCH.search(name) and not address:
         return GO
     if (app in TALK_APPS or TALK.search(name)) and not TOLD.search(told):

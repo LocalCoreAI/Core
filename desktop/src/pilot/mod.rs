@@ -7,6 +7,7 @@ mod eyes;
 mod flash;
 mod hands;
 mod reader;
+mod reflex;
 mod shown;
 mod watch;
 
@@ -21,6 +22,7 @@ use windows::Win32::{
     Foundation::{HWND, RECT},
     System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
     UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+    UI::WindowsAndMessaging::GetForegroundWindow,
 };
 
 pub type Failure = String;
@@ -77,6 +79,10 @@ enum Request {
     Settle { most: u64 },
     /// Waits until nothing in the window moves for a while, and tells what lit up until then.
     Watch { most: u64 },
+    /// Clicks a place at the moment when its color changes.
+    Strike { #[serde(flatten)] spot: Spot, most: u64 },
+    /// Clicks a target, and again wherever it is after each click.
+    Chase { #[serde(flatten)] spot: Spot, count: u32 },
     /// Moves the pointer without a click: to a place, or so many thousandths of the window from where it is.
     Move { #[serde(flatten)] spot: Spot, #[serde(default)] across: f64, #[serde(default)] down: f64 },
     Rest,
@@ -255,7 +261,7 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             let v = scene.view;
             let like: Vec<_> = card.like.iter().map(|(x, y)| json!([share(*x, v.left, v.right), share(*y, v.top, v.bottom)])).collect();
             let name = reader.as_ref().map(|r| r.words_in(&now, card.area, card.at)).unwrap_or_default();
-            Ok(json!({"changed": true, "blank": card.blank, "like": like, "name": name}))
+            Ok(json!({"changed": true, "blank": card.blank, "like": like, "name": name, "jumped": card.jumped.map(|(x, y)| [share(x, v.left, v.right), share(y, v.top, v.bottom)])}))
         }
         Request::Move { spot, across, down } => {
             let v = scene.view;
@@ -398,6 +404,51 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             eyes::stare(scene.view, Duration::from_millis(most.min(30_000)))?;
             Ok(json!({"ok": true, "flashes": reader::lit(scene)}))
         }
+        Request::Strike { spot, most } => {
+            let (x, y, _) = scene.place(spot)?;
+            hands::clear_way(scene, x, y)?;
+            // The hand waits there already. A page may show that the mouse is over it, so that comes before the first picture.
+            if !hidden() {
+                hands::glide(x, y)?;
+            }
+            watch::pause(120)?;
+            let (view, window, end) = (scene.view, HWND(scene.window as _), Instant::now() + Duration::from_millis(most.min(30_000)));
+            let seen = reflex::turned((x, y), || Ok(eyes::picture(window)?.cut(view)), || watch::pause(4).map(|_| Instant::now() < end))?;
+            if seen.is_none() {
+                return Ok(json!({"ok": true, "clicked": false}));
+            }
+            hands::click(x, y, false, 1)?;
+            Ok(json!({"ok": true, "clicked": true}))
+        }
+        Request::Chase { spot, count } => {
+            let (x, y, _) = scene.place(spot)?;
+            hands::clear_way(scene, x, y)?;
+            let (view, window) = (scene.view, HWND(scene.window as _));
+            let (mut at, mut hits) = ((x, y), 0);
+            while hits < count.min(200) {
+                let was = eyes::picture(window)?.cut(view);
+                // Only this window. A message of another program may have come over it.
+                if !hidden() && unsafe { GetForegroundWindow() } != window {
+                    break;
+                }
+                hands::click(at.0, at.1, false, 1)?;
+                hits += 1;
+                let end = Instant::now() + Duration::from_millis(1200);
+                let next = loop {
+                    watch::pause(20)?;
+                    let now = eyes::picture(window)?.cut(view);
+                    if let Some(next) = reflex::moved_to(&was, &now, at) {
+                        break Some(next);
+                    }
+                    if Instant::now() > end {
+                        break None;
+                    }
+                };
+                let Some(next) = next else { break };
+                at = next;
+            }
+            Ok(json!({"ok": true, "hits": hits}))
+        }
         Request::Settle { most } => {
             let quiet = eyes::settle(Duration::from_millis(most.min(15_000)));
             Ok(json!({"ok": true, "quiet": quiet, "fps": eyes::rate()}))
@@ -436,6 +487,8 @@ mod tests {
             r#"{"n":8,"do":"aim","id":2}"#,
             r#"{"n":9,"do":"rest"}"#,
             r#"{"n":10,"do":"shown"}"#,
+            r#"{"n":13,"do":"strike","x":0.5,"y":0.5,"most":9000}"#,
+            r#"{"n":14,"do":"chase","x":0.5,"y":0.5,"count":30}"#,
             r#"{"n":11,"do":"click","id":4,"keep":true}"#,
             r#"{"n":12,"do":"type","text":"a b","play":true}"#,
         ] {

@@ -14,6 +14,8 @@ pub struct Card {
     /// One plain color, such as the back of a card.
     pub blank: bool,
     pub like: Vec<(i32, i32)>,
+    /// Where the clicked thing is now, when it jumped and left nothing behind.
+    pub jumped: Option<(i32, i32)>,
 }
 
 #[derive(Default)]
@@ -91,7 +93,8 @@ impl Cards {
             }
             self.seen.push((at, picture));
         }
-        Some(Card { at, area, blank, like })
+        let jumped = blank.then(|| super::reflex::moved_to(&was, now, at)).flatten();
+        Some(Card { at, area, blank, like, jumped })
     }
 }
 

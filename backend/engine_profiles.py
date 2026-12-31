@@ -19,9 +19,10 @@ SUPPORTED_PROFILES = {n: PROFILES.get(n, f"{MODEL}-{n//1024}k") for n in PRESETS
 RESERVE_MIB = 768
 # Free VRAM the engine leaves for Windows. 512 spills into system RAM without being faster; 1536 leaves speed unused.
 LARGE_MARGIN_MIB = 1024
-# With the pool, the engine keeps two margins: STRATA_WDDM_MARGIN_MIB for what other programs take, and its own reserve, of which it uses about
-# 200 MiB. 1024 for each left 2 GB of the card idle. This is the sum. When another program needs more, Core starts the engine again with less.
-FREE_MIB = 1536
+# With the pool, the engine keeps two margins: STRATA_WDDM_MARGIN_MIB for what other programs take, and its own reserve. This is the sum.
+# It looks like idle memory, but 1536 filled the card so far that Windows moved 2 GB of the engine to system RAM: 47 tokens per second and not
+# 100, measured on a 16 GB card with more of the model on it than before.
+FREE_MIB = 2048
 
 
 def config_filename(tokens: int) -> str:
