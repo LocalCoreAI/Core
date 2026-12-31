@@ -385,3 +385,18 @@ def test_the_two_margins_together_leave_two_gigabytes():
     assert reserve("1024","1536")=="512" and reserve("768","768")=="768"
     assert reserve("2048","1024")=="2048" and reserve("300","1024")=="300", "chosen by hand"
     assert tuned({"backend":"hip","args":["--max-context","8192"]})["args"][-1]=="--vram-pool"
+
+
+def test_an_engine_that_windows_moved_to_system_memory_starts_again(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        usage=managed.graphics.Use(16304,14600,9000,2100)
+        monkeypatch.setattr(managed.Manager,"usage",lambda self: usage)
+        for _ in range(managed.LASTING-1):
+            await manager.measure()
+        assert not manager.tight, "it has to last"
+        await manager.measure()
+        assert manager.tight and manager.wanted()
+        usage=managed.graphics.Use(16304,14600,9000,700)
+        await manager.measure()
+        assert not manager.tight, "a few hundred MiB are always there"
+    renewing(tmp_path,monkeypatch,check)

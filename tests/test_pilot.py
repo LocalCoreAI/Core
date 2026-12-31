@@ -1508,3 +1508,51 @@ def test_reaction_rounds_end_with_the_test(tmp_path):
         s.begin("Do the reaction test")
         s.until("done", "failed")
         assert len(s.did("strike")) == 2 and "21 ms" in outputs(s, 1) and "That looks like the end. The 2 after it were not done." in outputs(s, 1)
+
+
+def test_a_plan_of_one_step_is_that_step():
+    from backend.pilot import ToolCall, single
+    def plan(steps):
+        return ToolCall(call_id="1", name="do_steps", arguments=json.dumps({"steps": steps}))
+    def one(**step):
+        call = single(plan([step]))
+        return call.name, json.loads(call.arguments)
+    assert one(do="click", target="12") == ("click", {"target": 12}) and one(do="click", target="300,410") == ("click", {"x": 300, "y": 410})
+    assert one(do="type", target="4", text="Ada", enter=True) == ("type_text", {"target": 4, "text": "Ada", "enter": True})
+    assert one(do="click", target="Save")[0] == one(do="click", target="3", see="Saved")[0] == one(do="flip", target="3")[0] == "do_steps"
+    assert single(plan([{"do": "click", "target": "1"}] * 2)).name == "do_steps"
+
+
+def test_the_old_button_beside_new_ones_is_named():
+    from backend.pilot import View
+    menu = [("button", f"Menu entry number {n}") for n in range(30)]
+    def page(*rows):
+        return {"app": "chrome.exe", "title": "Pizza", "window": 7, "windows": [], "text": [], "controls": [control(i, *row) for i, row in enumerate([*menu, *rows], 1)]}
+    view = View()
+    view.read(page(("radio", "Small"), ("radio", "Large"), ("button", "Next")))
+    text = view.read(page(("checkbox", "Onions"), ("checkbox", "Ham"), ("button", "Back"), ("button", "Next")))
+    assert 'new: 36 button "Back"' in text and text.index('still there: 33 button "Next"') > text.index("36 button") and "Menu entry" not in text
+
+
+def test_praise_before_a_new_order_does_not_hide_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(pilot_module.Flight, "careful", True)
+    with Session(tmp_path, *[completed(use("click", n, target=3)) for n in range(1, 7)], completed(use("click", 7, target=5)), finish(8), finish(9)) as s:
+        def answers(do, fields):
+            s.desk.saved = len(s.did("click")) % 2 == 1
+            if do == "click" and len(s.did("click")) == 2:
+                s.pilot.words.append("Okay. Um, that was good. Just go back to the message box and stay there")
+        play(s, answers)
+        s.begin("Play the word game")
+        s.until("done", "failed")
+        said = json.dumps(s.asked[-1]["input"], ensure_ascii=False)
+        assert "Not done. That is what you did before." in said and "Since then the user said, and that comes first: Okay. Um" in said
+
+
+def test_an_answer_in_a_game_is_no_message(tmp_path, monkeypatch):
+    monkeypatch.setattr(pilot_module.Flight, "careful", True)
+    with Session(tmp_path, completed(use("type_text", 1, text="4871", enter=True)), finish(2), finish(3)) as s:
+        screen = s.desk.screen
+        s.desk.screen = lambda: {**screen(), "controls": [control(9, "field", "Answer")]}
+        s.begin("Play the number memory game")
+        s.until("done", "failed")
+        assert "Not typed yet" not in outputs(s, 1) and s.did("type")

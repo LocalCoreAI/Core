@@ -34,7 +34,7 @@ fn far(a: [i32; 3], b: [i32; 3], limit: i32) -> bool {
 }
 
 /// The color that most of it has.
-fn ground(p: &Picture) -> [i32; 3] {
+pub fn ground(p: &Picture) -> [i32; 3] {
     let mut often = std::collections::HashMap::new();
     for y in (0..p.height as i32).step_by(3) {
         for x in (0..p.width as i32).step_by(3) {

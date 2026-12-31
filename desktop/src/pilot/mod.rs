@@ -83,6 +83,8 @@ enum Request {
     Strike { #[serde(flatten)] spot: Spot, most: u64 },
     /// Clicks a target, and again wherever it is after each click.
     Chase { #[serde(flatten)] spot: Spot, count: u32 },
+    /// Things on the page that Windows has no name for, with their exact places.
+    Drawn,
     /// Moves the pointer without a click: to a place, or so many thousandths of the window from where it is.
     Move { #[serde(flatten)] spot: Spot, #[serde(default)] across: f64, #[serde(default)] down: f64 },
     Rest,
@@ -444,10 +446,25 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
                         break None;
                     }
                 };
-                let Some(next) = next else { break };
+                let Some(next) = next else {
+                    // A click that changed nothing at its place hit nothing.
+                    let now = eyes::picture(window)?.cut(view);
+                    if hits == 1 && !reflex::changes(&was, &now).iter().any(|r| (r.left - 6..=r.right + 6).contains(&at.0) && (r.top - 6..=r.bottom + 6).contains(&at.1)) {
+                        hits = 0;
+                    }
+                    break;
+                };
                 at = next;
             }
             Ok(json!({"ok": true, "hits": hits}))
+        }
+        Request::Drawn => {
+            let v = scene.view;
+            let now = eyes::picture(HWND(scene.window as _))?.cut(v);
+            let known: Vec<_> = scene.targets.iter().map(|t| (t.x, t.y)).collect();
+            let share = |at: i32, from: i32, to: i32| (i64::from(at - from) * 1000 / i64::from((to - from).max(1))) as i32;
+            let places: Vec<_> = reflex::drawn(&now, &known).iter().take(6).map(|r| json!([share((r.left + r.right) / 2, v.left, v.right), share((r.top + r.bottom) / 2, v.top, v.bottom)])).collect();
+            Ok(json!({"places": places}))
         }
         Request::Settle { most } => {
             let quiet = eyes::settle(Duration::from_millis(most.min(15_000)));

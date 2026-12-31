@@ -169,6 +169,24 @@ def tidy(steps: list[Step]) -> list[Step]:
     return plan
 
 
+def single(call: ToolCall) -> ToolCall:
+    """A plan of one step is that step. As a plan it would miss the checks of a single one, and after a few of them the model writes nothing else."""
+    if call.name != "do_steps":
+        return call
+    try:
+        steps = json.loads(call.arguments or "{}")["steps"]
+        step, = steps
+        name = {"click": "click", "type": "type_text"}[step["do"]]
+        target = str(step.get("target") or "").strip()
+        place = PLACED.fullmatch(target)
+        if step.get("see") or not (target.isdigit() or place and name == "click"):
+            return call
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return call
+    where = {"x": int(place[1]), "y": int(place[2])} if place else {"target": int(target)}
+    return call.model_copy(update={"name": name, "arguments": json.dumps({**where, **{key: step[key] for key in ("text", "enter", "replace", "find") if name == "type_text" and key in step}}, ensure_ascii=False)})
+
+
 def shape(calls) -> tuple:
     """What a step does and where, without the text. Small variations of a useless step are the same step."""
     found = []
@@ -623,7 +641,7 @@ class View:
 
     def changes(self, screen, items, keys, others, seen, back) -> tuple[str, list[int]]:
         """What is different from an earlier look, and the numbers."""
-        top, lines, last, numbers = self.top, [], None, []
+        top, lines, last, numbers, run, beside = self.top, [], None, [], 0, 0
         for key, item in zip(keys, items):
             old = seen.known.get(key)
             top += old is None
@@ -633,6 +651,11 @@ class View:
                 lines.append("new: " + line + (f" (after {last})" if last else ""))
             elif old[1] != line:
                 lines.append("now: " + line)
+            elif run >= 2 and beside < 4 and item["name"] and item["role"] in ("button", "link"):
+                # "Back" is new and "Next" beside it is not. Named alone, the new one was taken for the other.
+                lines.append("still there: " + line)
+                beside += 1
+            run = 0 if old else run + 1
             numbers.append(number)
             last = number
         there = set(keys)
@@ -1262,6 +1285,9 @@ class Flight:
         self.steps_done, self.last_said = 0, ""
         self.pressed: tuple | None = None     # what was clicked in this step, as it was before
         self.no_cards: set[str] = set()
+        self.later: list[str] = []      # what the user said after the task
+        self.reminded = 0
+        self.missed = False
         self.ends = False
         self.singles = 0          # texts in a row, each in a step of its own
         self.meant: dict[int, tuple] = {}     # what each number meant when it was shown
@@ -1315,7 +1341,7 @@ class Flight:
         picture = self.pictures and self.want_picture
         known = sum(bool(item["name"]) for item in [*self.screen.get("controls", ()), *self.screen.get("text", ())])
         try:
-            self.screen = await self.helper("look", picture=picture, side=SMALL_SIDE if known >= 15 else PICTURE_SIDE)
+            self.screen = await self.helper("look", picture=picture, side=SMALL_SIDE if known >= 15 and not self.missed else PICTURE_SIDE)
         except Trouble as error:
             self.screen = {"app": "", "title": "", "controls": [], "text": [], "windows": [], "window": 0}
             self.image = None
@@ -1382,16 +1408,23 @@ class Flight:
             for words in self.pilot.words:
                 self.memory.say("said", f"The user says now: {words}\n(This comes first. Leave what you were doing, unless it is part of this.)")
                 self.told += "\n" + words
+                self.later.append(words)
                 self.refused.clear()
             self.pilot.words.clear()
             self.idle = self.trouble = 0
-            self.interrupted = "" if CHEER.search(words) or again(words) else words
+            self.interrupted = "" if CHEER.search(words) and len(words.split()) <= 6 or again(words) else words
+            self.reminded = 0
             self.looked.clear()
             # "Try again" means the same place, as long as it is still open.
             self.aimed = self.aimed and self.sent_in is not None and self.sent_in == self.place() and again(self.told.rsplit("\n", 1)[-1])
             self.checked = self.sent_back = False
             self.seen.clear()
             self.failures.clear()
+
+    def wish(self) -> str:
+        """What the user wants now. New words count more than the first ones."""
+        later = " / ".join(self.later)
+        return short(self.order.task, 600) + (f" Since then the user said, and that comes first: {short(later, 500)}" if later else "")
 
     async def think(self) -> tuple[list[ToolCall], str, list]:
         """The next step. New words from the user end a thought that began without them."""
@@ -1418,7 +1451,7 @@ class Flight:
                     if event.type == "answer":
                         said += event.text or ""
                     elif event.type == "finished":
-                        replay = list(event.replay)
+                        replay = [single(item) if isinstance(item, ToolCall) else item for item in event.replay]
             if replay or said.strip():
                 break
         self.ponder = False
@@ -1467,7 +1500,9 @@ class Flight:
                     result = "Not done. The screen changed first. Look at the screen now."
                 elif self.interrupted and self.names(call) in self.recent:
                     # After a hundred equal clicks, a small model goes on clicking whatever it is told.
-                    result, self.interrupted = f"Not done. That is what you did before. The user has just said: “{short(self.interrupted, 300)}”. Do that now.", ""
+                    result, self.reminded = f"Not done. That is what you did before. The user has just said: “{short(self.interrupted, 300)}”. Do that now.", self.reminded + 1
+                    if self.reminded == 3:
+                        self.interrupted = ""
                 elif why := self.pointless(call):
                     result = why
                 else:
@@ -1513,10 +1548,18 @@ class Flight:
                     turned = there[0]["state"] or there[0]["value"] or "off"
                     # With the state in words the model does not turn it back.
                     outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + f" It is {short(turned, 40)} now."})
+                elif len(there) == 1 and there[0]["state"] in ("on", "off") and not self.screen.get("spot") and not any("did not switch" in output.output for output in outputs):
+                    outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + f" It did not switch. It is still {there[0]['state']}."})
             self.turned = self.pressed[0] if turned else None
-            self.want_picture |= bool(same and self.hit_place)
+            self.missed = bool(same and self.hit_place)      # the next picture shows more
+            self.want_picture |= self.missed
             if same and self.hit_place and (near := self.around(*self.hit_place)):
                 outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + f" There is nothing to click at {self.hit_place[0]},{self.hit_place[1]}. Closest to it: {near}. Use a number, or the y of the line it is in."})
+            if self.missed or self.game and any(call.name == "look" for call in calls):
+                # Small models read places off a picture wrongly, and the same way each time.
+                with suppress(Trouble):
+                    if places := (await self.helper("drawn")).get("places"):
+                        outputs[-1] = outputs[-1].model_copy(update={"output": outputs[-1].output + " Things without a name or number are drawn at " + "; ".join(f"x {x} y {y}" for x, y in places) + ". These places are exact. If one of them is what you want, click with exactly this x and y, without a target."})
             covered = same and self.pressed and self.covered()
             if covered:
                 self.want_picture = True
@@ -1682,7 +1725,7 @@ class Flight:
             if self.careful and (a.done or not self.acted) and not self.checked:
                 # Without a look back, a small model says "done" after it wrote into the wrong chat.
                 self.checked = self.ponder = True
-                return (f"Not ended yet. Check it against the screen first. The task: {short(self.order.task, 600)}\nWhat the user said since then counts too. Is every part done, and in the right place? "
+                return (f"Not ended yet. Check it against the screen first. The task: {self.wish()}\nWhat the user said since then counts too. Is every part done, and in the right place? "
                         "If something is missing or went to the wrong place, go on now. Do not repeat a step that worked. If all of it is done, call finish again." + ("" if self.thinks else f" {SAY} what you see, and act in the same answer.")), True, None
             return "The task has ended.", True, ("done" if a.done else "failed", with_answer(self.said, a.summary.strip() or "Done.", bool(self.steps_done and not self.changed_something)))
         if name == "ask_user":
@@ -1790,7 +1833,7 @@ class Flight:
             if turning:
                 x, y = (item["x"], item["y"]) if item else (a.x, a.y)
                 self.revealed = await self.helper("shown")
-                if there := self.revealed.get("jumped"):
+                if (there := self.revealed.get("jumped")) and not (item and item["name"]):
                     there = f"{there[0]},{there[1]}"
                     return f'Clicked. The target jumped to {there}. To hit it there and every time after that, call do_steps once with {{"steps": [{{"do": "chase", "target": "{there}"}}]}}.', True, None
                 brought = plain_words(self.revealed.get("name") or "")
@@ -1855,11 +1898,12 @@ class Flight:
                 self.warned_boxes.add(item["name"])
                 raise Trouble("There is more text in this box than the screen shows, and replace deletes all of it. To change a part, use find. If all of it must go, make the same call again.")
             # What was sent to the wrong chat cannot be taken back. A search can.
-            if self.careful and a.enter and a.text.strip() and not self.aimed and not simple(self.told) and not SEARCH.search(f"{target.get('name', '')} {target.get('value', '')}"):
+            answers = self.game and self.screen["app"] not in TALK_APPS and not TALK.search(target.get("name", ""))      # the box of a game sends nothing to anyone
+            if self.careful and a.enter and a.text.strip() and not answers and not self.aimed and not simple(self.told) and not SEARCH.search(f"{target.get('name', '')} {target.get('value', '')}"):
                 self.aimed = self.ponder = True
                 self.missing = absent(self.told, self.screen["title"] + "\n" + self.plain)
                 gone = ", ".join(f"“{word}”" for word in self.missing)
-                return (f"Not typed yet. Enter may send this at once, and it cannot be taken back. The task: {short(self.order.task, 600)}\n"
+                return (f"Not typed yet. Enter may send this at once, and it cannot be taken back. The task: {self.wish()}\n"
                         + (f"Not on this screen: {gone}. If the text should go there, this is the wrong place: open it first. {self.initials(self.missing) or 'A server or person may be only a round picture or a single letter at the side.'}\n" if gone else "") +
                         "Answer in this form first: Task wants: <server, chat, person or file as the task names it>. Screen shows: <the one that is open now>. Same: yes or no.\n"
                         "Then act in the same answer. If yes, make the same call again. If no, go to the right place first."), True, None
@@ -1917,6 +1961,7 @@ class Flight:
             pilot.step(describe("scroll", a.model_dump(), item))
             await self.permit_app()
             await self.helper("scroll", **({"id": item["ref"]} if item else {}), **{"down" if a.direction in ("down", "up") else "across": amount})
+            await asyncio.sleep(.12)        # the page starts to glide a moment later. Before that it looks as if it stood still
             pilot.ended()
             return "Scrolled.", True, None
         if name == "drag":
@@ -2023,7 +2068,10 @@ class Flight:
             return "It did not change, also not after one more click. Nothing else was clicked."
         done = await self.helper("chase", **spot, count=100, seconds=60)
         self.pilot.ended()
-        return f"Hit the target {done.get('hits', 0)} times, until no other one came."
+        if not done.get("hits"):
+            self.want_picture = True
+            return "There is no target at that place, so nothing was hit. Take its place from the picture."
+        return f"Hit the target {done['hits']} times, until no other one came."
 
     async def watch(self) -> str:
         """The eyes see forty pictures a second and the model one. They keep what lit up in between."""
@@ -2395,7 +2443,7 @@ class Flight:
                     self.pilot.ended("failed", str(error))
                 return stopped(number, f"Failed: {error}")
             self.ends = False
-            if result.startswith("Not ") or self.revealed.get("jumped"):
+            if result.startswith("Not ") or "The target jumped to" in result:
                 return stopped(number, result)
             coming = plan[number] if number < len(plan) else None
             if place and coming and (coming.do in ("watch", "click_change") or coming.do == "click" and PLACED.fullmatch(str(coming.target or "").strip())):

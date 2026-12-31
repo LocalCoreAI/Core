@@ -106,6 +106,30 @@ fn spots(p: &Picture, color: [i32; 3]) -> Vec<RECT> {
     })
 }
 
+/// Compact things that are drawn on the page, such as a target. `known` are the places of all that has a name already.
+pub fn drawn(p: &Picture, known: &[(i32, i32)]) -> Vec<RECT> {
+    let plain = super::shown::ground(p);
+    let mut found = pieces(p, |x, y| {
+        let at = (y as usize * p.width + x as usize) * 4;
+        far([i32::from(p.pixels[at]), i32::from(p.pixels[at + 1]), i32::from(p.pixels[at + 2])], plain, 24)
+    });
+    found.retain(|r| {
+        let (w, h) = size(r);
+        (20..=p.width as i32 / 3).contains(&w) && (20..=p.height as i32 / 2).contains(&h) && w <= h * 3 && h <= w * 3
+            && !known.iter().any(|(x, y)| (r.left - 4..=r.right + 4).contains(x) && (r.top - 4..=r.bottom + 4).contains(y))
+    });
+    found.sort_by_key(|r| -size(r).0 * size(r).1);
+    // A ring and the disc inside it are one thing.
+    let mut whole: Vec<RECT> = Vec::new();
+    for r in found {
+        let (x, y) = middle(&r);
+        if !whole.iter().any(|w| (w.left..=w.right).contains(&x) && (w.top..=w.bottom).contains(&y)) {
+            whole.push(r);
+        }
+    }
+    whole
+}
+
 fn by_change(was: &Picture, now: &Picture, clicked: (i32, i32)) -> Option<(i32, i32)> {
     let all = changes(was, now);
     let inside = |r: &&RECT| (r.left - 6..=r.right + 6).contains(&clicked.0) && (r.top - 6..=r.bottom + 6).contains(&clicked.1);
@@ -142,6 +166,14 @@ mod tests {
             }
         }
         p
+    }
+
+    #[test]
+    fn things_without_a_name_are_found_on_the_page() {
+        let p = page(&[(40, 40, 50, 60), (300, 200, 60, 90), (10, 10, 8, 0)]);
+        let places: Vec<_> = drawn(&p, &[(165, -235)]).iter().map(middle).collect();
+        assert_eq!(places.len(), 1, "one has a name, one is too small");
+        assert!((places[0].0 - 430).abs() < 4 && (places[0].1 + 70).abs() < 4);
     }
 
     #[test]
