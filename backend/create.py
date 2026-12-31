@@ -443,6 +443,8 @@ def routes(app, studio: Studio, editable):
     async def add(file: File) -> View:
         editable()
         source = Path(file.path)
+        if not source.is_absolute() or source.suffix.lower() != ".json":
+            raise AppError("Choose the JSON file that ComfyUI exported.", 422)
         try:
             if source.stat().st_size > 5_000_000:
                 raise AppError("This file is too large for a workflow.", 422)

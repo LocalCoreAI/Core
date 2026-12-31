@@ -33,6 +33,15 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.14" }
       - run: python -m pip install --disable-pip-version-check -r requirements.txt -r requirements-engine.txt pytest
+      - name: Get the isolated Python worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          $kit = "$env:RUNNER_TEMP\kit.zip"
+          gh release download v0.1.0-alpha.1 --repo LocalCoreAI/Core --pattern Core-Runtime-win-x64.zip --output $kit
+          if ((Get-FileHash $kit).Hash -ne (Get-Content installer\runtime.sha256 -Raw).Trim()) { throw 'The kit does not match its checksum' }
+          & "$env:SystemRoot\System32\tar.exe" -xf $kit isolation
       - name: Run the tests with an empty profile
         shell: bash
         run: |

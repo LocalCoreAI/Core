@@ -12,6 +12,7 @@ from typing import Annotated
 from pydantic import Field
 
 from .contracts import AppError, Contract
+from .system import QUIET
 from .own_engine import leash
 from .resources import Part
 
@@ -59,13 +60,15 @@ def program() -> list[str] | None:
 def speakable(text: str) -> str:
     """How a person would read it out: words without marks, and no code."""
     text = re.sub(r"```.*?(?:```|$)", " The code is in the chat. ", text, flags=re.S)
-    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"!?\[([^\[\]]{0,500})\]\([^()\n]{0,2000}\)", r"\1", text)
     text = re.sub(r"\[\d+(?:,\s*\d+)*\]", "", text)
     text = re.sub(r"https?://(?:www\.)?([^/\s)]+)\S*", r"\1", text)
-    text = re.sub(r"^\s*\|?[\s:|-]+\|[\s:|-]*$", "", text, flags=re.M)
-    text = re.sub(r"\s*\|\s*", ", ", text)
-    text = re.sub(r"^\s*(?:#{1,6}|>|[-*+•])\s+", "", text, flags=re.M)
-    text = re.sub(r"(?<=\d)\s*[*×]\s*(?=\d)", " times ", text)
+    # The line below the head of a table holds nothing but marks.
+    text = "\n".join(line for line in text.split("\n") if "|" not in line or line.strip(" |:-"))
+    text = re.sub(r" ?\| ?", ", ", text)
+    text = re.sub(r"^ ?(?:#{1,6}|>|[-*+•]) ", "", text, flags=re.M)
+    text = re.sub(r"(?<=\d) ?[*×] ?(?=\d)", " times ", text)
     text = re.sub(r"(\*\*|__|~~|`|\*)", "", text)
     text = re.sub(r"(?:,\s*){2,}", ", ", text)
     text = re.sub("[\U0001F000-\U0001FAFF\u2600-\u27BF\ufe0f\u200d]", "", text)
@@ -155,7 +158,7 @@ class Voice(Part):
         self.child = await asyncio.create_subprocess_exec(
             sys.executable, "-I", "-B", str(script), *([str(self.target)] if self.target else []), cwd=script.parent,
             env={key: os.environ[key] for key in ("SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles", "CommonProgramFiles") if key in os.environ},
-            creationflags=0x08000000, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            creationflags=QUIET, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         self.job = leash(self.child)
         self.detail = ""
         self.reader = asyncio.create_task(self.listen(self.child))

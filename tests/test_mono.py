@@ -1,12 +1,15 @@
 import asyncio
 from fastapi.testclient import TestClient
 from backend.app import create_app
+import pytest
 from backend.contracts import Settings
+from backend.sandbox import wasi_installed
 from backend.tool_routing import select_tools
 from test_workbench import Fake
 from test_tasks import wait_state
 
 
+@pytest.mark.skipif(not wasi_installed(), reason="requires bundled WASI")
 def test_math_does_not_request_files():
     prompt = "Can you run Python to calculate 13 * 19?"
     def route(text):
@@ -33,6 +36,7 @@ def test_thread_archive_task(tmp_path, monkeypatch):
         assert wait_state(api,["completed","failed"])["result"]=="42"
 
 
+@pytest.mark.skipif(not wasi_installed(), reason="requires bundled WASI")
 def test_core_math_executes_in_guest_without_file_plan(tmp_path):
     from test_agent import fake_engine, completed, call
     import json

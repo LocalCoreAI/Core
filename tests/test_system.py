@@ -47,3 +47,19 @@ def test_the_window_is_found(tmp_path):
     assert system.window(tmp_path).name in ("Core.exe", "core-desktop")
     assert system.QUIET == (0x08000000 if os.name == "nt" else 0)
     assert isinstance(system.temporary(), Path)
+
+
+@pytest.mark.skipif(not system.WINDOWS, reason="Short names exist only on Windows")
+def test_a_temporary_folder_with_a_short_name_is_still_the_temporary_folder(monkeypatch, tmp_path):
+    import ctypes
+    folder, project = tmp_path/"a rather long folder name", tmp_path/"project"
+    folder.mkdir()
+    project.mkdir()
+    short = ctypes.create_unicode_buffer(1000)
+    ctypes.windll.kernel32.GetShortPathNameW(str(folder), short, 1000)
+    if "~" not in short.value:
+        pytest.skip("This drive has no short names")
+    monkeypatch.setenv("TEMP", short.value)
+    space = core_tools.Space(folder=project, access="full", data=tmp_path/"data")
+    assert not core_tools.risky("Remove-Item $env:TEMP\\x.json", space, project)
+    assert core_tools.risky("Remove-Item $env:TEMP\\..\\x.json", space, project)

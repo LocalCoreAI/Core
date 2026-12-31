@@ -171,6 +171,8 @@ def risky(command: str, space: Space, folder: Path) -> bool:
             named = re.sub(r"\$env:(\w+)", lambda m: os.environ.get(m[1], m[0]), target)
             place = Path(os.path.normpath(folder / Path(os.path.expanduser(named))))
             temporary = system.temporary()
+            # Links and short names such as RUNNER~1 are followed, except the last part: a link itself may be deleted.
+            place = Path(os.path.realpath(place.parent)) / place.name
             outside = not place.is_relative_to(space.folder) and not (place.is_relative_to(temporary) and place != temporary)
             if "$" in named or outside or moved or space.folder.is_relative_to(place):
                 return True

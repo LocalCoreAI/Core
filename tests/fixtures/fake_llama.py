@@ -2,6 +2,7 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from socketserver import TCPServer
 import sys
 
 args = sys.argv[1:]
@@ -63,4 +64,11 @@ class Page(BaseHTTPRequestHandler):
         self.give(200, {"choices": [{"message": {"content": "A greeting in a test"}}]})
 
 
-ThreadingHTTPServer(("127.0.0.1", int(value("--port"))), Page).serve_forever()
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # The original also looks up the name of this computer, which takes very long on some Macs.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+Server(("127.0.0.1", int(value("--port"))), Page).serve_forever()

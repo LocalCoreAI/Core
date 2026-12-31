@@ -2,6 +2,7 @@
 import array
 import asyncio
 import os
+import time
 import wave
 
 from fastapi.testclient import TestClient
@@ -102,3 +103,10 @@ def test_an_interrupted_reply_goes_silent(tmp_path):
         await reader.event(event("answer_delta", "ree. Four. "))
         assert voice.said == ["One.", "Two."]
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("piece", ["[", "[](", "\t", "\t|", " ", "| ", "```", "https://", ", ", "* "])
+def test_odd_replies_do_not_hold_up_the_voice(piece):
+    started = time.perf_counter()
+    speakable(piece * 40_000)
+    assert time.perf_counter() - started < 2

@@ -633,6 +633,7 @@ def test_large_repair_is_atomic_and_retested(tmp_path, monkeypatch):
     assert msg["verification_report"]["candidate"] == code.replace("return 0", "return 1")
 
 
+@pytest.mark.skipif(not sandbox.wasi_installed(), reason="requires bundled WASI")
 def test_independent_checks_clarify_failure_in_wasi(tmp_path):
     from backend.challenges import CASES
     prompt, checks = CASES["intervals"]

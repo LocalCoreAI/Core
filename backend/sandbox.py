@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .contracts import Contract
+from .system import QUIET
 from .tool_registry import ToolFailure, compact
 
 DOCKER = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Docker/Docker/resources/bin/docker.exe"
@@ -174,7 +175,7 @@ async def run_python(files: dict[str,str], entry: str, artifacts: list[str]) -> 
     import sys
     worker=Path(__file__).with_name("wasi_worker.py").resolve()
     launch=asyncio.create_task(asyncio.create_subprocess_exec(
-        sys.executable,"-I","-B",str(worker),cwd=worker.parent,creationflags=0x08000000,
+        sys.executable,"-I","-B",str(worker),cwd=worker.parent,creationflags=QUIET,
         close_fds=True,env={"SystemRoot":os.environ["SystemRoot"],"RAYON_NUM_THREADS":"3"},
         stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL))
     child=None

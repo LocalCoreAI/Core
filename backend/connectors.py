@@ -146,7 +146,7 @@ class Local:
         self.command, self.env, self.folder = command, env, folder
         self.process = self.job = self.reader = None
         self.waiting: dict[int, asyncio.Future] = {}
-        self.said = b""
+        self.said, self.ended = b"", False
 
     async def open(self):
         from .core_tools import clean_environment
@@ -159,7 +159,8 @@ class Local:
             program, *self.command[1:], cwd=self.folder, env=clean_environment() | self.env, limit=LINE, creationflags=0x08000000 if os.name == "nt" else 0,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=os.name != "nt")
         self.job = leash(self.process)        # what it starts ends with it
-        self.reader = asyncio.gather(self.listen(), self.complaints())
+        self.errors = asyncio.create_task(self.complaints())
+        self.reader = asyncio.gather(self.listen(), self.errors)
 
     async def complaints(self):
         while block := await self.process.stderr.read(4096):
@@ -176,9 +177,12 @@ class Local:
                         await self.write({"jsonrpc": "2.0", "id": message["id"], **reply})
                     elif (waits := self.waiting.pop(message.get("id"), None)) and not waits.done():
                         waits.set_result(message)
+            self.ended = True       # known before the system reports the end of the program
+            await asyncio.wait({self.errors}, timeout=.5)      # its last words
         except (ValueError, OSError):
             pass        # a line without end
         finally:
+            self.ended = True
             for waits in self.waiting.values():
                 if not waits.done():
                     waits.set_exception(Trouble(self.reason()))
@@ -193,7 +197,7 @@ class Local:
         await self.process.stdin.drain()
 
     async def send(self, message):
-        if self.process.returncode is not None:
+        if self.ended or self.process.returncode is not None:
             raise Trouble(self.reason())
         if "id" not in message:
             return await self.write(message)
@@ -474,7 +478,7 @@ class Server:
     async def connect(self):
         """Starts it once. Many calls at the same time wait for the same start."""
         async with self.lock:
-            if self.wire and not (isinstance(self.wire, Local) and self.wire.process.returncode is not None):
+            if self.wire and not (isinstance(self.wire, Local) and (self.wire.ended or self.wire.process.returncode is not None)):
                 return
             if network.offline():
                 self.state, self.detail = "off", "Core is offline. Turn on web access in Settings under Privacy."
