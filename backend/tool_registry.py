@@ -160,6 +160,8 @@ def compact(value) -> str:
 class ToolRegistry:
     def __init__(self, tools: Iterable[Tool]):
         self.tools = {}
+        # The tools of connectors that belong into a request. Set by the connectors.
+        self.services: Callable[..., list[Tool]] = lambda request, **options: []
         for tool in tools:
             TypeAdapter(ToolName).validate_python(tool.name)
             if tool.name in self.tools:

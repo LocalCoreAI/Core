@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from . import documents as documents_module
 from .agent import announces
+from . import system as machine
 from .contracts import (
     AnswerCheck, AppError, ContextReport, GenerationEvent, InferenceRound, Metric, PolicyReport, ProgressNote, PromptMessage, ToolRun, WorkReport,
 )
@@ -53,7 +54,7 @@ JUDGING = """How to judge what you find:
 - It is a bug only if the behavior contradicts one of those statements, a name, or itself. Quote the statement.
 - If the docs describe the behavior or a test expects it, it is intended. Do not call it a bug or wrong, even if the usual convention or your own expectation differs. You may offer the convention as a suggestion."""
 
-PROMPT = """You are Core, a coding agent inside the Core app on the user's Windows PC. You run through the local model {model}. You work in this folder: {folder}
+PROMPT = """You are Core, a coding agent inside the Core app on the user's {system} PC. You run through the local model {model}. You work in this folder: {folder}
 Paths may be relative to it. {access}
 
 How to work:
@@ -68,7 +69,7 @@ How to work:
 - Read the error and fix its cause. After two failed tries, change the approach.
 - For work with three or more steps, send update_plan first. A step is done when a tool showed it. After research, put the facts that the code must respect in its facts, then build and test each one. Prefer official sources.
 - Before a group of tool calls, write one short sentence about what you are doing.
-- Commands are PowerShell. They cannot answer prompts, and programs that keep running are stopped at the time limit. Long output is shortened for you, so do not cut it with Select-Object -Last: it hides everything when a command hangs. Output and errors come back separately, so do not redirect them. Quote output in its order.
+- Commands are {shell}. They cannot answer prompts, and programs that keep running are stopped at the time limit. Long output is shortened for you, so do not cut it with Select-Object -Last: it hides everything when a command hangs. Output and errors come back separately, so do not redirect them. Quote output in its order.
 - Ask the user only when the answer changes what you do. Never delete, overwrite or publish anything the user did not ask for. Never stop programs by name: that hits Core and what the user has open.
 - If the user declines a step, do not try the same thing another way. Continue without it or ask.
 - Old tool results may be cleared. Read the file again when you need it.
@@ -119,7 +120,7 @@ def orientation(folder: Path) -> str:
                 lines.append("Scripts: " + ", ".join(str(name) for name in list(scripts)[:14]))
         if ".git" in names and (git := shutil.which("git")):
             # Settings of an unknown project must not start programs here.
-            done = subprocess.run([git, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL", "status", "--short", "--branch"], cwd=folder, capture_output=True,
+            done = subprocess.run([git, "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}", "status", "--short", "--branch"], cwd=folder, capture_output=True,
                                   stdin=subprocess.DEVNULL, timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                                   env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"})
             branch, *changed = done.stdout.decode("utf-8", "replace").splitlines() or [""]
@@ -177,9 +178,10 @@ async def start(harness, chat, action, settings, provider, config, disconnected)
         raise AppError(f"Core needs a context of at least 8,192 tokens, and this model has {window:,}. Make it larger where the model runs: in Ollama under Settings, in LM Studio when you load the model.", 422)
 
     denied = load_sources(harness.store, chat.id, policy=True)[2]
+    connected = "mcp" in settings.tool_permissions and "mcp" not in denied
     web = tuple(p for p in settings.tool_permissions if p in WEB_PERMISSIONS and p not in denied)
     checking = settings.verification != "off"
-    settings = settings.sized_for(window).model_copy(update={"verification": "auto", "tool_permissions": (PERMISSION, *web), "model": model.id})
+    settings = settings.sized_for(window).model_copy(update={"verification": "auto", "tool_permissions": (PERMISSION, *web, *(("mcp",) if connected else ())), "model": model.id})
     data = harness.store.path.parent.resolve()
     space = Space(folder, chat.access, data, allowed=harness.allowed.setdefault(chat.id, set()))
     offered, missing = [], {}
@@ -188,6 +190,10 @@ async def start(harness, chat, action, settings, provider, config, disconnected)
             missing[tool.name] = reason
         else:
             offered.append(tool)
+    if connected:
+        offered += harness.registry.services(current.content, reading=chat.access == "read")
+    if skills := harness.registry.tools.get("use_skill"):
+        offered.append(skills)
 
     # The working copy belongs to the reply before this message. After an edit it no longer fits.
     before = history[:-1]
@@ -218,9 +224,11 @@ async def start(harness, chat, action, settings, provider, config, disconnected)
         text += f"\n\n({JUDGING})"
     working.items.append(PromptMessage(role="user", content=text, images=current.images))
 
-    system = PROMPT.format(model=model.id, folder=folder, access=ACCESS[chat.access])
+    system = PROMPT.format(system=machine.NAME, shell=machine.SHELL, model=model.id, folder=folder, access=ACCESS[chat.access])
     if web and "web_search" not in missing:
         system += "\n\nUse web_search and read_page for documentation, versions and errors you do not know. Give source numbers like [2] in the reply."
+    if any(tool.permission == "mcp" for tool in offered):
+        system += "\n\nTools whose description starts with a name in brackets belong to services that the user connected. Use them when the request is about those services."
     system += "".join(f"\n\n{part}" for part in (
         settings.system_prompt.strip() and "The user's own instructions:\n" + settings.system_prompt.strip(), project_notes(folder),
         closing(settings, window, model.id) or (today_line() if settings.date_awareness else "")) if part)
@@ -555,7 +563,7 @@ class Turn:
             if not self.working.facts.findings:
                 advice = "[Core: you researched before you wrote this. Send update_plan with the facts that the code must respect, so none gets lost.]"
         body = output.output
-        if (call.name in ("web_search", "read_page", "read_file", "run_command")) and ORDERS.search(body):
+        if (call.name in ("web_search", "read_page", "read_file", "run_command") or any(tool.name == call.name and tool.permission == "mcp" for tool in self.tools)) and ORDERS.search(body):
             body = REMINDER + body
         return output.model_copy(update={"output": body + "\n\n" + advice if advice else body}) if advice or body is not output.output else output
 

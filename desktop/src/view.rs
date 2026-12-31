@@ -222,9 +222,47 @@ fn semibold() -> Font {
     }
 }
 
+/// The icons come with Windows and may not be passed on. Elsewhere signs from ordinary fonts take their place.
+fn sign(code: &'static str) -> &'static str {
+    match code {
+        "\u{e700}" => "☰",
+        "\u{e70d}" => "⌄",
+        "\u{e70e}" => "⌃",
+        "\u{e70f}" => "✎",
+        "\u{e710}" => "+",
+        "\u{e711}" | "\u{e8bb}" | "\u{e74c}" => "✕",
+        "\u{e712}" => "⋯",
+        "\u{e713}" | "\u{e90f}" | "\u{e9e9}" | "\u{e9f5}" => "⚙",
+        "\u{e714}" => "▶",
+        "\u{e718}" => "★",
+        "\u{e71a}" => "■",
+        "\u{e720}" => "●",
+        "\u{e721}" => "⌕",
+        "\u{e72a}" => "→",
+        "\u{e72b}" => "←",
+        "\u{e72c}" => "↻",
+        "\u{e738}" | "\u{e921}" => "–",
+        "\u{e73e}" => "✓",
+        "\u{e740}" => "⤢",
+        "\u{e74a}" => "↑",
+        "\u{e74d}" => "⌫",
+        "\u{e756}" => "»",
+        "\u{e767}" | "\u{e995}" => "♪",
+        "\u{e76c}" => "›",
+        "\u{e783}" => "⚠",
+        "\u{e7a7}" => "↶",
+        "\u{e898}" => "⇪",
+        "\u{e8c8}" => "⧉",
+        "\u{e922}" | "\u{e923}" => "□",
+        "\u{e946}" => "ⓘ",
+        _ => "◦",
+    }
+}
+
 fn icon<'a>(code: &'static str, size: f32) -> iced::widget::Text<'a> {
+    let (code, font) = if cfg!(windows) { (code, Font::with_name("Segoe Fluent Icons")) } else { (sign(code), Font::DEFAULT) };
     text(code)
-        .font(Font::with_name("Segoe Fluent Icons"))
+        .font(font)
         .size(size)
         .line_height(iced::widget::text::LineHeight::Relative(1.0))
 }
@@ -613,7 +651,7 @@ fn project_permission(k: &str) -> &str {
         "documents" => "Sources",
         "sandbox_python" => "Python",
         "specialist" => "Specialist",
-        "mcp" => "MCP",
+        "mcp" => "Connectors",
         "web_search" => "Search",
         "web_read" => "Read pages",
         _ => k,
@@ -1839,7 +1877,7 @@ fn turn<'a>(
     }
     if !answer.content.is_empty() {
         content = content.push(render_text(app, entry, false, skin));
-    } else if answer.status == Status::Complete && answer.finish_reason.as_deref() != Some("length")
+    } else if answer.status == Status::Complete && answer.images.is_empty() && answer.finish_reason.as_deref() != Some("length")
     {
         content = content.push(subtitle("The model returned no visible answer.", skin));
     }
@@ -1880,6 +1918,9 @@ fn turn<'a>(
         content = content.push(approval_card(app, answer, skin));
         return content.into();
     }
+    if let Some(made) = pictures::made(app, answer, skin) {
+        content = content.push(made);
+    }
     if let Some(body) = details::body(app, entry, skin) {
         content = content.push(body);
     }
@@ -1896,6 +1937,12 @@ fn turn<'a>(
                 "\u{e8b3}",
                 "Select text",
                 Some(Message::Select(answer.id, false)),
+                skin,
+            ))
+            .push(control(
+                "\u{e767}",
+                "Read aloud",
+                app.studio.talk.is_none().then(|| Message::Studio(crate::studio::Act::Say(answer.content.clone()))),
                 skin,
             ));
     }
@@ -2512,6 +2559,10 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
         })
         .placeholder(if app.edit.is_some() {
             "Edit your message…"
+        } else if app.studio.making == Some(crate::studio::Making::Image) {
+            "Describe the picture"
+        } else if app.studio.making == Some(crate::studio::Making::Video) {
+            "Describe the video"
         } else {
             if app.in_core() {
                 if show_hint {
@@ -2548,7 +2599,9 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     if let Some(line) = assist::dictating(app, skin) {
         content = content.push(line);
     }
-    content = content.push(editor);
+    if app.studio.talk.is_none() {
+        content = content.push(editor);
+    }
 
     let round = |code: &'static str, label: &'static str, message: Option<Message>| {
         hint(
@@ -2596,6 +2649,19 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
         )
         .id(pop.anchor())
     };
+    if let Some(making) = app.studio.making.filter(|_| !app.in_core()) {
+        bar = bar.push(hint(
+            Press::new(
+                row![text(making.label()).size(14), icon("\u{e711}", 8.).color(skin.muted)].spacing(8).align_y(Alignment::Center),
+                Some(Message::Studio(crate::studio::Act::Make(None))),
+                Tone::Soft,
+                skin,
+                still,
+            )
+            .padding(8., 12.),
+            "Back to a normal message",
+        ));
+    }
     if app.settings.is_some() && app.in_core() {
         bar = bar.push(core::folder_chip(app, room, skin));
         bar = bar.push((room > 470.).then(|| hint(picker(None, app.access().to_string().into(), Pop::Access), app.access().about())));
@@ -2621,7 +2687,10 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             "How hard the model thinks",
         ));
     }
-    if !app.busy() {
+    if !app.busy() && app.studio.talk.is_none() {
+        if !app.in_core() && !app.listening() && app.edit.is_none() && app.studio.making.is_none() && room > 340. {
+            bar = bar.push(round("\u{e995}", "Talk with Core", (app.can_dictate() && app.may_generate()).then_some(Message::Studio(crate::studio::Act::Talk))));
+        }
         bar = bar.push(if app.listening() {
             round("\u{e73e}", "Finish dictation", Some(Message::Dictate))
         } else {
@@ -2668,7 +2737,9 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     )
     .padding(0., 0.)
     .radius(18.);
-    let form = container(content.push(bar.push(hint(submit, label))))
+    // A spoken conversation has its own buttons.
+    let bar = app.studio.talk.is_none().then(|| bar.push(hint(submit, label)));
+    let form = container(content.push(bar))
         .width(Fill)
         .clip(true)
         .padding([12, 12])

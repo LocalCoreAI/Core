@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 from contextlib import suppress
@@ -22,6 +23,7 @@ from uuid import uuid4
 
 from pydantic import Field
 
+from . import system
 from .contracts import AppError, Contract
 from .core_context import WRITTEN
 from .core_evidence import as_planned, problem_in
@@ -125,6 +127,11 @@ LASTING = re.compile(
     r"takeown|icacls)\b|(?:^|\s)-enc(?:odedcommand)?\s", re.I)
 FROM_WEB = re.compile(r"\b(?:iwr|irm|curl(?:\.exe)?|wget|invoke-webrequest|invoke-restmethod|downloadstring)\b", re.I)
 EVALUATES = re.compile(r"\b(?:iex|invoke-expression)\b|scriptblock\]?::create|\|\s*(?:powershell|pwsh|cmd|python|node|bash|sh)\b", re.I)
+# The same on macOS and Linux. Only where a command begins, because short names are also ordinary words.
+LASTING_UNIX = re.compile(
+    r"(?:^|[;&|({\n]|\bthen\b|\bdo\b|\bxargs\b)\s*(?:\w+=\S*\s+)*(?:/\S+/)?(?:sudo|doas|su|mkfs\S*|dd|fdisk|parted|shred|diskutil|csrutil|spctl|launchctl|systemctl|crontab|chown|"
+    r"reboot|halt|poweroff|killall|pkill|defaults\s+(?:write|delete)|eval)\b|\bfind\b[^;|\n]*\s(?:-delete|-exec(?:dir)?\s+(?:/\S+/)?rm)\b|\bxargs\b[^;|\n]*\brm\b|"
+    r">\s*/(?:dev/(?!null\b|stdout\b|stderr\b)|etc/|usr/|bin/|boot/)|\bchmod\b[^;|\n]*\s(?:/|~|\$HOME)", re.I)
 PUBLISHES = re.compile(r"\b(?:git\s+(?:-\S+\s+(?:[^\s;|&-]\S*\s+)?)*push|(?:npm|pnpm|yarn|cargo)\s+publish|twine\s+upload|gh\s+(?:release|pr|repo|gist)\s+(?:create|delete|merge|edit)|docker\s+push)\b", re.I)
 UNSAVED = re.compile(r"\bgit\s+(?:reset\s+[^;|&]*--hard|clean\s+[^;|&]*-\w*f|checkout\s+(?:--\s|\.)|restore\s|stash\s+(?:drop|clear)|branch\s+-D)", re.I)
 # Core itself runs on Python, and the user has programs open too. Ending programs by name hits all of them.
@@ -146,7 +153,7 @@ def stops_others(command: str) -> bool:
 
 def risky(command: str, space: Space, folder: Path) -> bool:
     """Whether a command deserves a question even in a chat with full access. This is a second look, not a sandbox."""
-    if LASTING.search(command) or PUBLISHES.search(command) or UNSAVED.search(command) or (FROM_WEB.search(command) and EVALUATES.search(command)):
+    if LASTING.search(command) or LASTING_UNIX.search(command) or PUBLISHES.search(command) or UNSAVED.search(command) or (FROM_WEB.search(command) and EVALUATES.search(command)):
         return True
     if stops_others(command):
         return True
@@ -163,7 +170,7 @@ def risky(command: str, space: Space, folder: Path) -> bool:
                 continue
             named = re.sub(r"\$env:(\w+)", lambda m: os.environ.get(m[1], m[0]), target)
             place = Path(os.path.normpath(folder / Path(os.path.expanduser(named))))
-            temporary = Path(os.environ.get("TEMP", "C:\\Windows\\Temp")).resolve()
+            temporary = system.temporary()
             outside = not place.is_relative_to(space.folder) and not (place.is_relative_to(temporary) and place != temporary)
             if "$" in named or outside or moved or space.folder.is_relative_to(place):
                 return True
@@ -194,6 +201,8 @@ def remembered(name: str, args) -> tuple:
     value = args if isinstance(args, dict) else args.model_dump(mode="json")
     if name == "run_command":
         return name, value.get("command"), value.get("folder")
+    if name not in (*READERS, *CHANGERS):
+        return "tool", name        # of a connector
     return "read" if name in READERS else "change", str(value.get("path")).lower()
 
 
@@ -237,7 +246,7 @@ def writable(args, context):
 def current(path: str, space: Space) -> Path:
     """Nothing may swap a folder for a link between the question and the work."""
     found = locate(path, space)
-    if str(found).lower() != str(path).lower():
+    if os.path.normcase(found) != os.path.normcase(path):
         raise ToolFailure("changed", "The path now leads somewhere else. Try again.")
     return found
 
@@ -670,7 +679,7 @@ async def edit_file(args, context):
 # Commands ----------------------------------------------------------------------------------------------------------
 
 class RunArguments(Contract):
-    command: Annotated[str, Field(min_length=1, max_length=8000, description="PowerShell command")]
+    command: Annotated[str, Field(min_length=1, max_length=8000, description=f"{system.SHELL} command")]
     folder: Annotated[str, Field(max_length=1000, description="Where to run it. The working folder when left out.")] = "."
     seconds: Annotated[int, Field(ge=1, le=COMMAND_LIMIT, description="Time limit")] = COMMAND_SECONDS
     expect: Annotated[list[int], Field(max_length=4, description="Exit codes besides 0 that are correct here")] = []
@@ -773,6 +782,10 @@ def squeezed(text: str) -> str:
 async def end_tree(process):
     """Stops a command together with everything it started."""
     if process.returncode is None:
+        if not system.WINDOWS:
+            with suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+            return
         with suppress(OSError):
             killer = await asyncio.create_subprocess_exec(
                 "taskkill", "/T", "/F", "/PID", str(process.pid), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
@@ -829,15 +842,20 @@ def unwrapped(text: str) -> str:
 
 
 async def run_shell(args, context):
-    shell = shutil.which("powershell.exe") or "powershell.exe"
+    if system.WINDOWS:
+        start = [shutil.which("powershell.exe") or "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", LAUNCH]
+        environment = clean_environment() | {"CC_SCRIPT": PRELUDE + args.command + ENDING}
+    else:
+        start, environment = [shutil.which("bash") or "/bin/sh", "-c", args.command], clean_environment()
     # Two streams, each kept in its own order. What is shown while it runs is both as they arrive.
     started, output, errors, both = monotonic(), Tail(), Tail(), Tail()
     shown_at = 0.0
     live = context.state.get("live")
     process = await asyncio.create_subprocess_exec(
-        shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", LAUNCH,
+        *start,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        cwd=str(current(args.folder, space_of(context))), env=clean_environment() | {"CC_SCRIPT": PRELUDE + args.command + ENDING}, creationflags=subprocess.CREATE_NO_WINDOW)
+        cwd=str(current(args.folder, space_of(context))), env=environment, creationflags=system.QUIET,
+        start_new_session=not system.WINDOWS)
 
     async def listen(stream, kept):
         import codecs
@@ -930,7 +948,7 @@ EDIT = Tool(
     limits=ToolLimits(timeout=20, argument_bytes=300_000, result_bytes=60_000), feedback=changed, resolve=writable, needs_approval=asks_to_change,
     input_summary=lambda args: {"path": args.path})
 RUN = Tool(
-    "run_command", "Run command", "Run a PowerShell command on this PC and get its output. It cannot answer prompts. Each call starts in a new shell.",
+    "run_command", "Run command", f"Run a {system.SHELL} command on this PC and get its output. It cannot answer prompts. Each call starts in a new shell.",
     RunArguments, RunResult, run_command, permission=PERMISSION, side_effects=True, activity="Running a command",
     limits=ToolLimits(timeout=COMMAND_LIMIT + 30, argument_bytes=40_000, result_bytes=200_000), feedback=told, resolve=runnable, needs_approval=asks_to_run,
     success=lambda value: value.expected and not value.timed_out)

@@ -528,6 +528,9 @@ pub const IMAGES: &str = "Images\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tiff\0
 pub const DOCUMENTS: &str = "Documents, tables and code\0*.pdf;*.docx;*.xlsx;*.pptx;*.csv;*.tsv;*.txt;*.md;*.json;*.wav;*.yaml;*.toml;*.xml;*.py;*.rs;*.js;*.ts;*.html;*.css;*.log\0All files\0*.*\0\0";
 pub const MODELS: &str = "Model files\0*.gguf\0\0";
 pub const LLAMA: &str = "llama.cpp server\0llama-server.exe\0\0";
+pub const WORKFLOWS: &str = "ComfyUI workflows\0*.json\0\0";
+pub const EXPORTS: &str = "Exports from ChatGPT or Claude\0*.zip;*.json\0\0";
+pub const PLUGINS: &str = "Plugins and skills\0*.zip;*.plugin;*.md\0\0";
 
 #[cfg(windows)]
 pub fn choose_file(kinds: &str) -> Option<std::path::PathBuf> {
@@ -578,7 +581,35 @@ pub fn choose_file(kinds: &str) -> Option<std::path::PathBuf> {
 }
 #[cfg(not(windows))]
 pub fn choose_file(_kinds: &str) -> Option<std::path::PathBuf> {
-    None
+    choose(false)
+}
+
+/// The picker of the system: AppleScript on a Mac, Zenity or KDialog on Linux. What was picked is checked where it is used.
+#[cfg(not(windows))]
+fn choose(folder: bool) -> Option<std::path::PathBuf> {
+    let ways: &[(&str, &[&str])] = match (cfg!(target_os = "macos"), folder) {
+        (true, true) => &[("osascript", &["-e", "POSIX path of (choose folder)"])],
+        (true, false) => &[("osascript", &["-e", "POSIX path of (choose file)"])],
+        (false, true) => &[("zenity", &["--file-selection", "--directory"]), ("kdialog", &["--getexistingdirectory", "."])],
+        (false, false) => &[("zenity", &["--file-selection"]), ("kdialog", &["--getopenfilename", "."])],
+    };
+    // The first one that exists answers, also when that is "cancelled".
+    let shown = ways.iter().find_map(|(program, args)| std::process::Command::new(program).args(*args).output().ok())?;
+    let path = String::from_utf8(shown.stdout).ok()?;
+    let path = path.trim_end_matches(['\r', '\n']);
+    (shown.status.success() && !path.is_empty()).then(|| path.into())
+}
+
+/// Opens a web address in the person's browser.
+pub fn browse(url: &str) -> std::io::Result<()> {
+    let (program, before): (_, &[&str]) = if cfg!(windows) {
+        ("rundll32.exe", &["url.dll,FileProtocolHandler"])
+    } else if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else {
+        ("xdg-open", &[])
+    };
+    std::process::Command::new(program).args(before).arg(url).spawn().map(|_| ())
 }
 
 /// The standard Windows folder picker.
@@ -644,7 +675,7 @@ pub fn choose_folder() -> Option<std::path::PathBuf> {
 }
 #[cfg(not(windows))]
 pub fn choose_folder() -> Option<std::path::PathBuf> {
-    None
+    choose(true)
 }
 
 /// The version of Windows as three numbers. Other systems name only themselves.

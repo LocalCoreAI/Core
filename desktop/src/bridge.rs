@@ -575,6 +575,11 @@ impl Bridge {
         .await
     }
 
+    /// A request whose answer is empty.
+    pub async fn order(&self, path: &str) -> Result<(), Error> {
+        self.checked(self.http.post(self.endpoint(path))).await.map(|_| ())
+    }
+
     pub async fn speech_order(&self, order: &str) -> Result<(), Error> {
         self.checked(
             self.http
@@ -982,6 +987,7 @@ mod tests {
                 let whole = bridge.source_text(chat, file.id).await.unwrap();
                 assert_eq!(whole.chars().count(), sources[0].size);
                 let request = Generate {
+                    spoken: false,
                     files: vec![file.id],
                     ask_execution: true,
                     allow_execution: false,
@@ -1057,6 +1063,7 @@ mod tests {
                 let snapshot = bridge.open().await.unwrap();
                 assert!(snapshot.provider.models[0].capabilities.native_tools);
                 let request = Generate {
+                    spoken: false,
                     files: Vec::new(),
                     ask_execution: true,
                     allow_execution: false,
@@ -1134,6 +1141,7 @@ mod tests {
                 let back = bridge.image(image.id).await.unwrap();
                 assert!(back.len() == size && crate::pictures::thumb(&back).is_some());
                 let request = Generate {
+                    spoken: false,
                     files: Vec::new(),
                     ask_execution: true,
                     allow_execution: false,

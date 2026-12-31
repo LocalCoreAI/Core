@@ -5,6 +5,7 @@ mod assist;
 mod bridge;
 mod chrome;
 mod cloud;
+mod extras;
 mod day;
 mod domain;
 mod flight;
@@ -20,6 +21,7 @@ mod sources;
 mod space;
 mod sse;
 mod steps;
+mod studio;
 mod update;
 mod view;
 
@@ -90,6 +92,11 @@ fn main() -> iced::Result {
             MessageBoxW(0, message.as_ptr(), title.as_ptr(), 16);
         }
         return Ok(());
+    }
+    #[cfg(not(windows))]
+    if !check && std::env::var_os("CORE_SESSION").is_none() {
+        eprintln!("Start Core with tools/run.sh, which also starts its service.");
+        std::process::exit(2);
     }
     if std::env::args_os()
         .nth(1)

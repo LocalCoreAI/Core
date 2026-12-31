@@ -495,7 +495,8 @@ fn question(run: &ToolRun) -> (&'static str, &'static str) {
         "edit_file" => ("Make this change?", "Always allow this file"),
         "web_search" => ("Search the web for this?", ""),
         "read_page" => ("Open this page?", ""),
-        _ => ("Read this? It can hold passwords or keys.", "Always allow this"),
+        "read_file" | "list_files" | "find_files" | "search_text" => ("Read this? It can hold passwords or keys.", "Always allow this"),
+        _ => ("Use this connected service?", "Always allow this tool"),
     }
 }
 
@@ -515,7 +516,7 @@ fn proposal(run: &ToolRun) -> (Option<String>, Vec<(char, String)>) {
             (Some(if inputs["all"].as_bool() == Some(true) { format!("{place}  ·  every occurrence") } else { place }), rows)
         }
         "read_file" | "list_files" | "find_files" | "search_text" => (Some(field("path").to_owned()), Vec::new()),
-        _ => (None, tool_fields(inputs).lines().map(|line| (' ', line.to_owned())).collect()),
+        _ => (run.display_name.clone(), tool_fields(inputs).lines().map(|line| (' ', line.to_owned())).collect()),
     }
 }
 

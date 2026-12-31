@@ -239,11 +239,15 @@ async fn look(source: &Source, current: Version) -> Result<Option<Offer>, String
 }
 
 pub async fn check() -> Result<Option<Offer>, String> {
+    if !cfg!(windows) {
+        return Err("Updates come with the source code on this system. Run git pull, then tools/run.sh.".into());
+    }
     look(&source(), Version::current()).await
 }
 
 pub(crate) fn profile() -> Option<PathBuf> {
     match std::env::var_os("CORE_DATA") {
+        // Always set by the service, on every system.
         Some(data) => Some(data.into()),
         None => Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Core")),
     }

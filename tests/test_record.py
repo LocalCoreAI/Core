@@ -273,6 +273,8 @@ def test_an_invented_today_holds_for_the_rest_of_the_chat(tmp_path):
     _, client = talk(tmp_path, story, "Today is Wednesday, January 1, 2020.", "45 days from today is Saturday, February 15, 2020.", "Jan 1 ──31 days──▶ Jan 31 ──15──▶ Feb 15")
     with client as api:
         url = "/api/conversations/" + api.post("/api/conversations", json={}).json()["id"]
+        # A chat with a name of its own gets none from the model, which would use up one of the answers above.
+        api.patch(url, json={"title": "Dates"})
 
         def say(text):
             api.post(url + "/generate", json={"content": text})

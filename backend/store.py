@@ -216,6 +216,7 @@ class Store:
                         CASE WHEN json_extract(document,'$.metrics.output_tokens.source') = 'backend'
                             THEN json_extract(document,'$.metrics.output_tokens.value') END AS outp
                     FROM messages WHERE role='assistant' AND json_extract(document,'$.status') != 'running'
+                    AND json_extract(document,'$.finish_reason') IS NOT 'imported'
                 ), windows(days) AS (VALUES (1),(7),(30),(NULL))
                 SELECT days, count(age) replies,
                     count(CASE WHEN inp IS NOT NULL AND outp IS NOT NULL THEN 1 END) measured,
@@ -236,6 +237,7 @@ class Store:
                     CAST({count('input_tokens')} AS INTEGER) AS input,
                     CAST({count('output_tokens')} AS INTEGER) AS output, count(*) AS replies
                 FROM messages WHERE role='assistant' AND json_extract(document,'$.status') != 'running'
+                    AND json_extract(document,'$.finish_reason') IS NOT 'imported'
                 GROUP BY day HAVING day > date('now','localtime','-30 days') ORDER BY day
             """).fetchall()
         return [UsageDay(**dict(row)) for row in rows]

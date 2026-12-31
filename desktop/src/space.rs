@@ -361,7 +361,22 @@ fn reveal(path: &str) {
     }
 }
 #[cfg(not(windows))]
-fn reveal(_: &str) {}
+fn reveal(path: &str) {
+    let path = Path::new(path);
+    if !path.is_absolute() || !path.exists() {
+        return;
+    }
+    let mut show = if cfg!(target_os = "macos") {
+        let mut open = std::process::Command::new("open");
+        open.arg("-R").arg(path);
+        open
+    } else {
+        let mut open = std::process::Command::new("xdg-open");
+        open.arg(path.parent().unwrap_or(path));
+        open
+    };
+    let _ = show.spawn();
+}
 
 #[cfg(test)]
 mod tests {

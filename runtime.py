@@ -1,7 +1,5 @@
-"""Core private service supervisor for Windows."""
+"""Core private service supervisor."""
 import asyncio
-import ctypes
-import msvcrt
 import json
 import os
 from pathlib import Path
@@ -14,6 +12,7 @@ import time
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import uvicorn
+from backend import system
 from backend.upgrade import upgrade
 
 
@@ -51,7 +50,7 @@ async def run(data, checking=False):
     from backend.managed import Manager
     app = create_app(registry=registry,manager=Manager(data))
     with socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        system.alone(listener)
         listener.bind(('127.0.0.1', 0))
         os.environ['WORKBENCH_DESKTOP_URL'] = 'http://127.0.0.1:' + str(listener.getsockname()[1])
         config = uvicorn.Config(app, access_log=False, log_config=None, ws='none', timeout_graceful_shutdown=4)
@@ -70,12 +69,9 @@ async def run(data, checking=False):
                 gpu = False
             if not gpu:
                 env.setdefault('ICED_BACKEND', 'tiny-skia')
-            import winreg
-            try:
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as prefs:
-                    env['CORE_LIGHT'] = str(winreg.QueryValueEx(prefs, 'AppsUseLightTheme')[0])
-            except OSError:
-                pass
+            if light := system.light():
+                env['CORE_LIGHT'] = light
+            env['CORE_DATA'] = str(data)
             env['CORE_HOUR'] = str(time.localtime().tm_hour)
             env["CORE_OWNER_PIPE"]="1"
             if checking:
@@ -88,7 +84,7 @@ async def run(data, checking=False):
                 result=await run_python({"check.py":"import os,sys\nassert not os.environ and sys.platform=='wasi'\nprint(7*6)"},"check.py",[])
                 if result.exit_code or result.stdout.strip()!="42":
                     raise RuntimeError("Isolated worker check failed")
-                native=await asyncio.create_subprocess_exec(str(ROOT/"Core.exe"),"--check-client",env=env,cwd=ROOT)
+                native=await asyncio.create_subprocess_exec(str(system.window(ROOT)),"--check-client",env=env,cwd=ROOT)
                 try:
                     if await asyncio.wait_for(native.wait(),15):
                         raise RuntimeError("Native client check failed")
@@ -98,7 +94,7 @@ async def run(data, checking=False):
                         await native.wait()
                 return
             for _ in range(2):
-                ui = await asyncio.create_subprocess_exec(str(ROOT/'Core.exe'), env=env, cwd=ROOT, stdin=asyncio.subprocess.PIPE)
+                ui = await asyncio.create_subprocess_exec(str(system.window(ROOT)), env=env, cwd=ROOT, stdin=asyncio.subprocess.PIPE)
                 waiter=asyncio.create_task(ui.wait())
                 await asyncio.wait((task,waiter),return_when=asyncio.FIRST_COMPLETED)
                 if task.done():
@@ -131,13 +127,11 @@ def record(data, what, exc=None):
 
 
 def main():
-    data = Path(os.environ.get('CORE_DATA', Path(os.environ['LOCALAPPDATA']) / 'Core'))
-    data.mkdir(parents=True, exist_ok=True)
+    data = system.profile()
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (data/'instance.lock').open('a+b') as lock:
-        try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
-            ctypes.windll.user32.MessageBoxW(None, 'Close the existing Core session first.', 'Core', 48)
+        if not system.hold(lock):
+            system.tell('Close the existing Core session first.')
             return
         try:
             asyncio.run(run(data))
@@ -159,5 +153,5 @@ if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        ctypes.windll.user32.MessageBoxW(None, f'Core startup failed ({type(exc).__name__}). Check free space and the data directory. Keep your backup.', 'Core', 16)
+        system.tell(f'Core startup failed ({type(exc).__name__}). Check free space and the data directory. Keep your backup.', serious=True)
         sys.exit(2)

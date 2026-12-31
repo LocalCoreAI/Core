@@ -26,7 +26,7 @@ const CHEVRON: &str = "\u{e76c}";
 const CHECK: &str = "\u{e73e}";
 
 /// Name, icon, introduction and search words for each section.
-const SECTIONS: [(&str, &str, &str, &str); 12] = [
+const SECTIONS: [(&str, &str, &str, &str); 14] = [
     (
         "Appearance",
         "\u{e790}",
@@ -58,6 +58,18 @@ const SECTIONS: [(&str, &str, &str, &str); 12] = [
         "python permissions verification mcp web search specialist core access folder context commands files",
     ),
     (
+        "Images & video",
+        "\u{e790}",
+        "Which program makes pictures and videos for you.",
+        "image picture photo video create generate comfyui stable diffusion wan flux openai workflow art",
+    ),
+    (
+        "Connectors & plugins",
+        "\u{ea86}",
+        "Services and skills you add, so that Core can do more.",
+        "mcp server connector plugin skill extension github notion linear slack tools integration",
+    ),
+    (
         "Projects & memory",
         "\u{e8b7}",
         "What Core remembers between chats, and the files it can draw on.",
@@ -78,7 +90,7 @@ const SECTIONS: [(&str, &str, &str, &str); 12] = [
     (
         "Voice",
         "\u{e720}",
-        "Dictation that stays on this PC.",
+        "Talking with Core and dictation, all on this PC.",
         "dictation microphone audio speech recognizer vocabulary transcription words",
     ),
     (
@@ -578,6 +590,8 @@ fn content<'a>(app: &'a CoreApp, kit: &Kit, section: &str, search: &str) -> Vec<
         "Projects & memory" => {
             return remembered(app, kit);
         }
+        "Images & video" => return making(app, kit),
+        "Connectors & plugins" => return extras(app, kit),
         "Archived chats" => return archive(app, kit),
         "Usage" => return usage(app, kit),
         "Performance lab" => {
@@ -1311,10 +1325,173 @@ fn online<'a>(app: &'a CoreApp, kit: &Kit) -> El<'a> {
                 .spacing(8)
                 .align_y(Alignment::Center)
             ]
-            .spacing(8),
+            .spacing(8)
+            .padding(iced::padding::top(12)),
         ));
     }
     kit.group("On the internet", rows)
+}
+
+/// Connected services, plugins and the person's own skills.
+fn extras<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    use crate::extras::{Act, Ask};
+    let (skin, desk) = (kit.skin, &app.extras);
+    let send = |act| kit.live.then_some(Message::Extras(act));
+    let Some(list) = &desk.connectors else {
+        return vec![kit.card([padded(kit.working("Loading…"))])];
+    };
+    let removing = |id: &str| desk.leaving.as_deref() == Some(id);
+    let mut rows = Vec::new();
+    for item in list {
+        let mut buttons = row![].spacing(8).align_y(Alignment::Center);
+        if item.enabled && item.state == "sign_in" && item.detail.is_empty() {
+            buttons = buttons.push(kit.button("Sign in", send(Act::SignIn(item.id.clone())), Tone::Strong));
+        } else if item.enabled && matches!(item.state.as_str(), "failed" | "off" | "sign_in") {
+            buttons = buttons.push(kit.button("Try again", send(Act::Retry(item.id.clone())), Tone::Soft));
+        }
+        if item.enabled {
+            let id = item.id.clone();
+            buttons = buttons.push(pick_list(Ask::ALL, Some(item.ask), move |ask| Message::Extras(Act::Ask(id.clone(), ask))).text_size(14).padding(8).style(field_style).menu_style(menu_surface));
+        }
+        buttons = buttons
+            .push(kit.button(if removing(&item.id) { "Really remove" } else { "Remove" }, send(Act::Remove(item.id.clone())), if removing(&item.id) { Tone::Strong } else { Tone::Bare }))
+            .push(kit.toggle(item.enabled, send(Act::Enable(item.id.clone(), !item.enabled))));
+        rows.push(kit.wide(&item.name, item.about(), buttons));
+    }
+    let remote = desk.source.trim_start().to_lowercase().starts_with("http");
+    let empty = desk.source.trim().is_empty();
+    let program = !empty && !remote;
+    rows.push(kit.below(
+        "Add a connector",
+        "Paste what the instructions of an MCP server show: an https address, a command such as npx …, or its JSON.",
+        column![
+            super::input(skin, "https://… or npx … or { \"mcpServers\": … }", &desk.source).on_input(|t| Message::Extras(Act::Source(t))).on_submit(Message::Extras(Act::Add)).size(14).width(Fill),
+            remote.then(|| super::input(skin, "Access token, only if the service gave you one", &desk.token).secure(true).on_input(|t| Message::Extras(Act::Token(t))).size(14).width(Fill)),
+            program.then(|| text("This starts a program on your PC with your rights. Only add one from someone you trust.").size(14).color(skin.muted)),
+            row![kit.button("Add", send(Act::Add).filter(|_| !empty), Tone::Strong), kit.button("Find connectors", Some(Message::OpenLink("https://github.com/modelcontextprotocol/servers".into())), Tone::Bare)].spacing(8),
+        ]
+        .spacing(10),
+    ));
+    let mut cards = vec![kit.group("Connectors", rows)];
+
+    let mut rows = Vec::new();
+    for plugin in desk.plugins.iter().filter(|p| !p.own()) {
+        let missing = !plugin.connectors.is_empty() && !plugin.connectors.iter().all(|name| list.iter().any(|c| c.name == *name));
+        rows.push(kit.wide(
+            &plugin.name,
+            plugin.summary(),
+            row![
+                (missing && plugin.enabled).then(|| kit.button("Show its connectors", send(Act::Bring(plugin.id.clone())), Tone::Soft)),
+                kit.button(if removing(&plugin.id) { "Really remove" } else { "Remove" }, send(Act::RemovePlugin(plugin.id.clone())), if removing(&plugin.id) { Tone::Strong } else { Tone::Bare }),
+                kit.toggle(plugin.enabled, send(Act::Turn(plugin.id.clone(), !plugin.enabled))),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ));
+    }
+    rows.push(kit.wide(
+        "Add a plugin",
+        "A folder or zip with skills and connectors. Plugins made for Claude Code fit too. Nothing in it runs by itself.",
+        row![kit.button("Folder…", send(Act::PickFolder), Tone::Soft), kit.button("File…", send(Act::PickFile), Tone::Soft)].spacing(8),
+    ));
+    cards.push(kit.group("Plugins", rows));
+
+    let mut rows = Vec::new();
+    for skill in desk.plugins.iter().filter(|p| p.own()).flat_map(|p| &p.skills) {
+        rows.push(kit.row(
+            &skill.name,
+            skill.about.as_str(),
+            row![
+                control("\u{e70f}", "Edit", send(Act::OpenSkill(skill.path.clone())), skin),
+                control("\u{e74d}", "Delete", send(Act::DropSkill(skill.path.clone())), skin)
+            ],
+        ));
+    }
+    if desk.writing {
+        rows.push(padded(
+            column![
+                super::input(skin, "Name, such as Weekly report", &desk.name).on_input(|t| Message::Extras(Act::Name(t))).size(14),
+                super::input(skin, "When to use it, such as: when I ask for my weekly report", &desk.about).on_input(|t| Message::Extras(Act::About(t))).size(14),
+                editor(&desk.text, "How it should be done, step by step", 190., skin, |a| Message::Extras(Act::Text(a))),
+                row![kit.button("Save skill", send(Act::SaveSkill).filter(|_| desk.complete()), Tone::Strong), kit.button("Cancel", Some(Message::Extras(Act::Compose(false))), Tone::Bare)].spacing(8),
+            ]
+            .spacing(10),
+        ));
+    } else {
+        rows.push(kit.row("Write a skill", "Instructions for something you do often. The model reads them when your request fits.", kit.button("New skill", send(Act::Compose(true)), Tone::Soft)));
+    }
+    cards.push(kit.group("Your skills", rows));
+    cards
+}
+
+/// Programs and services that make pictures and videos.
+fn making<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    use crate::studio::Act;
+    let Some(found) = &app.studio.makers else {
+        return vec![kit.card([padded(kit.working("Looking for image programs…"))])];
+    };
+    let send = |act| kit.live.then_some(Message::Studio(act));
+    let choose = |kind: &str| {
+        let (all, chosen) = found.of(kind);
+        pick_list(all, chosen, |maker| Message::Studio(Act::Pick(maker))).placeholder("Nothing found").text_size(14).padding(8).style(field_style).menu_style(menu_surface)
+    };
+    let (_, image) = found.of("image");
+    let (_, video) = found.of("video");
+    let mut rows = vec![
+        kit.wide(
+            "Pictures",
+            match &image {
+                Some(maker) if maker.remote => "Your description goes to OpenAI, which bills your API key.",
+                Some(_) => "Made on this PC.",
+                None if found.makers.iter().any(|m| m.kind == "image") => "Choose one. A service bills your API key.",
+                None => "Start ComfyUI or Stable Diffusion WebUI, and Core finds it.",
+            },
+            choose("image"),
+        ),
+        kit.wide("Videos", if video.is_some() { "Made on this PC. A few seconds of video can take many minutes." } else { "Needs ComfyUI with Wan 2.2 5B, or a workflow of your own." }, choose("video")),
+    ];
+    rows.push(kit.row(
+        "Missing something?",
+        "Both programs are free and run on this PC. For OpenAI, save an API key under Models.",
+        row![kit.button("Look again", send(Act::Look), Tone::Soft), kit.button("Get ComfyUI", Some(Message::OpenLink("https://www.comfy.org/download".into())), Tone::Bare)].spacing(8),
+    ));
+    let mut own: Vec<El<'a>> = found
+        .workflows
+        .iter()
+        .map(|name| kit.row(name, "Your ComfyUI workflow", control("\u{e74d}", "Remove", send(Act::DropWorkflow(name.clone())), kit.skin)))
+        .collect();
+    own.push(kit.row("Add a workflow", "For any other image or video model. In ComfyUI choose File, then Export (API).", kit.button("File…", send(Act::AddWorkflow), Tone::Soft)));
+    vec![
+        kit.group("What Core uses", rows),
+        kit.group("ComfyUI workflows", own),
+        subtitle("In Thread, open the + menu and choose Create image or Create video. You can also just ask for a picture.", kit.skin).into(),
+    ]
+}
+
+fn own_voice<'a>(app: &'a CoreApp, kit: &Kit) -> Option<El<'a>> {
+    use crate::studio::Act;
+    let voice = app.studio.voice.as_ref()?;
+    if voice.voices.is_empty() {
+        return Some(kit.card([padded(kit.words("Core's voice", "This PC has no voice installed."))]));
+    }
+    let chosen = voice.voices.iter().find(|v| v.id == voice.voice).or(voice.voices.first()).cloned();
+    Some(kit.card([
+        kit.wide(
+            "Core's voice",
+            "For talking with Core and reading replies aloud. These voices come with Windows and work offline. More are in Windows Settings under Speech.",
+            pick_list(voice.voices.clone(), chosen, |v| Message::Studio(Act::Speaker(v))).text_size(14).padding(8).style(field_style).menu_style(menu_surface),
+        ),
+        kit.wide(
+            "Speed",
+            match voice.rate { ..=-1 => "Slow", 0..=1 => "Normal", 2..=3 => "Fast", _ => "Very fast" },
+            row![
+                kit.button("Slower", Some(Message::Studio(Act::Rate(voice.rate - 1))), Tone::Soft),
+                kit.button("Faster", Some(Message::Studio(Act::Rate(voice.rate + 1))), Tone::Soft),
+                kit.button("Try it", Some(Message::Studio(Act::Say("Hello. This is how I sound when we talk.".into()))), Tone::Bare),
+            ]
+            .spacing(8),
+        ),
+    ]))
 }
 
 /// The model file that Core runs itself, and llama.cpp when it is missing.
@@ -1658,6 +1835,11 @@ fn privacy<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
                     kit.live.then_some(Message::ExportChat(None)),
                     Tone::Soft,
                 ),
+            ),
+            kit.row(
+                "Bring chats from ChatGPT or Claude",
+                "Ask that app for a data export and choose the ZIP file here. It is only read on this PC.",
+                kit.button("Choose…", kit.live.then_some(Message::Studio(crate::studio::Act::Import)), Tone::Soft),
             )],
         ),
         kit.group("Network activity", activity),
@@ -1703,6 +1885,7 @@ fn voice<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
         _ => padded(kit.words("Speech recognition", "Dictation needs Windows.")),
     };
     let mut cards = vec![kit.card([model])];
+    cards.extend(own_voice(app, kit));
     if let Some(settings) = &app.speech.settings {
         let mut devices = vec![DEFAULT_DEVICE.to_owned()];
         devices.extend(settings.devices.iter().cloned());

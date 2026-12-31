@@ -434,6 +434,9 @@ pub struct TestCount {
 pub struct ImageRef {
     pub id: Uuid,
     pub name: String,
+    /// Set when this is the first frame of a video that Core made.
+    #[serde(default)]
+    pub clip: Option<String>,
 }
 
 /// Whether the local model can read pictures, and the download that adds it.
@@ -953,6 +956,8 @@ pub struct Generate {
     pub ask_execution: bool,
     pub allow_execution: bool,
     pub include_sources: bool,
+    /// The person hears the reply.
+    pub spoken: bool,
     #[serde(flatten)]
     pub action: GenerateAction,
     #[serde(skip_serializing_if = "Vec::is_empty")]

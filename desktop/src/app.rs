@@ -195,15 +195,10 @@ pub(crate) struct Preferences {
 
 impl Preferences {
     fn path(endpoint: &str) -> Option<std::path::PathBuf> {
-        let root = std::env::var_os("LOCALAPPDATA")?;
         if std::env::var_os("CORE_SESSION").is_some() {
-            return Some(
-                std::env::var_os("CORE_DATA")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::path::PathBuf::from(root).join("Core"))
-                    .join("desktop-7342.json"),
-            );
+            return Some(update::profile()?.join("desktop-7342.json"));
         }
+        let root = std::env::var_os("LOCALAPPDATA")?;
         let port = reqwest::Url::parse(endpoint)
             .ok()?
             .port_or_known_default()?;
@@ -363,6 +358,8 @@ pub struct CoreApp {
     pub servers: Option<Vec<crate::domain::Found>>,
     pub model_file: Option<crate::model_file::ModelFile>,
     pub desk: crate::cloud::Desk,
+    pub extras: crate::extras::Extras,
+    pub studio: crate::studio::Studio,
     pub composer: text_editor::Content,
     pub verification_tests: text_editor::Content,
     pub tool_catalog: Vec<AvailableTool>,
@@ -522,6 +519,8 @@ pub enum Message {
     ServersFound(Vec<crate::domain::Found>),
     ModelFile(crate::model_file::Step),
     Cloud(crate::cloud::Act),
+    Extras(crate::extras::Act),
+    Studio(crate::studio::Act),
     UseServer(String, String),
     EditEndpoint,
     ToggleAdapter,
@@ -836,6 +835,8 @@ impl CoreApp {
             servers: None,
             model_file: None,
             desk: Default::default(),
+            extras: Default::default(),
+            studio: Default::default(),
             composer: text_editor::Content::with_text(
                 preferences
                     .prompts
@@ -1065,6 +1066,9 @@ impl CoreApp {
                     ("\u{e77f}", "Paste".into(), "Clipboard", Some(Message::PasteText)),
                     ("\u{e8c1}", "Text from image".into(), "", cfg!(windows).then_some(Message::BrowseImage)),
                     LINE,
+                    ("\u{e790}", "Create image".into(), "", (!self.in_core()).then_some(Message::Studio(crate::studio::Act::Make(Some(crate::studio::Making::Image))))),
+                    ("\u{e714}", "Create video".into(), "", (!self.in_core()).then_some(Message::Studio(crate::studio::Act::Make(Some(crate::studio::Making::Video))))),
+                    LINE,
                     ("\u{e8a5}", "Sources & memory".into(), "", Some(Message::Sources)),
                 ],
                 Pop::Effort => {
@@ -1205,6 +1209,8 @@ impl CoreApp {
             ("Token usage", Preferences("Usage")),
             ("Archived chats", Preferences("Archived chats")),
             ("Memory", Preferences("Projects & memory")),
+            ("Images and video", Preferences("Images & video")),
+            ("Connectors and plugins", Preferences("Connectors & plugins")),
             ("Dictation and microphone", Preferences("Voice")),
             ("Privacy and data", Preferences("Privacy")),
             ("Models and connection", Preferences("Models")),
@@ -2052,6 +2058,8 @@ impl CoreApp {
                 | Message::Refreshed(_)
                 | Message::ServersFound(_)
                 | Message::ModelFile(crate::model_file::Step::Look | crate::model_file::Step::Came(_))
+                | Message::Studio(crate::studio::Act::Look | crate::studio::Act::Came(_) | crate::studio::Act::Voice | crate::studio::Act::VoiceCame(_) | crate::studio::Act::Quiet(..))
+                | Message::Extras(crate::extras::Act::Load | crate::extras::Act::Connectors(_) | crate::extras::Act::Plugins(_))
                 | Message::Cloud(crate::cloud::Act::Look | crate::cloud::Act::Came(_) | crate::cloud::Act::Starter | crate::cloud::Act::Started(_))
                 | Message::Probed(_, _)
                 | Message::Scrolled(_)
@@ -2576,14 +2584,12 @@ impl CoreApp {
                     .and_then(|links| links.first().map(|url| (*url).to_owned()))
                     .unwrap_or(link);
                 if let Some(url) = browsable(&link)
-                    && std::process::Command::new("rundll32.exe")
-                        .args(["url.dll,FileProtocolHandler", &url])
-                        .spawn()
-                        .is_err()
+                    && crate::chrome::browse(&url).is_err()
                 {
-                    self.flash("Windows could not open the link");
+                    self.flash("The link could not be opened");
                 }
             }
+            Message::Escape if self.studio.talk.is_some() => return self.end_talk(),
             Message::Escape if self.listening() => {
                 return self.dictation(crate::assist::Dictation::Cancel);
             }
@@ -3181,6 +3187,8 @@ impl CoreApp {
             Message::ServersFound(servers) => self.servers = Some(servers),
             Message::ModelFile(step) => return self.file_step(step),
             Message::Cloud(act) => return self.cloud_step(act),
+            Message::Extras(act) => return self.extras_step(act),
+            Message::Studio(act) => return self.studio_step(act),
             Message::UseServer(kind, url)
                 if !self.busy() && !self.switching() && !self.saving =>
             {
@@ -3510,7 +3518,7 @@ impl CoreApp {
                     return Task::none();
                 }
                 if !self.pictures.is_empty() {
-                    if !self.sees_images() {
+                    if !self.sees_images() && self.studio.making.is_none() {
                         self.flash("This model cannot see images yet");
                         return self.handle(Message::Vision("check"));
                     }
@@ -3667,7 +3675,13 @@ impl CoreApp {
                 self.match_open = true;
                 self.endpoint_edit = None;
                 if section == "Voice" {
-                    return Task::batch([top, self.dictation(crate::assist::Dictation::Open)]);
+                    return Task::batch([top, self.dictation(crate::assist::Dictation::Open), self.studio_step(crate::studio::Act::Voice)]);
+                }
+                if section == "Images & video" {
+                    return Task::batch([top, self.studio_step(crate::studio::Act::Look)]);
+                }
+                if section == "Connectors & plugins" {
+                    return Task::batch([top, self.extras_step(crate::extras::Act::Load)]);
                 }
                 if section == "Projects & memory" {
                     return Task::batch([top, self.remember(crate::assist::Remember::Load)]);
@@ -4454,6 +4468,7 @@ impl CoreApp {
             ask_execution: true,
             allow_execution: std::mem::take(&mut self.allow_execution),
             include_sources: self.include_sources,
+            spoken: self.studio.talk.is_some(),
             action,
             images: if consumes_draft {
                 self.pictures.iter().map(|image| image.id).collect()
@@ -4470,7 +4485,7 @@ impl CoreApp {
                 Vec::new()
             },
             settings,
-            tools: Vec::new(),
+            tools: if consumes_draft && !self.in_core() { self.studio.making.take().map(|m| m.tool().to_owned()).into_iter().collect() } else { Vec::new() },
             verification_tests: include_tests.then_some(tests),
         };
         let (task, handle) = Task::run(
@@ -4816,6 +4831,16 @@ mod tests {
             ("models-file", 1190, 1000, 1.),
             ("models-file-light", 1190, 1000, 1.),
             ("models-get", 1190, 1000, 1.),
+            ("models-cloud", 1190, 1000, 1.),
+            ("first-starter", 1190, 770, 1.),
+            ("extras", 1190, 1100, 1.),
+            ("studio", 1190, 800, 1.),
+            ("voice-own", 1190, 900, 1.),
+            ("made", 1190, 860, 1.),
+            ("making", 1190, 770, 1.),
+            ("talk", 1190, 770, 1.),
+            ("talk-light-answer", 700, 700, 1.),
+            ("extras-light", 700, 1300, 1.),
             ("usage", 1190, 800, 1.),
             ("usage-light", 600, 800, 1.),
             ("home", 980, 740, 1.5),
@@ -4994,7 +5019,7 @@ mod tests {
             app.provider=Some(serde_json::from_value(serde_json::json!({"online":true,"models":[{"id":"Qwen4-35B-A3B","context":32768,"capabilities":{"top_k":true,"min_p":true,"repetition_penalty":true,"seed":true,"reasoning":["default","instant","high"]}}],"engine_context":32768})).unwrap());
             if scene.starts_with("first") {
                 app.provider = Some(serde_json::from_value(serde_json::json!({"online":false,"models":[],"detail":"Could not connect to the inference provider."})).unwrap());
-                app.servers = Some(if matches!(scene, "first-none" | "first-file") { vec![] } else {
+                app.servers = Some(if matches!(scene, "first-none" | "first-file" | "first-starter") { vec![] } else {
                     serde_json::from_value(serde_json::json!([{"name":"Ollama","kind":"openai","base_url":"http://127.0.0.1:11434/v1","models":5,"tools":3},{"name":"LM Studio","kind":"openai","base_url":"http://127.0.0.1:1234/v1","models":1,"tools":0}])).unwrap()
                 });
             }
@@ -5043,6 +5068,40 @@ mod tests {
                 (plan.state, plan.account) = ("ready".into(), "alex@example.com".into());
                 app.desk.picked = Some(app.desk.cloud.as_ref().unwrap().services[0].clone());
             }
+            if matches!(scene, "studio" | "voice-own") {
+                app.inspector_open = true;
+                app.settings_section = if scene == "studio" { "Images & video" } else { "Voice" };
+                let maker = |id: &str, kind: &str| crate::studio::Maker { id: id.into(), name: id.into(), kind: kind.into(), remote: false };
+                app.studio.makers = Some(crate::studio::Makers { makers: vec![maker("Z-Image", "image"), maker("Wan 2.2", "video")], image: "Z-Image".into(), video: "Wan 2.2".into(), workflows: vec!["Flux portrait".into()] });
+                app.studio.voice = Some(crate::studio::Voice { voices: vec![crate::studio::Tongue { id: "z".into(), name: "Zira - English (United States)".into() }], voice: "z".into(), rate: 1, ..Default::default() });
+            }
+            if scene == "voice-own" {
+                app.speech.status = Some(crate::domain::SpeechStatus { state: "ready".into(), done: 0, total: 0, detail: String::new() });
+            }
+            if scene == "making" {
+                app.studio.making = Some(crate::studio::Making::Image);
+            }
+            if scene.starts_with("talk") {
+                let listening = scene == "talk";
+                app.studio.talk = Some(if listening { crate::studio::Talk::Listening } else { crate::studio::Talk::Answering });
+                if listening {
+                    let (_, handle) = Task::<Message>::none().abortable();
+                    app.speech.session = Some(crate::assist::Session { phase: crate::assist::Phase::Listening, epoch: 1, settled: String::new(), partial: "What should I cook tonight".into(), level: 0.7, handle });
+                }
+            }
+            if scene.starts_with("extras") {
+                app.inspector_open = true;
+                app.settings_section = "Connectors & plugins";
+                let item = |name: &str, state: &str, detail: &str, tools: &[&str]| crate::extras::Connector { id: name.into(), name: name.into(), enabled: state != "off", state: state.into(), detail: detail.into(),
+                    place: "https://example.com/mcp".into(), remote: true, tools: tools.iter().map(|t| t.to_string()).collect(), ..Default::default() };
+                app.extras.connectors = Some(vec![item("GitHub", "ready", "", &["search_issues", "get_file", "create_issue"]), item("Linear", "sign_in", "", &[]),
+                    item("Files", "failed", "The program “npx” was not found. Install Node.js first.", &[]), item("Notion", "off", "", &[])]);
+                let skill = |name: &str, about: &str| crate::extras::Skill { name: name.into(), about: about.into(), path: "skills/a/SKILL.md".into() };
+                app.extras.plugins = vec![crate::extras::Plugin { id: "release".into(), name: "Release helper".into(), about: "Writes release notes.".into(), enabled: true, skills: vec![skill("release-notes", "")], connectors: vec!["Tracker".into()], ..Default::default() },
+                    crate::extras::Plugin { id: "my-skills".into(), enabled: true, skills: vec![skill("Weekly report", "When I ask for my weekly report")], ..Default::default() }];
+                app.extras.source = "npx -y some-server".into();
+                app.extras.writing = scene == "extras-light";
+            }
             if scene.starts_with("about") {
                 app.inspector_open = true;
                 app.settings_section = "About";
@@ -5087,7 +5146,7 @@ size: 0,
                     | "bubbles"
                     | "light-bubbles"
                     | "bubble-list"
-                    | "pictures"
+                    | "made" | "pictures"
                     | "light-pictures"
                     | "picture-need"
                     | "picture-fetch"
@@ -5111,6 +5170,7 @@ size: 0,
                 if scene.contains("picture") {
                     let refs: Vec<ImageRef> = (10..13)
                         .map(|n| ImageRef {
+                            clip: None,
                             id: Uuid::from_u128(n),
                             name: format!("photo-{n}.png"),
                         })
@@ -5128,6 +5188,13 @@ size: 0,
                     if scene == "light-pictures" {
                         chat.messages[0].images = refs;
                     }
+                }
+                if scene == "made" {
+                    let id = Uuid::from_u128(20);
+                    app.thumbs.insert(id, crate::pictures::Thumb::sample(480, 270, 170));
+                    chat.messages[0].content = "Waves at night, slow camera".into();
+                    chat.messages[1].content = String::new();
+                    chat.messages[1].images = vec![ImageRef { id, name: "Waves".into(), clip: Some("a.mp4".into()) }];
                 }
                 if scene.starts_with("skim") {
                     chat.messages[0].content = "Does the regression line fit, and what does it predict for 2014?".into();
@@ -5528,6 +5595,7 @@ size: 0,
             let handle = crate::pictures::Thumb::sample(1, 1, 0);
             (
                 ImageRef {
+                    clip: None,
                     id: Uuid::from_u128(n),
                     name: "a.png".into(),
                 },
@@ -6175,9 +6243,9 @@ size: 0,
         assert!(!app.search_open && !app.archived);
         let _ = app.update(Message::Anchored(Pop::Attach, iced::Rectangle::default()));
         let _ = app.update(Message::Step(-1));
-        assert_eq!(app.menu_index, Some(5));
+        assert_eq!(app.menu_index, Some(8));
         let _ = app.update(Message::Step(-1));
-        assert_eq!(app.menu_index, Some(3), "the dividing line is passed over");
+        assert_eq!(app.menu_index, Some(6), "the dividing line is passed over");
         let _ = app.update(Message::Escape);
         let _ = app.update(Message::ToggleMore);
         let _ = app.update(Message::Step(-1));

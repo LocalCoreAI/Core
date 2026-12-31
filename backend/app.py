@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import secrets
-from . import artifacts, cloud as cloud_module, starter as starter_module, learn, core_agent, core_tools, files, images, knowledge, lab, memory, own_engine, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision
+from . import artifacts, bring, cloud as cloud_module, starter as starter_module, connectors, create, learn, plugins, core_agent, core_tools, files, images, knowledge, lab, memory, own_engine, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision, voice as voice_module
 from .scheduler import BackgroundQueue
 from collections.abc import Callable
 from datetime import datetime
@@ -47,6 +47,7 @@ def create_app(
     store = Store(database or Path(os.environ.get("WORKBENCH_DB", ROOT / ".data/workbench.sqlite3")))
     default_provider = ProviderConfig(base_url=os.environ.get("WORKBENCH_PROVIDER_URL", ProviderConfig().base_url))
     key = os.environ.get("WORKBENCH_PROVIDER_API_KEY", "")
+    registry = ToolRegistry(registry.tools.values())        # connectors and plugins add to the one of this app only
     harness = Harness(store, registry=registry)
 
     workspace = lab.Lab(store, harness)
@@ -57,9 +58,11 @@ def create_app(
 
     parts = resources.Resources()
     speech = parts.add(speech_module.Speech(store))
+    speaker = parts.add(voice_module.Voice(store))
 
     async def tidy():
         """Helpers that nobody uses give their memory back."""
+        await asyncio.to_thread(app.state.studio.tidy)
         while True:
             await asyncio.sleep(20)
             with suppress(OSError):
@@ -81,6 +84,8 @@ def create_app(
             queue.start(run_title, (lambda row: tasks.run(row, store, harness, provider_for)) if tasks.enabled() else None)
             sweeper = asyncio.create_task(tidy())
             app.state.early = None
+            shelf.refresh()
+            await hub.start()
             loaded()
             try:
                 yield
@@ -89,6 +94,7 @@ def create_app(
                 if app.state.early:
                     app.state.early.cancel()
                 await learner.close()
+                await hub.close()
                 await clouds.account.cancel()
                 await app.state.puller.close()
                 await pilot.close()
@@ -140,6 +146,12 @@ def create_app(
         return JSONResponse({"detail": f"Check the value for {field or 'the request'}."}, status_code=422)
 
     clouds = cloud_module.Cloud(Vault(store.path.parent))
+
+    hub = app.state.hub = connectors.Hub(store, registry, Vault(store.path.parent), lambda: app.state.inference)
+    shelf = app.state.shelf = plugins.Shelf(store, registry, hub)
+    registry.services = hub.offered
+    studio = app.state.studio = create.Studio(store, lambda: app.state.inference, Vault(store.path.parent))
+    registry.tools["create_image"] = create.tool(studio)
 
     def provider_for(config: ProviderConfig) -> InferenceProvider:
         if config.remote:
@@ -295,8 +307,14 @@ def create_app(
     images.routes(app, store)
     files.routes(app, store, speech)
     speech_module.routes(app, speech, parts)
+    app.state.voice = speaker
+    voice_module.routes(app, speaker)
+    bring.routes(app, store, editable)
     memory.routes(app, store)
     cloud_module.routes(app, clouds, editable)
+    connectors.routes(app, hub, editable)
+    plugins.routes(app, shelf, editable)
+    create.routes(app, studio, editable)
     starter_module.routes(app)
     vision.routes(app, manager, editable)
     own_engine.routes(app, manager, store, editable, loaded)
@@ -512,6 +530,10 @@ def create_app(
                       request.headers.get("x-barnum-tool-events") in ("1", "2"))
 
         async def events():
+            aloud = voice_module.Reader(speaker) if action.spoken else None
+            if aloud:
+                speaker.muted = False
+                await speaker.stop()
             try:
                 started = GenerationEvent(
                     type="generation_started", generation_id=job.assistant.id,
@@ -524,6 +546,8 @@ def create_app(
                     except TimeoutError:
                         yield ": keep-alive\n\n"
                         continue
+                    if aloud:
+                        await aloud.event(event)
                     if event.type == "answer_reset" and request.headers.get("x-barnum-tool-events") != "2":
                         continue
                     if event.type in ("tool_update", "verification_update") and not live_tools:

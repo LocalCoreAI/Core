@@ -232,6 +232,7 @@ class ImageRef(Contract):
     name: Annotated[str, StringConstraints(max_length=200)] = "Image"
     width: Annotated[int, Field(ge=1, le=20000)]
     height: Annotated[int, Field(ge=1, le=20000)]
+    clip: str | None = None         # the video that this picture is the first frame of
 
 
 class FileRef(Contract):
@@ -267,6 +268,8 @@ class Generate(Contract):
     ask_execution: bool = False
     allow_execution: bool = False
     include_sources: bool = True
+    # The person talks with Core and hears the reply.
+    spoken: bool = False
     mode: Literal["send", "edit", "regenerate", "continue"] = "send"
     content: Text | None = None
     message_id: UUID | None = None

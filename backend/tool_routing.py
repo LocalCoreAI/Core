@@ -134,6 +134,11 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
         if not EXECUTION.search(head) and (OTHER_TOOLKIT.search(head) or OTHER_TOOLKIT.search(previous[:4000])):
             no_execution = True
             result.check_notice = DISPLAY_NOTICE
+    services = registry.services(head) if native_tools else []
+    if any(re.search(rf"\b{re.escape(tool.display_name.split(' · ')[0])}\b", head, re.I) for tool in services):
+        # The person named a connected service, so that comes before a check of code.
+        allow_answer_check = False
+    services = {tool.name for tool in services}
     selected = []
     capability_question = bool(re.search(r"\bcan you (?:run|execute)\b|\b(?:what|which|list|show)\b.{0,50}\b(?:tools?|capabilities)\b|\btools? (?:are )?available\b", head, re.I))
     for name in explicit:
@@ -164,6 +169,8 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
                 (not EXPLAIN_ONLY.match(head) and not HOW_TO.match(head) and EXECUTION.search(head)) or route == "constrained_optimization"
             ) else
             "Attached files" if tool.name in files else
+            "Connected service" if tool.name in services else
+            "Skills" if tool.name == "use_skill" and native_tools else
             "Always at hand" if basics and tool.name in BASICS else
             "Request matches tool capability" if (not tool.answer_check and not code_task and
                                                      not EXPLAIN_ONLY.match(head) and tool.hint and tool.hint.search(head)) else None
@@ -190,7 +197,7 @@ async def select_tools(text: str, route: str | None, settings: Settings, explici
         # With both on offer the model takes the calculator and then says it was Python.
         selected = [tool for tool in selected if tool.name != "calculate"]
         result.reasons.pop("calculate", None)
-    if native_tools and (DISCOVER.name in explicit or ((explicit or any(tool.name not in (*BASICS, *files) for tool in selected)) and (
+    if native_tools and (DISCOVER.name in explicit or ((explicit or any(tool.name not in (*BASICS, *files, *services, "use_skill") for tool in selected)) and (
         explicit or route in {"structured_reasoning", "research", "complex_code", "constrained_optimization"}
     ))):
         if any(tool.name != DISCOVER.name and tool not in selected and tool.permitted(settings) and not (no_execution and tool.permission=="sandbox_python")
