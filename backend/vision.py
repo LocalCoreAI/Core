@@ -1,8 +1,9 @@
 """Optional image reading for the local model.
 
-There are two readers. The one for Radeon RX 9000 cards reads a picture in 0.1 to 0.2 seconds and keeps 1.3 GB of graphics
-memory, which makes the model write about 3 percent slower. The one for the processor takes 1 to 3 seconds. It starts when a picture
-arrives and stops when idle. The engine uses it by itself when the first one cannot start or finds no room.
+There are two readers. The one for Radeon RX 9000 cards reads a picture in 0.1 to 0.2 seconds and takes 1.5 GB of graphics
+memory. The one for the processor takes 1 to 3 seconds. The engine uses it by itself when the first one cannot start or finds
+no room. Both start when a picture arrives and stop when idle, because the engine divides the graphics memory when it starts: a
+reader that is already there leaves less for the model in every chat, also in those without a picture.
 """
 import asyncio
 import hashlib
@@ -25,6 +26,7 @@ SOURCE = ("https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/resolv
           "e7d39139c8de44ba535ae9b10c56bfa34870f160/" + NAME)
 
 
+IDLE = 180        # seconds without a picture until the reader gives its memory back
 fast = False      # the engine that runs now reads pictures on the graphics card
 
 
@@ -53,7 +55,7 @@ def section(profile) -> dict | None:
     found = {"exe":str(READER),"mmproj":str(path),"model":args[args.index("--model")+1],"gpu":False,
              "threads":max(2,min(12,(os.cpu_count() or 8)//2)),"max_tokens":READER_TOKENS}
     if profile.get("backend") == "hip" and GPU_READER.is_file() and libraries(profile):
-        found.update(exe=str(GPU_READER),cpu_exe=str(READER),gpu=True)
+        found.update(exe=str(GPU_READER),cpu_exe=str(READER),gpu=True,elastic=True,elastic_idle_s=IDLE)
     return found
 
 
