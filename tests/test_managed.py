@@ -19,6 +19,11 @@ def test_only_default_endpoint_can_receive_private_key(tmp_path):
     assert dest==manager.engine.url and key==manager.engine.key
 
 
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    monkeypatch.setattr(managed.graphics,"taken",lambda: 0)
+
+
 def test_failed_switch_rolls_back_and_crash_retries_once(tmp_path,monkeypatch):
     class Child:
         def __init__(self):
@@ -223,3 +228,132 @@ def test_a_core_opened_by_an_installer_says_how_to_reach_the_model(tmp_path, mon
     monkeypatch.setattr(managed.system,"linkless",lambda: True)
     asyncio.run(manager.monitor())
     assert manager.state=="failed" and "Start menu" in manager.detail
+
+
+class Child:
+    def __init__(self):
+        self.end=asyncio.Event()
+    async def wait(self):
+        await self.end.wait()
+
+
+def renewing(tmp_path,monkeypatch,check,sizes=((9000,12000),(12000,14000)),fail=()):
+    """A manager with a pretend engine and card. `sizes`: what the engine and all programs hold after each start, in MiB."""
+    starts=[]
+
+    async def launch(engine):
+        starts.append((engine.port,engine.key))
+        if len(starts) in fail:
+            raise RuntimeError()
+        engine.process,engine.spare=Child(),2048
+        return {"max_context":8192}
+
+    async def stop(engine):
+        if engine.process:
+            engine.process.end.set()
+            await asyncio.sleep(0)
+            engine.process=None
+
+    async def settled():
+        pass
+
+    def usage(self):
+        own,taken=sizes[min(len(starts),len(sizes))-1]
+        return managed.graphics.Use(16304,taken,own)
+
+    async def run():
+        monkeypatch.setattr(managed.Engine,"launch",launch)
+        monkeypatch.setattr(managed.Engine,"stop",stop)
+        monkeypatch.setattr(managed,"settled",settled)
+        monkeypatch.setattr(managed.Manager,"usage",usage)
+        manager=managed.Manager(tmp_path,tmp_path,int)
+        (tmp_path/config_filename(8192)).write_text(json.dumps({"args":["--model",__file__],"exe":__file__}))
+        manager.begin(managed.Engine(tmp_path,config_filename(8192),tmp_path))
+        await asyncio.sleep(.02)
+        assert manager.state=="ready"
+        try:
+            await check(manager,starts)
+        finally:
+            await manager.close()
+    asyncio.run(run())
+
+
+def test_freed_vram_is_taken_between_two_requests_of_a_task(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        async with manager.turn(True):
+            for _ in range(managed.LASTING-1):
+                await manager.measure()
+            assert not manager.wanted() and manager.room==0, "it has to last"
+            await manager.measure()
+            assert manager.room==16304-12000-2048 and not manager.wanted(), "never while the engine writes"
+            async with manager.turn(True):
+                pass
+            assert len(starts)==1
+        async with manager.turn(False):
+            assert len(starts)==1, "a question about its state is no reason"
+        manager.hold=lambda: True
+        async with manager.turn(True):
+            assert len(starts)==1, "Pilot is not held up"
+        manager.hold=lambda: False
+        turns=[manager.turn(True) for _ in range(3)]
+        await asyncio.gather(*(turn.__aenter__() for turn in turns))
+        assert len(starts)==2 and starts[0]==starts[1], "one new start, at the same address with the same key"
+        assert manager.state=="ready" and manager.active==3
+        for turn in turns:
+            await turn.__aexit__(None,None,None)
+        for _ in range(managed.LASTING):
+            await manager.measure()
+        assert manager.room==256 and not manager.wanted()
+        manager.engine.process.end.set()
+        await asyncio.sleep(.02)
+        assert len(starts)==3 and manager.state=="ready", "a crash is still noticed"
+    renewing(tmp_path,monkeypatch,check)
+
+
+def test_a_new_start_without_a_gain_is_not_repeated(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        for _ in range(3):
+            for _ in range(managed.LASTING):
+                await manager.measure()
+            async with manager.turn(True):
+                pass
+        assert len(starts)==2 and manager.rest > managed.monotonic()+3000
+    renewing(tmp_path,monkeypatch,check,sizes=((9000,12000),(9000,12000)))
+
+
+def test_a_failed_new_start_falls_back_to_the_usual_one(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        for _ in range(managed.LASTING):
+            await manager.measure()
+        async with manager.turn(True):
+            assert len(starts)==3 and manager.state=="ready"
+    renewing(tmp_path,monkeypatch,check,fail=(2,))
+
+
+def test_only_an_engine_with_a_fixed_pool_starts_again(tmp_path):
+    engine=managed.Engine(tmp_path,"x",tmp_path)
+    args=["--vram-reserve-mib","1024","--vram-pool"]
+    assert engine.leaves({"backend":"hip","args":args,"env":{"STRATA_WDDM_MARGIN_MIB":"1024"}})==2048
+    assert engine.leaves({"backend":"hip","args":args[:2]}) is None and engine.leaves({"backend":"cuda","args":args}) is None
+
+
+def test_requests_pass_through_the_turn(tmp_path):
+    import httpx
+    from contextlib import asynccontextmanager
+    from backend.providers import make_provider
+    seen=[]
+
+    @asynccontextmanager
+    async def turn(writes):
+        seen.append(writes)
+        yield
+        seen.append("done")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200,json={"data":[]}) if r.method=="GET" else httpx.Response(200,text="data: [DONE]\n\n",headers={"content-type":"text/event-stream"}))) as client:
+            provider=make_provider(client,ProviderConfig())
+            provider.turn=turn
+            await provider._json("GET",provider.origin+"/health")
+            assert [e async for e in provider._events("/responses",{})]==[]
+    asyncio.run(run())
+    assert seen==[False,"done",True,"done"]

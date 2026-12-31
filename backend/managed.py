@@ -9,17 +9,25 @@ import secrets
 import socket
 import subprocess
 import sys
+from contextlib import asynccontextmanager, suppress
+from time import monotonic
 import httpx
 
-from . import own_engine, system, vision
+from . import graphics, own_engine, system, vision
 from .contracts import AppError
 from .engine_profiles import tuned
 
 
-def engines() -> int:
-    """How many PolyStrata engines run on this PC. A second one would find no VRAM and crawl in system RAM until it is closed."""
+LOOK = 5.            # seconds between two looks at the graphics card
+LASTING = 4          # looks in a row that must find the VRAM free
+WORTH = 1536         # MiB more that are worth a new start of about ten seconds
+REST = 300.          # seconds before the next one
+
+
+def running() -> list[int]:
+    """The PolyStrata engines on this PC, by process id."""
     if os.name != "nt":
-        return 0
+        return []
     import ctypes as c
     from ctypes import wintypes as w
 
@@ -30,16 +38,34 @@ def engines() -> int:
     kernel.CreateToolhelp32Snapshot.restype = c.c_void_p
     shot = kernel.CreateToolhelp32Snapshot(2,0)
     if shot in (None,c.c_void_p(-1).value):
-        return 0
-    entry, count = Entry(size=c.sizeof(Entry)), 0
+        return []
+    entry, found = Entry(size=c.sizeof(Entry)), []
     try:
         more = kernel.Process32FirstW(c.c_void_p(shot),c.byref(entry))
         while more:
-            count += entry.name.lower()=="strata-poly.exe"
+            if entry.name.lower()=="strata-poly.exe":
+                found.append(entry.pid)
             more = kernel.Process32NextW(c.c_void_p(shot),c.byref(entry))
     finally:
         kernel.CloseHandle(c.c_void_p(shot))
-    return count
+    return found
+
+
+def engines() -> int:
+    """A second engine would find no VRAM and crawl in system RAM until it is closed."""
+    return len(running())
+
+
+async def settled(limit=6.):
+    """Windows takes a moment to give back the VRAM of a program that ended. An engine that starts before that claims too little for as long as it runs."""
+    last, waited = await asyncio.to_thread(graphics.taken), 0.
+    while last and waited < limit:
+        await asyncio.sleep(.5)
+        waited += .5
+        now = await asyncio.to_thread(graphics.taken)
+        if now >= last-64:
+            return
+        last = now
 
 
 class Engine:
@@ -56,6 +82,17 @@ class Engine:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
         self.url = f"http://127.0.0.1:{self.port}/v1"
+        self.spare = None    # MiB of VRAM that it leaves free on purpose. None when it cannot be told.
+
+    def leaves(self, profile):
+        """The engine claims its VRAM once, when it starts. Only then does a new start bring more."""
+        args = profile.get("args") or []
+        if profile.get("backend") != "hip" or "--vram-pool" not in args:
+            return None
+        try:
+            return int(args[args.index("--vram-reserve-mib")+1]) + int((profile.get("env") or {}).get("STRATA_WDDM_MARGIN_MIB",1024))
+        except (ValueError, IndexError):
+            return None
 
     async def launch(self):
         if self.process is not None:
@@ -74,6 +111,7 @@ class Engine:
             raise RuntimeError("Unexpected engine profile.")
         selected = self.profile.name
         started = tuned(profile)
+        self.spare = self.leaves(started)
         if section := vision.section(profile):
             started = {**started,"vision":section}
         if started != profile:
@@ -159,6 +197,16 @@ class Manager:
         self.notice = ""
         self.fallback = None
         self.lock = asyncio.Lock()
+        self.active = 0                  # requests the engine works on
+        self.quiet = monotonic()         # since when it has none
+        self.renewing = None             # an event while the engine starts again
+        self.renewal = None
+        self.watcher = None
+        self.room = 0                    # MiB a new start would gain, once that has lasted
+        self.seen = []
+        self.rest = 0.                   # no new start before this time
+        self.hold = lambda: False        # whether a pause would disturb, as in Pilot
+        self.renewed = lambda: None      # after a new start in a quiet moment
 
     def pending(self):
         return self.state in ("loading","restarting")
@@ -190,7 +238,84 @@ class Manager:
     def begin(self, engine):
         self.engine = engine
         self.state = "loading"
+        self.room, self.seen, self.rest = 0, [], 0.
         self.task = asyncio.create_task(self.monitor())
+        self.watcher = asyncio.create_task(self.look())
+
+    # More VRAM while it runs --------------------------------------------------------------------------------------
+    # The engine's own cache can grow later, but that growth ended up in system memory on Windows, which made it slower.
+
+    async def look(self):
+        while True:
+            await asyncio.sleep(LOOK)
+            with suppress(OSError):
+                await self.measure()
+                if self.wanted() and monotonic()-self.quiet > 3:
+                    await self.renew()
+                    self.renewed()
+
+    async def measure(self):
+        """How much more a new start would get. It counts once it has lasted, so a program that closes and opens again changes nothing."""
+        spare = getattr(self.engine,"spare",None) if self.engine and self.state=="ready" and not self.renewing else None
+        found = await asyncio.to_thread(self.usage) if spare is not None else None
+        self.seen = [*self.seen[-(LASTING-1):], found.free-spare] if found else []
+        self.room = min(self.seen) if len(self.seen)==LASTING else 0
+
+    def usage(self):
+        found = running()
+        return graphics.use(found[0]) if len(found)==1 else None
+
+    def wanted(self):
+        return self.room >= WORTH and self.state=="ready" and not self.active and not self.renewing and monotonic() >= self.rest and not self.hold()
+
+    async def renew(self):
+        """Starts the engine again at the same address with the same key. A task that runs only waits between two of its steps."""
+        if not self.renewing:
+            self.renewing = asyncio.Event()
+            self.renewal = asyncio.create_task(self.start_again())
+        await self.renewing.wait()
+
+    async def start_again(self):
+        engine, done = self.engine, self.renewing
+        try:
+            before = await asyncio.to_thread(self.usage)
+            await engine.stop()
+            await settled()
+            await engine.launch()
+            after = await asyncio.to_thread(self.usage)
+            gained = after.own-before.own if before and after else 0
+            # Without a real gain it would only cost time again.
+            self.rest = monotonic()+(REST if gained >= WORTH/2 else 3600)
+        except Exception:
+            # The monitor sees that no engine runs and starts it the usual way. Requests wait for that.
+            self.rest, self.state = monotonic()+3600, "restarting"
+        finally:
+            self.room, self.seen, self.quiet, self.renewing = 0, [], monotonic(), None
+            done.set()
+
+    @asynccontextmanager
+    async def turn(self, writes):
+        """Around every request to the engine. Before one that writes, more VRAM is taken if there is any."""
+        if writes and self.wanted():
+            await self.renew()
+        while self.renewing:
+            await self.renewing.wait()
+        while self.pending():
+            await asyncio.sleep(.2)
+        self.active += 1
+        try:
+            yield
+        finally:
+            self.active -= 1
+            self.quiet = monotonic()
+
+    async def ended(self):
+        """Returns when the engine stops by itself, not when Core starts it again."""
+        while self.engine.process is not None:
+            await self.engine.process.wait()
+            if not self.renewing:
+                return
+            await self.renewing.wait()
 
     async def monitor(self):
         """A size that cannot load must not leave Core without a model, or without a way to choose another size."""
@@ -212,7 +337,7 @@ class Manager:
                     health=await self.engine.launch()
                     self.allocation,self.notice=health["max_context"],self.engine.note
                     self.state,self.detail="ready",""
-                    await self.engine.process.wait()
+                    await self.ended()
                     await self.engine.stop()
                     continue
                 if not self.engine.profile.is_file():
@@ -234,13 +359,12 @@ class Manager:
                     self.detail="Qwen is already loaded by another program, such as a second Core window. Close that one, and it loads here."
                     while await asyncio.to_thread(self.engines):
                         await asyncio.sleep(1)
-                    # Windows takes a moment to give the VRAM back.
-                    await asyncio.sleep(2)
                     self.detail="Loading local model… Your chats are available."
+                await settled()
                 health=await self.engine.launch()
                 self.allocation=health["max_context"]
                 self.state,self.detail="ready",""
-                await self.engine.process.wait()
+                await self.ended()
                 await self.engine.stop()
             self.state,self.detail="failed","Local inference stopped twice. Check engine.log and available GPU memory."
         except Exception as error:
@@ -284,10 +408,11 @@ class Manager:
 
     async def close(self):
         async with self.lock:
-            if self.task:
-                self.task.cancel()
-                await asyncio.gather(self.task,return_exceptions=True)
-                self.task=None
+            tasks=[task for task in (self.watcher,self.renewal,self.task) if task]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
+            self.watcher=self.renewal=self.task=None
             if self.engine:
                 await self.engine.stop()
             self.engine=None
@@ -299,4 +424,7 @@ class Manager:
             return None
         if self.state!="ready":
             raise AppError(self.detail or "Starting local inference…",503)
-        return factory(client,ProviderConfig(kind=config.kind,base_url=self.engine.url),self.engine.key)
+        provider=factory(client,ProviderConfig(kind=config.kind,base_url=self.engine.url),self.engine.key)
+        if hasattr(provider,"turn"):
+            provider.turn=self.turn
+        return provider

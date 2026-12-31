@@ -297,6 +297,8 @@ def create_app(
     pilot = pilot_module.Pilot(store, harness, provider_for)
     speech.names = pilot.apps.spoken
     app.state.pilot = pilot
+    if manager:
+        manager.hold, manager.renewed = lambda: pilot.running, loaded
     pilot_module.routes(app, pilot, queue)
     artifacts.routes(app,store)
     knowledge.routes(app, store, storable)

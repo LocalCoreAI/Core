@@ -1,6 +1,7 @@
 import json
 import re
 from collections.abc import AsyncIterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
@@ -177,6 +178,8 @@ class OpenAIProvider:
         self.origin = urlunsplit((url.scheme, url.netloc, "", "", ""))
         self.pictures: dict[str, str] = {}
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
+        # Holds a request while Core renews its own engine. Other servers have none.
+        self.turn = lambda writes: nullcontext()
 
     def failure(self, status: int, raw: bytes = b"") -> ProviderError:
         return _provider_http_error(status)
@@ -199,9 +202,10 @@ class OpenAIProvider:
                     timeout: float = 10) -> dict:
         await self.ready()
         try:
-            response = await self.client.request(
-                method, url, json=body, headers=self.headers, timeout=httpx.Timeout(timeout, connect=3)
-            )
+            async with self.turn(method == "POST"):
+                response = await self.client.request(
+                    method, url, json=body, headers=self.headers, timeout=httpx.Timeout(timeout, connect=3)
+                )
         except httpx.RequestError as error:
             raise _transport_error(error) from error
         if response.status_code != 200:
@@ -267,7 +271,7 @@ class OpenAIProvider:
     async def _events(self, path: str, body: dict) -> AsyncIterator[dict]:
         await self.ready()
         try:
-            async with self.client.stream(
+            async with self.turn(True), self.client.stream(
                 "POST", self.base_url + path, json=body, headers=self.headers
             ) as response:
                 # Older compatible servers implement streaming but reject the optional usage flag.
