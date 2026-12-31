@@ -65,13 +65,13 @@ def test_failed_switch_rolls_back_and_crash_retries_once(tmp_path,monkeypatch):
 
 def test_the_engine_starts_from_a_faster_copy():
     from backend.engine_profiles import tuned
-    def args(tokens, *more):
-        return {"args": ["--max-context", str(tokens), "--vram-reserve-mib", "1024", "--kv", "q8_0", *more], "env": {"STRATA_WDDM_MARGIN_MIB": "1024"}, "backend": "hip"}
+    def args(tokens, *more, reserve="1024"):
+        return {"args": ["--max-context", str(tokens), "--vram-reserve-mib", reserve, "--kv", "q8_0", *more], "env": {"STRATA_WDDM_MARGIN_MIB": "1024"}, "backend": "hip"}
     slow = args(262144, "--kv-block-cache")
     from backend.engine_profiles import KEEPING
-    assert tuned(slow) == args(262144, *KEEPING, "--vram-pool") and tuned(tuned(slow)) == tuned(slow) and "--kv-block-cache" in slow["args"]
+    assert tuned(slow) == args(262144, *KEEPING, "--vram-pool", reserve="512") and tuned(tuned(slow)) == tuned(slow) and "--kv-block-cache" in slow["args"]
     # Values someone chose for the memory of chats stay, and nothing of a chat goes to a file.
-    own = args(262144, "--conversation-cache-mib", "0", "--vram-pool")
+    own = args(262144, "--conversation-cache-mib", "0", "--vram-pool", reserve="512")
     assert tuned(own) == own and not any("dir" in arg or "disk" in arg for arg in KEEPING)
     # Very large sizes, settings made by hand and other profiles stay as they are.
     for profile in (args(409600, "--kv-block-cache"), args(131072, "--kv-block-cache", "1024"), args(131072, "--kv-block-cache", "--kv-block-stage-above", "0"), args(32768, "--kv-whole"), args(65536) | {"backend": "cuda"}, {}, {"args": None}):
@@ -357,3 +357,31 @@ def test_requests_pass_through_the_turn(tmp_path):
             assert [e async for e in provider._events("/responses",{})]==[]
     asyncio.run(run())
     assert seen==[False,"done",True,"done"]
+
+
+def test_a_full_card_makes_the_engine_give_vram_back(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        for _ in range(managed.LASTING-1):
+            await manager.measure()
+        assert not manager.tight, "it has to last"
+        await manager.measure()
+        assert manager.tight and manager.room==0
+        async with manager.turn(True):
+            assert len(starts)==2
+        assert managed.monotonic() < manager.rest <= managed.monotonic()+managed.REST, "it helped, so the next change may follow soon"
+        for _ in range(managed.LASTING):
+            await manager.measure()
+        assert not manager.tight and not manager.wanted()
+    renewing(tmp_path,monkeypatch,check,sizes=((12000,16200),(8000,14600)))
+
+
+def test_the_two_margins_together_leave_a_gigabyte_and_a_half():
+    from backend.engine_profiles import tuned
+
+    def reserve(value,margin):
+        args=tuned({"backend":"hip","args":["--max-context","262144","--vram-reserve-mib",value],"env":{"STRATA_WDDM_MARGIN_MIB":margin}})["args"]
+        return args[args.index("--vram-reserve-mib")+1]
+    assert reserve("1024","1024")=="512"
+    assert reserve("768","768")=="768", "already at the sum"
+    assert reserve("2048","1024")=="2048" and reserve("300","1024")=="300", "chosen by hand"
+    assert tuned({"backend":"hip","args":["--max-context","8192"]})["args"][-1]=="--vram-pool"

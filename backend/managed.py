@@ -21,6 +21,7 @@ from .engine_profiles import tuned
 LOOK = 5.            # seconds between two looks at the graphics card
 LASTING = 4          # looks in a row that must find the VRAM free
 WORTH = 1536         # MiB more that are worth a new start of about ten seconds
+TIGHT = 384          # MiB free on the whole card. With less, Windows moves parts of the engine to system memory
 REST = 300.          # seconds before the next one
 
 
@@ -203,6 +204,7 @@ class Manager:
         self.renewal = None
         self.watcher = None
         self.room = 0                    # MiB a new start would gain, once that has lasted
+        self.tight = False               # whether other programs need more than the engine left free, once that has lasted
         self.seen = []
         self.rest = 0.                   # no new start before this time
         self.hold = lambda: False        # whether a pause would disturb, as in Pilot
@@ -238,12 +240,13 @@ class Manager:
     def begin(self, engine):
         self.engine = engine
         self.state = "loading"
-        self.room, self.seen, self.rest = 0, [], 0.
+        self.room, self.tight, self.seen, self.rest = 0, False, [], 0.
         self.task = asyncio.create_task(self.monitor())
         self.watcher = asyncio.create_task(self.look())
 
-    # More VRAM while it runs --------------------------------------------------------------------------------------
-    # The engine's own cache can grow later, but that growth ended up in system memory on Windows, which made it slower.
+    # More or less VRAM while it runs --------------------------------------------------------------------------------------
+    # The engine's own cache can grow later, but that growth ended up in system memory on Windows, which made it slower. It never gives back
+    # what it claimed. A new start does both: it claims what is free then, and computes the experts that have no room from system memory.
 
     async def look(self):
         while True:
@@ -255,18 +258,20 @@ class Manager:
                     self.renewed()
 
     async def measure(self):
-        """How much more a new start would get. It counts once it has lasted, so a program that closes and opens again changes nothing."""
+        """What a new start would change. It counts once it has lasted, so a program that closes and opens again changes nothing."""
         spare = getattr(self.engine,"spare",None) if self.engine and self.state=="ready" and not self.renewing else None
         found = await asyncio.to_thread(self.usage) if spare is not None else None
-        self.seen = [*self.seen[-(LASTING-1):], found.free-spare] if found else []
-        self.room = min(self.seen) if len(self.seen)==LASTING else 0
+        self.seen = [*self.seen[-(LASTING-1):], found.free] if found else []
+        lasted = len(self.seen)==LASTING
+        self.room = max(0, min(self.seen)-spare) if lasted else 0
+        self.tight = lasted and max(self.seen) < TIGHT
 
     def usage(self):
         found = running()
         return graphics.use(found[0]) if len(found)==1 else None
 
     def wanted(self):
-        return self.room >= WORTH and self.state=="ready" and not self.active and not self.renewing and monotonic() >= self.rest and not self.hold()
+        return (self.room >= WORTH or self.tight) and self.state=="ready" and not self.active and not self.renewing and monotonic() >= self.rest and not self.hold()
 
     async def renew(self):
         """Starts the engine again at the same address with the same key. A task that runs only waits between two of its steps."""
@@ -276,26 +281,26 @@ class Manager:
         await self.renewing.wait()
 
     async def start_again(self):
-        engine, done = self.engine, self.renewing
+        engine, done, tight = self.engine, self.renewing, self.tight
         try:
             before = await asyncio.to_thread(self.usage)
             await engine.stop()
             await settled()
             await engine.launch()
             after = await asyncio.to_thread(self.usage)
-            gained = after.own-before.own if before and after else 0
+            gained = (before.own-after.own if tight else after.own-before.own) if before and after else 0
             # Without a real gain it would only cost time again.
-            self.rest = monotonic()+(REST if gained >= WORTH/2 else 3600)
+            self.rest = monotonic()+(REST if gained >= (TIGHT if tight else WORTH/2) else 3600)
         except Exception:
             # The monitor sees that no engine runs and starts it the usual way. Requests wait for that.
             self.rest, self.state = monotonic()+3600, "restarting"
         finally:
-            self.room, self.seen, self.quiet, self.renewing = 0, [], monotonic(), None
+            self.room, self.tight, self.seen, self.quiet, self.renewing = 0, False, [], monotonic(), None
             done.set()
 
     @asynccontextmanager
     async def turn(self, writes):
-        """Around every request to the engine. Before one that writes, more VRAM is taken if there is any."""
+        """Around every request to the engine. Before one that writes, the engine takes VRAM that came free, or gives some back."""
         if writes and self.wanted():
             await self.renew()
         while self.renewing:
