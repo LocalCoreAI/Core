@@ -102,7 +102,60 @@ pub struct Desk {
     timer: bool,
 }
 
+/// One line of the model list: a model of the service in use, or a step to another place that has models.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Choice {
+    Model(crate::domain::Model),
+    Place { label: String, kind: String, url: String },
+}
+
+impl std::fmt::Display for Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Model(model) => model.fmt(f),
+            Self::Place { label, .. } => f.write_str(label),
+        }
+    }
+}
+
+impl Choice {
+    pub fn message(self) -> Message {
+        match self {
+            Self::Model(model) => Message::PickModel(model),
+            Self::Place { kind, url, .. } => Message::UseServer(kind, url),
+        }
+    }
+}
+
 impl CoreApp {
+    /// Where else models are: this PC while a service answers, and each service that someone signed in to.
+    pub fn places(&self) -> Vec<Choice> {
+        let Some(cloud) = &self.desk.cloud else {
+            return Vec::new();
+        };
+        let mut list = Vec::new();
+        if self.leaves().is_some() {
+            let (kind, url) = cloud.local.as_ref().map_or(("polystrata".into(), "http://127.0.0.1:8080/v1".into()), |e| (e.kind.clone(), e.base_url.clone()));
+            let name = if kind == "polystrata" {
+                "Qwen 4".into()
+            } else if url == "http://127.0.0.1:7343/v1" {
+                self.model_file.as_ref().map_or("Model file".into(), |file| file.name().to_owned())
+            } else {
+                "Local models".into()
+            };
+            list.push(Choice::Place { label: format!("{name} · on this PC"), kind, url });
+        }
+        let here = |kind: &str, url: &str| self.inference.as_ref().is_some_and(|e| e.kind == kind && e.base_url == url);
+        const PLAN: &str = "https://api.openai.com/v1";
+        if cloud.chatgpt.state == "ready" && !here("chatgpt", PLAN) {
+            list.push(Choice::Place { label: "ChatGPT plan · online".into(), kind: "chatgpt".into(), url: PLAN.into() });
+        }
+        for service in cloud.services.iter().filter(|s| s.saved && !here("cloud", &s.base_url)) {
+            list.push(Choice::Place { label: format!("{} · online", service.name), kind: "cloud".into(), url: service.base_url.clone() });
+        }
+        list
+    }
+
     /// The name of the service that gets the chats now. None for a model on this PC.
     pub fn leaves(&self) -> Option<String> {
         let here = self.inference.as_ref().filter(|e| matches!(e.kind.as_str(), "cloud" | "chatgpt"))?;

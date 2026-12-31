@@ -1097,15 +1097,16 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
     let skin = kit.skin;
     let current = app.model();
     let mut rows = Vec::new();
-    if let Some(provider) = &app.provider
-        && !provider.models.is_empty()
-        && kit.steady
-    {
+    use crate::cloud::Choice;
+    let mut choices = app.places();
+    let elsewhere = !choices.is_empty();
+    choices.extend(app.provider.iter().flat_map(|p| &p.models).cloned().map(Choice::Model));
+    if !choices.is_empty() && kit.steady {
         rows.push(
             kit.wide(
                 "Model",
-                "You can also press Ctrl+K and type “Use model”.",
-                pick_list(provider.models.as_slice(), current, Message::PickModel)
+                if elsewhere { "The list also switches between this PC and your online services." } else { "You can also press Ctrl+K and type “Use model”." },
+                pick_list(choices, current.cloned().map(Choice::Model), Choice::message)
                     .placeholder("Choose model")
                     .text_size(14)
                     .style(field_style)

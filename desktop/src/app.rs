@@ -1287,6 +1287,9 @@ impl CoreApp {
                     .map(|m| (format!("Use model · {}", m.id), PickModel(m.clone()))),
             );
         }
+        if self.settings_editable() {
+            list.extend(self.places().into_iter().map(|place| (format!("Use model · {place}"), place.message())));
+        }
         list.retain(|(title, _)| {
             q.split_whitespace()
                 .all(|word| title.to_lowercase().contains(word))
@@ -3265,7 +3268,9 @@ impl CoreApp {
                     Ok(e) => {
                         self.inference = Some(e);
                         self.endpoint_edit = None;
-                        return self.connect();
+                        // Which place was left is known only now.
+                        let places = self.cloud_step(crate::cloud::Act::Look);
+                        return Task::batch([self.connect(), places]);
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -6164,6 +6169,24 @@ size: 0,
                 {"id":Uuid::from_u128(2),"role":"assistant","status":"complete","content":"Answer","reasoning":"internal"}
             ]
         })).unwrap()
+    }
+
+    #[test]
+    fn the_model_list_leads_to_every_place_with_models() {
+        let mut app = ready();
+        assert!(app.places().is_empty());
+        let mut cloud = crate::cloud::Cloud::default();
+        cloud.chatgpt.state = "ready".into();
+        app.desk.cloud = Some(cloud);
+        let shown = |app: &CoreApp| app.places().iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(shown(&app), ["ChatGPT plan · online"]);
+        app.inference = Some(crate::domain::Endpoint { kind: "chatgpt".into(), base_url: "https://api.openai.com/v1".into() });
+        assert_eq!(shown(&app), ["Qwen 4 · on this PC"]);
+        // Also when the service does not answer and has no models to show.
+        app.provider = None;
+        assert!(matches!(app.places().remove(0).message(), Message::UseServer(kind, url) if kind == "polystrata" && url == "http://127.0.0.1:8080/v1"));
+        app.desk.cloud.as_mut().unwrap().local = Some(crate::domain::Endpoint { kind: "openai".into(), base_url: "http://127.0.0.1:11434/v1".into() });
+        assert_eq!(shown(&app), ["Local models · on this PC"]);
     }
 
     #[test]

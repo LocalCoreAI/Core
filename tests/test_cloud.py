@@ -313,3 +313,38 @@ def test_pilot_never_shows_the_screen_to_a_service():
     with pytest.raises(AppError, match="on this PC"):
         asyncio.run(Pilot.model(flight))
     assert not asked
+
+
+def answered(tmp_path, response):
+    class Site(OpenAI):
+        def __call__(self, request):
+            if request.url.path == "/v1/responses":
+                self.body = json.loads(request.content)
+                return response
+            return super().__call__(request)
+    site = Site()
+
+    async def ask(made, client):
+        return await collect(made.provider(client, cloud.PLAN), SAID, "gpt-a", tools=())
+    return sign_in(tmp_path, site, ask), site
+
+
+@pytest.mark.parametrize("headers", [{}, {"content-type": "application/octet-stream"}, {"content-type": "text/event-stream; charset=utf-8"}])
+def test_the_plan_may_stream_without_saying_so(tmp_path, headers):
+    packets = {"type": "response.created"}, {"type": "response.output_text.delta", "delta": "Hi"}, {"type": "response.completed", "response": {"output": []}}
+    text = "".join(f"event: {p['type']}\ndata: {json.dumps(p)}\n\n" for p in packets)
+    (said, last, _), site = answered(tmp_path, httpx.Response(200, headers=headers, content=text.encode()))
+    assert said == "Hi" and last.finish_reason == "stop"
+    assert site.body["stream"] is True and site.body["store"] is False and not {"max_output_tokens", "temperature", "top_p"} & set(site.body)
+
+
+@pytest.mark.parametrize("response,words", [
+    (httpx.Response(200, json={"error": {"message": "Model is resting"}}), "Model is resting"),
+    (httpx.Response(200, json={"detail": "Not today"}), "Not today"),
+    (httpx.Response(200, html="<p>Hello</p>"), "sent text/html"),
+    (httpx.Response(200), "sent nothing"),
+    (httpx.Response(403, json={"detail": "Region"}), "It said: Region"),
+    (httpx.Response(503, json={"error": {"code": "subscription_sharing_usage_unavailable"}}), "check your ChatGPT plan")])
+def test_an_answer_without_a_stream_is_explained(tmp_path, response, words):
+    with pytest.raises(ProviderError, match=words):
+        answered(tmp_path, response)

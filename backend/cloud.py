@@ -68,18 +68,23 @@ def refused(status: int, raw: bytes, name: str) -> ProviderError:
         error = body.get("error") if isinstance(body, dict) else None
         if isinstance(error, dict):
             code, said = str(error.get("code") or error.get("type") or ""), str(error.get("message") or "")
+        elif isinstance(body, dict) and isinstance(body.get("detail"), str):
+            said = body["detail"]
     except (ValueError, AttributeError):
         pass
     if code == "subscription_sharing_user_not_eligible":
         return ProviderError("This ChatGPT account cannot be used in other apps. Choose another account, an API key or a model on this PC.", 422)
     if code == "subscription_sharing_usage_limit_exceeded":
         return ProviderError(f"The limit of your ChatGPT plan is reached. See {MANAGE}, or choose a model on this PC.", 422)
+    if code in ("subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable"):
+        return ProviderError("OpenAI cannot check your ChatGPT plan right now. Try again shortly.", 503)
     if status == 401:
         return ProviderError(f"{name} does not accept the sign-in or key. Enter it again in Settings under Models.", 422)
     if status in (402,) or "quota" in code or "credit" in said.lower():
         return ProviderError(f"{name} says that the account has no credit left.", 422)
     if status == 403:
-        return ProviderError(f"{name} does not allow this for your account or key.", 422)
+        said = " ".join(said.split())[:240]
+        return ProviderError(f"{name} does not allow this for your account or key." + (f" It said: {said}" if said else ""), 422)
     if status == 404:
         return ProviderError(f"{name} does not know this model or address. Choose another model.", 422)
     if status == 429:
