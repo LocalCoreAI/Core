@@ -31,6 +31,8 @@ Pilot (beta) controls the real mouse and keyboard with your Windows account. It 
 - **Voice.** Speech is recognized on this PC. Other people or a video in the room can be heard as well. Steps that ask first need a click, not a spoken yes.
 - **Log.** `pilot.log` in the profile lists the time, app, kind of step and result. It leaves out what you said unless you turn on **Log: with words**.
 
+If you choose a model file, Core runs it with llama.cpp. When you press Get, it downloads one fixed llama.cpp release from GitHub and checks it against a SHA-256 value built into Core. You can choose your own `llama-server.exe` instead. Core cannot check that one, so take it from a source you trust. The server listens only on 127.0.0.1, with a key that is new at every start.
+
 If you turn on automatic updates, the desktop app contacts GitHub over HTTPS, separately from the service and its offline mode. GitHub receives your IP address and the Core version. Core only accepts Setup files from this repository's releases and checks each one against the SHA-256 published by GitHub, once after downloading and again before running it. Updates are not signed with a separate key, so they are only as trustworthy as this repository's GitHub account.
 
 Report sensitive issues directly to the repository owner. Do not upload profiles, tokens, private prompts, diagnostic dumps or raw exports to an issue. The application is an unsigned alpha and has not had an independent security audit.

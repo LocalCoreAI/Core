@@ -9,6 +9,7 @@ mod domain;
 mod flight;
 mod greetings;
 mod math;
+mod model_file;
 mod ocr;
 mod pictures;
 #[cfg(windows)]

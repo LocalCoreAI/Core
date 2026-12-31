@@ -1032,9 +1032,11 @@ fn engine_window<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
         context.push(kit.wide(
             "Engine context window",
             if app.changing_context {
-                "Reloading Qwen 4 with the new context…"
+                "Reloading the model with the new context…"
             } else if let Some(detail) = &provider.detail {
                 detail
+            } else if app.runs_file() {
+                "How much of a chat the model can read. Larger sizes need more memory and can make it slower."
             } else {
                 "How much of a chat Qwen can read. Large sizes wait in system RAM, not on the GPU."
             },
@@ -1074,6 +1076,8 @@ fn engine_window<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
     }
     context
 }
+
+use crate::model_file::{Part, Step};
 
 fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
     let skin = kit.skin;
@@ -1166,7 +1170,7 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
     );
     let active = app.inference.as_ref().map_or_else(
         || "The server Core sends prompts to.".into(),
-        |e| format!("{} · {}", e.kind, e.base_url),
+        |e| if app.runs_file() { "llama.cpp, run by Core".into() } else { format!("{} · {}", e.kind, e.base_url) },
     );
     let mut window = engine_window(app, kit);
     if window.is_empty() {
@@ -1217,9 +1221,38 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
                     )
                 )
             ]
-            .into()],
+            .into()]
+            .into_iter()
+            .chain(model_file(app, kit)),
         ),
     ]
+}
+
+/// The model file that Core runs itself, and llama.cpp when it is missing.
+fn model_file<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    let Some(file) = &app.model_file else {
+        return vec![];
+    };
+    let press = |label, step, tone| kit.button(label, kit.live.then_some(Message::ModelFile(step)), tone);
+    let ready = !file.active && file.size > 0 && !file.program.is_empty();
+    let mut rows = vec![kit.row(
+        "Model file",
+        file.about(),
+        row![
+            ready.then(|| press("Use it", Step::Use, Tone::Strong)),
+            press(if file.model.is_empty() { "Choose…" } else { "Change…" }, Step::Choose(Part::Model), Tone::Soft),
+        ]
+        .spacing(8),
+    )];
+    if file.needs_program() || file.downloading {
+        let control: El<'a> = if file.downloading {
+            text(file.progress()).size(14).color(kit.skin.muted).into()
+        } else {
+            row![press("Get", Step::Get, Tone::Strong), press("I have it", Step::Choose(Part::Program), Tone::Bare)].spacing(8).into()
+        };
+        rows.push(kit.row("llama.cpp is missing", "The free program that runs the file. About 31 MB, from its page on GitHub.", control));
+    }
+    rows
 }
 
 fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
@@ -1403,7 +1436,7 @@ fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
             on,
             column![
                 kit.wide(
-                    "When Qwen wants to use the web",
+                    "When the model wants to use the web",
                     "Pages that did not come from you or a search always ask first.",
                     kit.track(
                         &crate::domain::WebApproval::ALL,

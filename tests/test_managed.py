@@ -210,6 +210,6 @@ def test_a_second_engine_waits_for_the_first(tmp_path, monkeypatch):
     async def launch():
         seen.append((list(running),manager.detail))
         raise RuntimeError
-    manager.engine=SimpleNamespace(profile=tmp_path/name,launch=launch)
+    manager.engine=SimpleNamespace(own=False,profile=tmp_path/name,launch=launch)
     asyncio.run(manager.watch())
     assert seen==[([],"Loading local model… Your chats are available.")]

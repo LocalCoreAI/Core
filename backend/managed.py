@@ -11,7 +11,8 @@ import subprocess
 import sys
 import httpx
 
-from . import vision
+from . import own_engine, vision
+from .contracts import AppError
 from .engine_profiles import tuned
 
 
@@ -42,6 +43,8 @@ def engines() -> int:
 
 
 class Engine:
+    own = False      # PolyStrata, not a model file of the user
+
     def __init__(self, terminal, profile, folder, python=sys.executable):
         self.terminal = Path(terminal).resolve()
         self.profile = self.terminal / profile
@@ -157,6 +160,10 @@ class Manager:
     async def start(self, store):
         from .contracts import ProviderConfig
         from .engine_profiles import FALLBACK_CONTEXT, add_large, config_filename, SUPPORTED_PROFILES as PROFILES
+        if store.provider()==own_engine.OWN and os.getenv("CORE_MANAGED")!="0":
+            self.allocation, self.notice, self.fallback = None, "", None
+            self.begin(own_engine.FileEngine(self.folder,own_engine.load(self.folder)))
+            return
         if (os.getenv("CORE_MANAGED")=="0" or store.provider()!=ProviderConfig() or
                 os.getenv("WORKBENCH_PROVIDER_API_KEY") or not self.terminal.is_dir()):
             return
@@ -172,7 +179,10 @@ class Manager:
             return
         smaller = config_filename(FALLBACK_CONTEXT)
         self.fallback = smaller if allocation > FALLBACK_CONTEXT and (self.terminal/smaller).is_file() else None
-        self.engine = Engine(self.terminal,config_filename(allocation),self.folder)
+        self.begin(Engine(self.terminal,config_filename(allocation),self.folder))
+
+    def begin(self, engine):
+        self.engine = engine
         self.state = "loading"
         self.task = asyncio.create_task(self.monitor())
 
@@ -191,6 +201,14 @@ class Manager:
             for attempt in range(2):
                 self.state = "restarting" if attempt else "loading"
                 self.detail = "Restarting local inference…" if attempt else "Loading local model… Your chats are available."
+                if self.engine.own:
+                    self.detail = self.detail.replace("local model","your model")
+                    health=await self.engine.launch()
+                    self.allocation,self.notice=health["max_context"],self.engine.note
+                    self.state,self.detail="ready",""
+                    await self.engine.process.wait()
+                    await self.engine.stop()
+                    continue
                 if not self.engine.profile.is_file():
                     self.state,self.detail="failed","The local model profile is missing. Check the PolyStrata installation."
                     return
@@ -219,27 +237,32 @@ class Manager:
             self.state,self.detail="failed","Local inference stopped twice. Check engine.log and available GPU memory."
         except Exception as error:
             self.state="failed"
-            self.detail=f"Local inference could not start ({type(error).__name__}). Check engine.log and free memory, then retry."
+            self.detail=str(error) if isinstance(error,AppError) else f"Local inference could not start ({type(error).__name__}). Check engine.log and free memory, then retry."
 
     def choices(self):
+        if self.engine and self.engine.own:
+            try:
+                limit = own_engine.longest(own_engine.facts(Path(self.engine.choice.model)))
+            except (OSError, ValueError):
+                limit = None
+            return sorted({size for size in own_engine.CONTEXTS if not limit or size<=limit} | ({self.allocation} if self.allocation else set()))
         from .engine_profiles import SUPPORTED_PROFILES as PROFILES, config_filename
         return [tokens for tokens in PROFILES if (self.terminal/config_filename(tokens)).is_file()]
 
     async def change(self, tokens, reload=False):
-        from .contracts import AppError
         from .engine_profiles import config_filename
         if self.state!="ready" or tokens not in self.choices():
             raise AppError("Select an installed profile while local inference is ready.",422)
         if self.allocation==tokens and not reload:
             return
         previous=self.allocation
+        own=self.engine.choice if self.engine.own else None
         self.notice=""
 
         async def replace(target):
             await self.close()
-            self.engine=Engine(self.terminal,config_filename(target),self.folder)
-            self.state="loading"
-            self.task=asyncio.create_task(self.monitor())
+            self.begin(own_engine.FileEngine(self.folder,own.model_copy(update={"context":target})) if own else
+                       Engine(self.terminal,config_filename(target),self.folder))
             while self.pending():
                 await asyncio.sleep(.2)
             return self.state=="ready" and self.allocation==target
@@ -248,6 +271,8 @@ class Manager:
             restored=await replace(previous)
             raise AppError("Model reload failed. "+("Previous profile restored." if restored else
                            "Restore the previous installation and check the model files."),502)
+        if own:
+            await asyncio.to_thread(own_engine.save,self.folder,self.engine.choice)
 
     async def close(self):
         async with self.lock:
@@ -261,9 +286,9 @@ class Manager:
             self.state,self.detail="external",""
 
     def route(self, client, config, factory):
-        from .contracts import ProviderConfig, AppError
-        if config != ProviderConfig() or self.state=="external":
+        from .contracts import ProviderConfig
+        if self.state=="external" or config != (own_engine.OWN if self.engine and self.engine.own else ProviderConfig()):
             return None
         if self.state!="ready":
             raise AppError(self.detail or "Starting local inference…",503)
-        return factory(client,ProviderConfig(base_url=self.engine.url),self.engine.key)
+        return factory(client,ProviderConfig(kind=config.kind,base_url=self.engine.url),self.engine.key)

@@ -271,6 +271,17 @@ impl Bridge {
         .await
     }
 
+    /// What Core knows about its model file. Null gets llama.cpp, an object changes the choice.
+    pub async fn model_file(&self, change: Option<serde_json::Value>) -> Result<crate::model_file::ModelFile, Error> {
+        let request = match change {
+            None => self.http.get(self.endpoint("/api/engine/file")),
+            Some(serde_json::Value::Null) => self.http.post(self.endpoint("/api/engine/program")),
+            Some(body) => self.http.put(self.endpoint("/api/engine/file")).json(&body),
+        };
+        // Changing over first closes the engine that runs now.
+        self.json_with_timeout(request, Duration::from_secs(45)).await
+    }
+
     pub async fn search_history(
         &self,
         text: String,

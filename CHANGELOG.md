@@ -1,5 +1,15 @@
 # Release notes
 
+## Unreleased
+
+### Added
+
+**Core can run a model file itself.** Choose a GGUF file on the start page or in Settings → Models, and no other program is needed. Core starts llama.cpp for it, closes it again and can change its context size. If llama.cpp is missing, Core gets one checked version from GitHub when you ask for it. This is new and has only been tested with a stand-in for llama.cpp so far, not with a real model.
+
+### Improved
+
+- **llama.cpp:** Core asks it for the exact size of a prompt instead of estimating it, can limit how long a model thinks, and offers the finer sampling settings. Chat names continue the chat, so the next message does not have to be read again.
+
 ## 0.1.0-alpha.10 · December 30, 2026
 
 ### Fixed
@@ -9,7 +19,6 @@
 ### Changed
 
 - **License:** Core is now under the MIT License, and Setup installs its text.
-
 
 ## 0.1.0-alpha.9 · December 30, 2026
 

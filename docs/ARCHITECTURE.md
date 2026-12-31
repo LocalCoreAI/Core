@@ -97,6 +97,10 @@ The chat model is the only one on the graphics card. Speech, scans, files and im
 
 One SQLite database (`store.py`) with numbered migrations. Core copies the database before it upgrades it.
 
+## Running a model file
+
+`backend/own_engine.py` starts `llama-server` for a GGUF file. The setting holds a fixed address that means "the engine Core runs", and `Manager.route` replaces it with the real port and key, which are new at every start. The key goes through the environment, not the command line. A Windows job object ends the server together with Core, also after a crash. `facts()` reads only the first values of a file, to refuse wrong files in plain words and to know the longest context. If the part for images does not fit, the model starts without it. The version Core downloads is fixed in the source with its SHA-256.
+
 ## What the engine remembers
 
 PolyStrata goes on from where a prompt and the last one part. `tuned()` in `backend/engine_profiles.py` starts it with a small budget in RAM for chats that are waiting (`KEEPING`), so chats, side requests and Pilot do not push each other out. The options that write chats to disk are never used. A chat is named with a question at its own end (`title_inside` in `backend/app.py`), with the same tools and thinking level, because any other request would start from its first word.

@@ -1219,7 +1219,7 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                         subtitle(
                             app.inference.as_ref().map_or_else(
                                 || "Connection details unavailable".to_owned(),
-                                |e| format!("{} · {}", e.kind, e.base_url)
+                                |e| if app.runs_file() { "llama.cpp, run by Core".into() } else { format!("{} · {}", e.kind, e.base_url) }
                             ),
                             skin
                         ),
@@ -1464,11 +1464,13 @@ fn update_banner(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
 }
 
 /// What someone sees who has just installed Core and has no model connected.
+use crate::model_file::{Part, Step};
+
 fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let live = app.settings_editable();
     let mut card = column![
         text("Connect a model").size(22).font(semibold()),
-        text("Core does not come with a model. It uses one from a program on this PC, such as Ollama or LM Studio.")
+        text("Core does not come with a model. It uses one from a program on this PC, such as Ollama or LM Studio, or runs a GGUF model file itself.")
             .size(14.5)
             .color(skin.muted),
     ]
@@ -1496,7 +1498,8 @@ fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .style(move |_| panel(skin, skin.hover, 10.0)),
         );
     }
-    if servers.is_empty() {
+    let started = app.model_file.as_ref().is_some_and(|file| file.needs_program());
+    if servers.is_empty() && !started {
         card = card.push(
             text(if app.servers.is_none() {
                 "Looking for one…"
@@ -1506,11 +1509,37 @@ fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .size(14.5),
         );
     }
+    if let Some(file) = app.model_file.as_ref().filter(|file| file.needs_program()) {
+        let next: Element<'_, Message> = if file.downloading {
+            text(file.progress()).size(14).into()
+        } else {
+            row![
+                action("Get llama.cpp", live.then_some(Message::ModelFile(Step::Get)), skin, ButtonLook::Primary),
+                action("I have it", live.then_some(Message::ModelFile(Step::Choose(Part::Program))), skin, ButtonLook::Quiet),
+            ]
+            .spacing(8)
+            .into()
+        };
+        card = card.push(
+            container(
+                column![
+                    text(file.about()).size(15).font(semibold()),
+                    subtitle("One part is missing: llama.cpp, the free program that runs the file. About 31 MB, from its page on GitHub.", skin),
+                    next
+                ]
+                .spacing(8),
+            )
+            .width(Fill)
+            .padding([12, 14])
+            .style(move |_| panel(skin, skin.hover, 10.0)),
+        );
+    }
     let link = |label: &'static str, url: &str| action(label, Some(Message::OpenLink(url.to_owned())), skin, ButtonLook::Line);
     card = card.push(
         row![
-            servers.is_empty().then(|| link("Get Ollama", "https://ollama.com/download/windows")),
-            servers.is_empty().then(|| link("Get LM Studio", "https://lmstudio.ai/download")),
+            (servers.is_empty() && !started).then(|| link("Get Ollama", "https://ollama.com/download/windows")),
+            (servers.is_empty() && !started).then(|| link("Get LM Studio", "https://lmstudio.ai/download")),
+            action("Choose a model file", live.then_some(Message::ModelFile(Step::Choose(Part::Model))), skin, ButtonLook::Line),
             link("Setup guide", "https://github.com/LocalCoreAI/Core/blob/main/docs/SETUP.md#connect-a-model"),
             action("Enter an address", live.then_some(Message::EditEndpoint), skin, ButtonLook::Quiet),
         ]

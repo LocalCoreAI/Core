@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import secrets
-from . import artifacts, core_agent, core_tools, files, images, knowledge, lab, memory, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision
+from . import artifacts, core_agent, core_tools, files, images, knowledge, lab, memory, own_engine, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision
 from .scheduler import BackgroundQueue
 from collections.abc import Callable
 from datetime import datetime
@@ -79,7 +79,8 @@ def create_app(
                 await manager.start(store)
             queue.start(run_title, (lambda row: tasks.run(row, store, harness, provider_for)) if tasks.enabled() else None)
             sweeper = asyncio.create_task(tidy())
-            app.state.early = asyncio.create_task(when_loaded()) if manager else None
+            app.state.early = None
+            loaded()
             try:
                 yield
             finally:
@@ -97,6 +98,7 @@ def create_app(
                         await job.task
 
                 if manager:
+                    await app.state.getter.close()
                     await manager.close()
 
     app = FastAPI(title="Core", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -162,16 +164,29 @@ def create_app(
                     status.engine_context, status.context_choices = await provider.context_options()
             except AppError:
                 pass
+        elif runs_file(provider):
+            status.engine_context, status.context_choices = manager.allocation, await asyncio.to_thread(manager.choices)
+            status.detail = manager.notice or status.detail
         return status
+
+    def runs_file(provider) -> bool:
+        """The engine is llama.cpp with a model file, started by Core."""
+        return bool(manager and manager.state == "ready" and manager.engine.own and provider.base_url == manager.engine.url)
+
+    def keeps(provider) -> bool:
+        """The engine keeps what it has read, so a request that goes on from there starts at once."""
+        return isinstance(provider, PolyStrataProvider) or getattr(provider, "known", False)
 
     async def read_early():
         """Lets the engine read what every new chat begins with, once the model is loaded. The first message then starts as fast as later ones."""
         with suppress(AppError, OSError, httpx.HTTPError):
             provider = provider_for(store.provider())
-            if harness.busy or pilot.running or not isinstance(provider, PolyStrataProvider):
+            if harness.busy or pilot.running:
                 return
             saved = store.settings()
             models = await provider.list_models()
+            if not keeps(provider):
+                return
             model = next((m for m in models if m.id == saved.model), None if saved.model else next(iter(models), None))
             if model is None:
                 return
@@ -195,10 +210,16 @@ def create_app(
 
     app.state.read_early = read_early
 
+    def loaded():
+        """Once more after another engine or model was chosen."""
+        if app.state.early:
+            app.state.early.cancel()
+        app.state.early = asyncio.create_task(when_loaded()) if manager else None
+
     async def title_inside(conversation_id: str, provider: InferenceProvider, model: str) -> str | None:
         """Asks at the end of the chat itself. A request of its own would push the chat out of the engine's memory, and the next reply would read everything again."""
         sent, harness.sent = harness.sent, None
-        if not isinstance(provider, PolyStrataProvider) or not sent or sent[0] != conversation_id or sent[2].model != model:
+        if not keeps(provider) or not sent or sent[0] != conversation_id or sent[2].model != model:
             return None
         _, said, settings, tools = sent
         provider.pictures = await asyncio.to_thread(images.load, store, [image.id for item in said for image in getattr(item, "images", ())])
@@ -265,6 +286,7 @@ def create_app(
     speech_module.routes(app, speech, parts)
     memory.routes(app, store)
     vision.routes(app, manager, editable)
+    own_engine.routes(app, manager, store, editable, loaded)
 
     @app.get("/api/work")
     async def work():
@@ -315,6 +337,7 @@ def create_app(
         store.configure_provider(config)
         if manager:
             await manager.start(store)
+            loaded()
         return config
 
     @app.get("/api/provider/find")
@@ -349,7 +372,8 @@ def create_app(
     async def engine_context(update: ContextChange) -> ContextChanged:
         editable()
         provider = provider_for(store.provider())
-        if not isinstance(provider, PolyStrataProvider):
+        own = runs_file(provider)
+        if not own and not isinstance(provider, PolyStrataProvider):
             raise AppError("This provider manages its context window outside Core.", 422)
         harness.maintenance = True
         try:
@@ -358,7 +382,7 @@ def create_app(
                 provider=provider_for(store.provider())
             else:
                 await provider.switch_context(update.tokens)
-            settings = store.save_engine_context(update.tokens, set(PROFILES.values()))
+            settings = store.fit_context(manager.allocation) if own else store.save_engine_context(update.tokens, set(PROFILES.values()))
             return ContextChanged(provider=await get_provider_status(provider), settings=settings)
         finally:
             harness.maintenance = False

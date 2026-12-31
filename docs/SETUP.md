@@ -6,7 +6,7 @@ Close any running copy of Core. Back up the entire `%LOCALAPPDATA%\Core` profile
 
 ## Connect a model
 
-Core does not include a model. It uses one from a program on the same PC. If you have none yet, Ollama is the quickest way to start.
+Core does not include a model. It uses one from a program on the same PC, or runs a model file itself. If you have none yet, Ollama is the quickest way to start.
 
 ### Ollama
 
@@ -20,6 +20,15 @@ Core does not include a model. It uses one from a program on the same PC. If you
 1. Install [LM Studio](https://lmstudio.ai/download), download a model marked for tool use and load it with a context of at least 16,384.
 2. Start its local server in the **Developer** tab.
 3. Open Core and press **Connect** next to **LM Studio**.
+
+### A model file, without another program (new, little tested)
+
+1. Download a model in the GGUF format, for example from [Hugging Face](https://huggingface.co/models?library=gguf). A file somewhat smaller than your graphics memory runs fastest. A larger one also uses system RAM and is slower.
+2. For images, put the model's `mmproj` file into the same folder. Keep only one there.
+3. In Core, press **Choose a model file** on the start page, or **Choose…** in Settings → Models.
+4. If llama.cpp is missing, press **Get**. Core downloads one fixed version (Vulkan, about 31 MB) from the llama.cpp page on GitHub, checks it and keeps it in its own data folder. If you have llama.cpp already, press **I have it** and choose `llama-server.exe`.
+
+Core starts the model together with itself and closes it at the end. llama.cpp decides how much goes to the graphics card and leaves 1 GB free. The context starts at 32K, and you can change it in Settings → Models. To go back to another program, press **Change** next to **Server**.
 
 ### llama.cpp and others
 
@@ -41,7 +50,7 @@ Core can also start PolyStrata by itself. This only works with one exact version
 | Images | After the image download | If the model can see images |
 | Pilot | Recommended | If the model can use tools. Little tested |
 | Thinking levels | Yes | On or off with Ollama, depending on the model |
-| Changing the context in Core | If Core started it | No. Change it in the other program |
+| Changing the context in Core | If Core started it | Only for a model file that Core runs. Otherwise in the other program |
 
 How well it works depends mostly on the model. Small models often make mistakes with tools and in the Core space. Ollama and llama.cpp were each tested with one small model on the processor. LM Studio has automated tests with made-up answers, but no test with the real program yet. Please [report](https://github.com/LocalCoreAI/Core/issues/new) what does not work.
 
@@ -50,6 +59,8 @@ How well it works depends mostly on the model. Small models often make mistakes 
 - **"Core cannot reach the model server":** the program is closed, or its server is off. In LM Studio, the server is a separate switch.
 - **"Core needs a context of at least 8,192 tokens":** raise the context in the program that runs the model, then load the model again.
 - **"This model does not say that it can use tools":** choose another model for the Core space. Thread still works.
+- **"This llama.cpp is too old for this model":** new models need a new llama.cpp. Get one from [its releases](https://github.com/ggml-org/llama.cpp/releases), unpack it and choose its `llama-server.exe`.
+- **"The model runs without images":** the `mmproj` file was made for another program. Look for one made for llama.cpp.
 - **Answers are very slow:** the model does not fit on the graphics card. Try a smaller one.
 - **Browse saved chats without a model:** run `Core.exe --no-engine`.
 

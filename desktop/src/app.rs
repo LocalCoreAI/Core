@@ -361,6 +361,7 @@ pub struct CoreApp {
     pub provider: Option<ProviderStatus>,
     /// Model servers on this PC, looked for while none is connected.
     pub servers: Option<Vec<crate::domain::Found>>,
+    pub model_file: Option<crate::model_file::ModelFile>,
     pub composer: text_editor::Content,
     pub verification_tests: text_editor::Content,
     pub tool_catalog: Vec<AvailableTool>,
@@ -518,6 +519,7 @@ pub enum Message {
     Refreshed(Option<ProviderStatus>),
     Probed(Result<String, String>, bool),
     ServersFound(Vec<crate::domain::Found>),
+    ModelFile(crate::model_file::Step),
     UseServer(String, String),
     EditEndpoint,
     ToggleAdapter,
@@ -829,6 +831,7 @@ impl CoreApp {
             token_limit_edits: HashMap::new(),
             provider: None,
             servers: None,
+            model_file: None,
             composer: text_editor::Content::with_text(
                 preferences
                     .prompts
@@ -2044,6 +2047,7 @@ impl CoreApp {
                 | Message::Pulse
                 | Message::Refreshed(_)
                 | Message::ServersFound(_)
+                | Message::ModelFile(crate::model_file::Step::Look | crate::model_file::Step::Came(_))
                 | Message::Probed(_, _)
                 | Message::Scrolled(_)
                 | Message::Resize(..)
@@ -2290,7 +2294,7 @@ impl CoreApp {
                 self.plus = None;
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(true))
+                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(crate::chrome::IMAGES))
                             .await
                             .ok()
                             .flatten()
@@ -2424,7 +2428,7 @@ impl CoreApp {
                 return Task::perform(
                     async {
                         tokio::task::spawn_blocking(|| {
-                            crate::chrome::choose_file(true)
+                            crate::chrome::choose_file(crate::chrome::IMAGES)
                                 .map(crate::ocr::read_image)
                                 .transpose()
                         })
@@ -3079,7 +3083,7 @@ impl CoreApp {
                 self.saving = true;
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(false))
+                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(crate::chrome::DOCUMENTS))
                             .await
                             .ok()
                             .flatten()
@@ -3170,6 +3174,7 @@ impl CoreApp {
                 }
             }
             Message::ServersFound(servers) => self.servers = Some(servers),
+            Message::ModelFile(step) => return self.file_step(step),
             Message::UseServer(kind, url)
                 if !self.busy() && !self.switching() && !self.saving =>
             {
@@ -3217,12 +3222,14 @@ impl CoreApp {
                 }
             }
             Message::EditEndpoint if !self.busy() && !self.switching() && !self.saving => {
-                self.endpoint_edit = Some(
-                    self.inference
-                        .as_ref()
-                        .map_or_else(|| self.endpoint.clone(), |e| e.base_url.clone()),
-                );
-                self.adapter = match self.inference.as_ref().map(|e| e.kind.as_str()) {
+                // The address of the engine that Core runs itself means nothing to a person.
+                let theirs = self.inference.as_ref().filter(|_| !self.runs_file());
+                self.endpoint_edit = Some(match theirs {
+                    Some(e) => e.base_url.clone(),
+                    None if self.runs_file() => "http://127.0.0.1:8080/v1".into(),
+                    None => self.endpoint.clone(),
+                });
+                self.adapter = match theirs.map(|e| e.kind.as_str()) {
                     Some("openai") => "openai",
                     Some("anthropic") => "anthropic",
                     _ => "polystrata",
@@ -3320,7 +3327,8 @@ impl CoreApp {
                             self.selected = None;
                             self.transcript.clear();
                         }
-                        return Task::batch([focus_box(), self.load_usage(), self.find_servers()]);
+                        let file = self.file_step(crate::model_file::Step::Look);
+                        return Task::batch([focus_box(), self.load_usage(), self.find_servers(), file]);
                     }
                     Err(error) => {
                         self.provider = None;
@@ -4294,7 +4302,7 @@ impl CoreApp {
             .unwrap_or_else(|| crate::sources::site(url).to_owned())
     }
 
-    fn connect(&mut self) -> Task<Message> {
+    pub fn connect(&mut self) -> Task<Message> {
         match Bridge::new(&self.endpoint) {
             Ok(bridge) => {
                 self.bridge = Some(bridge.clone());
@@ -4790,6 +4798,10 @@ mod tests {
             ("first-found", 1190, 770, 1.),
             ("first-found-light", 1190, 770, 1.),
             ("first-small", 520, 560, 1.),
+            ("first-file", 1190, 770, 1.),
+            ("models-file", 1190, 1000, 1.),
+            ("models-file-light", 1190, 1000, 1.),
+            ("models-get", 1190, 1000, 1.),
             ("usage", 1190, 800, 1.),
             ("usage-light", 600, 800, 1.),
             ("home", 980, 740, 1.5),
@@ -4884,6 +4896,7 @@ mod tests {
                     | "menu-edit-light"
                     | "home-light"
                     | "first-found-light"
+                    | "models-file-light"
                     | "usage-light"
                     | "skim-light"
                     | "core-done-light"
@@ -4967,7 +4980,7 @@ mod tests {
             app.provider=Some(serde_json::from_value(serde_json::json!({"online":true,"models":[{"id":"Qwen4-35B-A3B","context":32768,"capabilities":{"top_k":true,"min_p":true,"repetition_penalty":true,"seed":true,"reasoning":["default","instant","high"]}}],"engine_context":32768})).unwrap());
             if scene.starts_with("first") {
                 app.provider = Some(serde_json::from_value(serde_json::json!({"online":false,"models":[],"detail":"Could not connect to the inference provider."})).unwrap());
-                app.servers = Some(if scene == "first-none" { vec![] } else {
+                app.servers = Some(if matches!(scene, "first-none" | "first-file") { vec![] } else {
                     serde_json::from_value(serde_json::json!([{"name":"Ollama","kind":"openai","base_url":"http://127.0.0.1:11434/v1","models":5,"tools":3},{"name":"LM Studio","kind":"openai","base_url":"http://127.0.0.1:1234/v1","models":1,"tools":0}])).unwrap()
                 });
             }
@@ -4996,6 +5009,15 @@ mod tests {
             } else {
                 "Appearance"
             };
+            if scene.starts_with("models-") {
+                app.inspector_open = true;
+                app.settings_section = "Models";
+            }
+            if scene == "first-file" || scene.starts_with("models-") {
+                let ready = scene.starts_with("models-file");
+                app.model_file = Some(crate::model_file::ModelFile { active: ready, model: r"D:\Models\Example-35B-Q4_K_M.gguf".into(), size: 21_166_323_776, images: true,
+                    program: if ready { r"C:\llama.cpp\llama-server.exe".into() } else { String::new() }, ..Default::default() });
+            }
             if scene.starts_with("about") {
                 app.inspector_open = true;
                 app.settings_section = "About";

@@ -523,8 +523,14 @@ fn caption_regions_scale_without_stealing_buttons() {
     }
 }
 
+/// What the file picker offers: a name and its patterns, each ended by a zero.
+pub const IMAGES: &str = "Images\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tiff\0\0";
+pub const DOCUMENTS: &str = "Documents, tables and code\0*.pdf;*.docx;*.xlsx;*.pptx;*.csv;*.tsv;*.txt;*.md;*.json;*.wav;*.yaml;*.toml;*.xml;*.py;*.rs;*.js;*.ts;*.html;*.css;*.log\0All files\0*.*\0\0";
+pub const MODELS: &str = "Model files\0*.gguf\0\0";
+pub const LLAMA: &str = "llama.cpp server\0llama-server.exe\0\0";
+
 #[cfg(windows)]
-pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
+pub fn choose_file(kinds: &str) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     #[repr(C)]
     struct OpenFileName {
@@ -556,7 +562,7 @@ pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
     unsafe extern "system" {
         fn GetOpenFileNameW(dialog: *mut OpenFileName) -> i32;
     }
-    let filter:Vec<u16>=if image {"Images\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tiff\0\0"} else {"Documents, tables and code\0*.pdf;*.docx;*.xlsx;*.pptx;*.csv;*.tsv;*.txt;*.md;*.json;*.wav;*.yaml;*.toml;*.xml;*.py;*.rs;*.js;*.ts;*.html;*.css;*.log\0All files\0*.*\0\0"}.encode_utf16().collect();
+    let filter: Vec<u16> = kinds.encode_utf16().collect();
     let mut buf = vec![0u16; 32768];
     // No filename is supplied by a model. The picker leaves the working directory unchanged.
     let mut dlg: OpenFileName = unsafe { std::mem::zeroed() };
@@ -571,7 +577,7 @@ pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
     Some(std::ffi::OsString::from_wide(&buf[..buf.iter().position(|c| *c == 0)?]).into())
 }
 #[cfg(not(windows))]
-pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
+pub fn choose_file(_kinds: &str) -> Option<std::path::PathBuf> {
     None
 }
 

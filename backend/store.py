@@ -151,6 +151,14 @@ class Store:
             db.execute("INSERT OR REPLACE INTO preferences VALUES ('engine_context', ?)", (str(tokens),))
         return effective
 
+    def fit_context(self, tokens: int) -> Settings:
+        """A limit someone set themselves cannot be larger than what the engine holds."""
+        settings = self.settings()
+        if settings.context_window is not None and settings.context_window > tokens:
+            settings = settings.model_copy(update={"context_window": None})
+            self.save_preference("settings", settings)
+        return settings
+
     def save_preference(self, name: str, value: ProviderConfig | Settings):
         with self.connection() as db:
             db.execute("UPDATE preferences SET document = ? WHERE name = ?", (value.model_dump_json(), name))
