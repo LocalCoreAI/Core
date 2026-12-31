@@ -213,6 +213,17 @@ impl Reader {
         if picture.width < 40 || picture.height < 20 { vec![] } else { read().unwrap_or_default() }
     }
 
+    /// What stands on a small part of the window.
+    pub fn words_in(&self, whole: &eyes::Picture, area: RECT, (x, y): (i32, i32)) -> String {
+        let there = self.at(x, y);
+        // The page itself is no name of a card.
+        let fits = there.area.2 - there.area.0 <= (area.right - area.left) * 2 && there.area.3 - there.area.1 <= (area.bottom - area.top) * 2;
+        if fits && !there.name.is_empty() {
+            return there.name;
+        }
+        self.lines(&whole.cut(area)).into_iter().map(|t| t.name).collect::<Vec<_>>().join(" ")
+    }
+
     pub fn at(&self, x: i32, y: i32) -> Target {
         unsafe { self.ui.ElementFromPointBuildCache(POINT { x, y }, &self.wanted) }
             .and_then(|e| Self::describe(&e))
@@ -400,6 +411,11 @@ fn compare(before: &str, text: &str, now: &str) -> Arrived {
     }
     if there.matches(&sent).count() > before.matches(&sent).count() {
         return Arrived::Whole;
+    }
+    // A typing game takes each word away once it is written. What is left then are the last words, whole.
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if before.is_empty() && (2..words.len()).any(|n| letters(&words[n..].concat()) == there) {
+        return Arrived::Unknown;
     }
     // What came is the text with gaps, and nothing else.
     let added = there.strip_prefix(&before).or_else(|| there.strip_suffix(&before)).unwrap_or(&there);
@@ -597,6 +613,7 @@ pub fn look(reader: &Reader, scene: &mut Scene, picture: bool, side: u32) -> Res
             }
         }
     }
+    let text = joined(text);
     beside(&mut usable, &text);
     belongs(&mut usable, &text);
     let mut targets = ordered(usable, CONTROLS);
@@ -727,6 +744,59 @@ fn belongs(usable: &mut [Target], text: &[Target]) {
     }
 }
 
+/// Typing games put every letter or word into a part of its own. Loose letters are no words, and of two equal ones side by side only one would
+/// stay. Pieces that touch become one line again. A few words side by side stay as they are: those are most often things of their own.
+fn joined(mut text: Vec<Target>) -> Vec<Target> {
+    text.sort_by_key(|t| (t.y, t.x));
+    let mut rows: Vec<Vec<Target>> = Vec::new();
+    for t in text {
+        let tall = |t: &Target| t.area.3 - t.area.1;
+        let fits = |row: &&mut Vec<Target>| (row[0].y - t.y).abs() * 3 <= tall(&t).min(tall(&row[0])) && tall(&t) * 2 <= tall(&row[0]) * 3 && tall(&row[0]) * 2 <= tall(&t) * 3;
+        match rows.iter_mut().rev().take(8).find(fits) {
+            Some(row) => row.push(t),
+            None => rows.push(vec![t]),
+        }
+    }
+    let mut out = Vec::new();
+    for mut row in rows {
+        row.sort_by_key(|t| t.area.0);
+        // A browser names many pieces twice, at the same place.
+        row.dedup_by(|b, a| a.name == b.name && (a.area.0 - b.area.0).abs() <= 2 && (a.area.2 - b.area.2).abs() <= 2);
+        let mut run: Vec<Target> = Vec::new();
+        for t in row {
+            let near = run.last().is_none_or(|last| {
+                let gap = t.area.0 - last.area.2;
+                let tall = t.area.3 - t.area.1;
+                gap * 10 <= tall * 8 && gap * 4 >= -tall
+            });
+            if !near {
+                out.append(&mut one_line(std::mem::take(&mut run)));
+            }
+            run.push(t);
+        }
+        out.append(&mut one_line(run));
+    }
+    out
+}
+
+fn one_line(run: Vec<Target>) -> Vec<Target> {
+    let signs: usize = run.iter().map(|t| t.name.chars().count()).sum();
+    if run.len() < 4 || signs > run.len() * 9 {
+        return run;
+    }
+    let mut line = run[0].clone();
+    for t in &run[1..] {
+        if (t.area.0 - line.area.2) * 100 > (t.area.3 - t.area.1) * 14 {
+            line.name.push(' ');
+        }
+        line.name.push_str(&t.name);
+        line.area = (line.area.0, line.area.1.min(t.area.1), line.area.2.max(t.area.2), line.area.3.max(t.area.3));
+    }
+    (line.x, line.y) = ((line.area.0 + line.area.2) / 2, (line.area.1 + line.area.3) / 2);
+    line.name = clean(&line.name, 400);
+    vec![line]
+}
+
 /// Reading order, each thing once, and never more than fits.
 fn ordered(mut list: Vec<Target>, most: usize) -> Vec<Target> {
     // Nameless controls that hold nothing help nobody, except fields.
@@ -811,6 +881,22 @@ mod tests {
     }
 
     #[test]
+    fn loose_letters_become_words_again() {
+        let piece = |name: &str, l: i32, t: i32, w: i32| Target { x: l + w / 2, y: t + 12, area: (l, t, l + w, t + 24), name: name.into(), role: "text", ..Target::default() };
+        let mut text = Vec::new();
+        for (n, sign) in "happy little".chars().enumerate().filter(|(_, c)| *c != ' ') {
+            text.extend([piece(&sign.to_string(), 100 + n as i32 * 12, 200, 12), piece(&sign.to_string(), 100 + n as i32 * 12, 200, 12)]);
+        }
+        // Words, each in its own part, in the next line. Then things that only stand side by side.
+        for (n, word) in ["brown", "foxes", "jump", "over"].iter().enumerate() {
+            text.push(piece(word, 100 + n as i32 * 68, 236, 60));
+        }
+        text.extend([piece("Price", 100, 400, 50), piece("$39", 160, 400, 30), piece("Home", 100, 500, 50), piece("News", 300, 500, 50), piece("Shop", 500, 500, 50), piece("Help", 700, 500, 50)]);
+        let names: Vec<String> = ordered(joined(text), 80).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["happy little", "brown foxes jump over", "Price", "$39", "Home", "News", "Shop", "Help"]);
+    }
+
+    #[test]
     fn a_list_without_its_numbers_is_whole() {
         assert!(matches!(compare("", "Done:\n1. app.py starts\n2. agent.py runs", "Done:\napp.py starts\nagent.py runs"), Arrived::Whole));
         assert!(matches!(compare("", "Done:\n1. app.py starts\n2. agent.py runs", "Done:\napp.py sta"), Arrived::Part(_)));
@@ -827,6 +913,8 @@ mod tests {
         assert_eq!(compare("", "12/1/2026", "December 1, 2026"), Arrived::Unknown);
         assert_eq!(compare("", "hello", ""), Arrived::Unknown);
         assert_eq!(compare("", ":)", "x"), Arrived::Unknown);
+        assert_eq!(compare("", "the quick brown fox", "fox"), Arrived::Unknown);
+        assert_eq!(compare("", "the quick brown fox", "ck brown fox"), Arrived::Part("ck brown fox".into()));
     }
 
     #[test]

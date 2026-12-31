@@ -7,6 +7,7 @@ mod eyes;
 mod flash;
 mod hands;
 mod reader;
+mod shown;
 mod watch;
 
 use serde::Deserialize;
@@ -45,7 +46,12 @@ enum Request {
         right: bool,
         #[serde(default = "one")]
         count: u32,
+        /// Keeps what was there before, so that `Shown` can tell what the click brought up.
+        #[serde(default)]
+        keep: bool,
     },
+    /// What appeared at the place of the last click, and where the same was seen before.
+    Shown,
     Drag { from: Spot, to: Spot },
     Scroll {
         #[serde(flatten)]
@@ -56,7 +62,7 @@ enum Request {
         down: i32,
     },
     /// `id` is the text box that was clicked for it.
-    Type { text: String, #[serde(default)] id: Option<usize>, #[serde(default)] replace: bool, #[serde(default)] soft: bool },
+    Type { text: String, #[serde(default)] id: Option<usize>, #[serde(default)] replace: bool, #[serde(default)] soft: bool, #[serde(default)] play: bool },
     Press { keys: Vec<String> },
     /// All that is written in a text box.
     Read(Spot),
@@ -116,6 +122,7 @@ pub struct Scene {
     pub targets: Vec<reader::Target>,
     /// Where the last click went. A small icon that turns yellow is easy to miss in a whole window.
     pub clicked: Option<(i32, i32)>,
+    pub cards: shown::Cards,
 }
 
 impl Scene {
@@ -194,6 +201,7 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
         Request::Start { own } => {
             scene.own = own;
             scene.window = 0;
+            scene.cards = shown::Cards::default();
             watch::begin();
             eyes::begin();
             Ok(json!({"ok": true}))
@@ -202,6 +210,7 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             watch::rest();
             eyes::rest();
             scene.seen = None;
+            scene.cards = shown::Cards::default();
             hands::release();
             Ok(json!({"ok": true}))
         }
@@ -224,15 +233,29 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             };
             Ok(json!({"name": found.name, "role": found.role, "password": found.password, "app": reader::app_at(x, y), "x": x, "y": y}))
         }
-        Request::Click { spot, right, count } => {
+        Request::Click { spot, right, count, keep } => {
             let (x, y, _) = scene.place(spot)?;
             hands::clear_way(scene, x, y)?;
             // What lit up before belongs to the step before.
             eyes::flashes(scene.view, |r| r.clear());
+            if keep {
+                scene.cards.before(eyes::picture(HWND(scene.window as _))?.cut(scene.view), (x, y));
+            }
             hands::click(x, y, right, count.clamp(1, 3))?;
             eyes::flashes(scene.view, |r| r.clicked(Instant::now()));
             scene.clicked = Some((x, y));
             Ok(json!({"ok": true}))
+        }
+        Request::Shown => {
+            eyes::settle(Duration::from_millis(1300));
+            let now = eyes::picture(HWND(scene.window as _))?.cut(scene.view);
+            let Some(card) = scene.cards.after(&now) else { return Ok(json!({"changed": false})) };
+            // Rounded up, because the way back rounds down.
+            let share = |at: i32, from: i32, to: i32| ((i64::from(at - from) * 1000 + i64::from(to - from) - 1) / i64::from((to - from).max(1))) as i32;
+            let v = scene.view;
+            let like: Vec<_> = card.like.iter().map(|(x, y)| json!([share(*x, v.left, v.right), share(*y, v.top, v.bottom)])).collect();
+            let name = reader.as_ref().map(|r| r.words_in(&now, card.area, card.at)).unwrap_or_default();
+            Ok(json!({"changed": true, "blank": card.blank, "like": like, "name": name}))
         }
         Request::Move { spot, across, down } => {
             let v = scene.view;
@@ -267,14 +290,14 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             hands::scroll(x, y, across.clamp(-20, 20), down.clamp(-20, 20))?;
             Ok(json!({"ok": true}))
         }
-        Request::Type { text, id, replace, soft } => {
+        Request::Type { text, id, replace, soft, play } => {
             hands::front(scene)?;
             let reader = reader.as_ref().ok_or("Look first.")?;
             let target = id.and_then(|i| scene.targets.get(i.checked_sub(1)?)).cloned();
             // After a click it takes a moment until the keyboard is there, and longer when a game keeps the PC busy. Letters that come
             // too early are lost, and those are the first ones.
             let (mut ready, mut wrong) = (0, None);
-            for turn in 0..if hidden() { 1 } else { 30 } {
+            for turn in 0..if hidden() { 1 } else if play { 6 } else { 30 } {
                 let there = reader.keyboard();
                 ready = if there.as_ref().is_some_and(|t| reader::writes_into(t, target.as_ref())) { ready + 1 } else { 0 };
                 wrong = there;
@@ -292,6 +315,11 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             }
             if let Some(there) = wrong.filter(|t| !hidden() && reader::PRESSED.contains(&t.role)) {
                 return Err(format!("Nothing was typed. The keyboard is on the {} “{}”, not in a text box. Give the number of the text box as target.", there.role, there.name));
+            }
+            // A typing game takes every word away as soon as it is written. Reading the box back and writing again would ruin it.
+            if play {
+                hands::write(scene, &text, 12, false)?;
+                return Ok(json!({"ok": true, "checked": false}));
             }
             let all = ["ctrl+a".to_string()];
             if replace && !(hidden() && target.as_ref().is_some_and(|t| reader.empty(t.x, t.y))) {
@@ -407,6 +435,9 @@ mod tests {
             r#"{"n":7,"do":"press","keys":["ctrl+s"]}"#,
             r#"{"n":8,"do":"aim","id":2}"#,
             r#"{"n":9,"do":"rest"}"#,
+            r#"{"n":10,"do":"shown"}"#,
+            r#"{"n":11,"do":"click","id":4,"keep":true}"#,
+            r#"{"n":12,"do":"type","text":"a b","play":true}"#,
         ] {
             serde_json::from_value::<Request>(serde_json::from_str(line).unwrap()).unwrap_or_else(|e| panic!("{line}: {e}"));
         }

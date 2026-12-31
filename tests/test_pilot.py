@@ -1211,3 +1211,90 @@ def test_risky_buttons_are_known_in_other_languages(word):
 @pytest.mark.parametrize("word", ["Weiter", "Silver", "Annuler", "Guardar", "Compact view", "Kupon", "Сохранить", "保存", "Next"])
 def test_ordinary_buttons_in_other_languages_do_not_ask(word):
     assert not pilot_rules.FINAL.search(word)
+
+
+def play(s, answers):
+    """The desk with other answers for some requests. `answers` gets the request and what the desk says, and gives the reply."""
+    plain_call = Desk.__call__
+
+    class Game(Desk):
+        async def __call__(self, do, *, seconds=0, **fields):
+            reply = await plain_call(self, do, seconds=seconds, **fields)
+            return {**reply, **(answers(do, fields) or {})}
+    s.desk.__class__ = Game
+
+
+def test_cards_are_turned_over_and_compared_by_core(tmp_path):
+    steps = [{"do": "flip", "target": place} for place in ("100,100", "200,100", "300,100")]
+    with Session(tmp_path, completed(use("do_steps", 1, steps=steps)), finish(2), finish(3)) as s:
+        shown = [{"changed": True, "like": []}, {"changed": False}, {"changed": True, "like": [], "name": "7"}, {"changed": True, "like": [[100, 100]]}]
+        play(s, lambda do, fields: shown.pop(0) if do == "shown" else None)
+        s.begin("Play the memory game")
+        s.until("done")
+        # The second card did not open at once, so it was clicked again.
+        assert [f["x"] for _, f in s.did("click")] == [.1, .2, .2, .3] and all(f["keep"] for _, f in s.did("click"))
+        said = json.dumps(s.asked[1]["input"], ensure_ascii=False)
+        assert "Turned over 200,100: “7”. Not seen before." in said and "The same pictures: 100,100 and 300,100." in said
+        assert "do_steps (3 flip) ok" in (tmp_path / "pilot.log").read_text("utf-8")
+
+
+def test_in_a_game_a_number_works_after_its_thing_is_gone(tmp_path):
+    steps = [{"do": "click", "target": str(n)} for n in (20, 21, 22)]
+    for task, clicks in (("Play the chimp test", [None, .3, .4]), ("Do the order", [None])):
+        folder = tmp_path / task[:4]
+        folder.mkdir()
+        with Session(folder, completed(use("do_steps", 1, steps=steps)), finish(2), finish(3)) as s:
+            screen = s.desk.screen
+
+            def numbers():
+                whole = screen()
+                if not s.did("click"):
+                    whole["text"] = [control(n, "text", str(n), x=100 * (n - 18), y=300) for n in (20, 21, 22)]
+                return whole
+            s.desk.screen = numbers
+            s.begin(task)
+            s.until("done")
+            assert [f.get("x") for _, f in s.did("click")] == clicks, task
+
+
+def test_a_typing_game_is_not_read_back(tmp_path):
+    words = [completed(use("type_text", n, text=text, target=1)) for n, text in enumerate(("the quick", "brown fox"), 1)]
+    with Session(tmp_path, *words, finish(3), finish(4)) as s:
+        s.desk.title = "Typing Test"
+        s.begin("Do this typing test for me")
+        s.until("done")
+        assert [(f["text"], f.get("play")) for _, f in s.did("type")] == [("the quick", True), ("brown fox", True)]
+    # A message about such a test is a message.
+    with Session(tmp_path / "..", completed(use("type_text", 1, text="I did a typing test", target=1)), finish(2), finish(3)) as s:
+        s.desk.app = "discord.exe"
+        s.begin("Tell Sam in the chat that I did a typing test")
+        s.until("done")
+        assert not any(f.get("play") for _, f in s.did("type"))
+
+
+def test_a_game_without_lights_is_not_watched_for_ever(tmp_path):
+    with Session(tmp_path, *[completed(use("watch", n)) for n in range(1, 5)], finish(5), finish(6)) as s:
+        play(s, lambda do, fields: {"flashes": []} if do == "watch" else None)
+        s.begin("Play the memory game")
+        s.until("done")
+        assert len(s.did("watch")) == 2 and "Nothing lights up in this game" in json.dumps(s.asked[2]["input"])
+
+
+def test_everyday_tasks_are_no_games():
+    from backend.pilot import GAME, TYPING
+    assert not any(GAME.search(task) or TYPING.search(task) for task in ("Pay with my card", "Type hello in the chat", "Add a card to the board", "He is typing", "Buy two pairs of socks"))
+    assert all(GAME.search(task) for task in ("do this typing test", "match the cards", "play the chimp test", "do the memory test", "Monkeytype"))
+
+
+def test_a_typing_game_without_a_box_does_not_write_into_the_address_field(tmp_path):
+    with Session(tmp_path, completed(use("type_text", 1, text="the quick")), finish(2), finish(3)) as s:
+        screen = s.desk.screen
+
+        def bare():
+            whole = screen()
+            whole["title"], whole["controls"] = "Monkeytype", [control(1, "field", "Address and search bar")]
+            return whole
+        s.desk.screen = bare
+        s.begin("Do the typing test")
+        s.until("done")
+        assert [(f["text"], f.get("play"), f.get("id")) for _, f in s.did("type")] == [("the quick", True, None)] and not s.did("click")

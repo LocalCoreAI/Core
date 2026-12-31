@@ -26,6 +26,7 @@ SOURCE = ("https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/resolv
           "e7d39139c8de44ba535ae9b10c56bfa34870f160/" + NAME)
 
 
+ROOM_MIB = 1536   # what it takes on the card (1,480 MiB). The usual 2,048 pushed out more experts and took longer
 IDLE = 180        # seconds without a picture until the reader gives its memory back
 fast = False      # the engine that runs now reads pictures on the graphics card
 
@@ -55,7 +56,7 @@ def section(profile) -> dict | None:
     found = {"exe":str(READER),"mmproj":str(path),"model":args[args.index("--model")+1],"gpu":False,
              "threads":max(2,min(12,(os.cpu_count() or 8)//2)),"max_tokens":READER_TOKENS}
     if profile.get("backend") == "hip" and GPU_READER.is_file() and libraries(profile):
-        found.update(exe=str(GPU_READER),cpu_exe=str(READER),gpu=True,elastic=True,elastic_idle_s=IDLE)
+        found.update(exe=str(GPU_READER),cpu_exe=str(READER),gpu=True,elastic=True,elastic_idle_s=IDLE,elastic_mib=ROOM_MIB)
     return found
 
 
