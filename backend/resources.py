@@ -4,6 +4,7 @@ The language model belongs to the engine and keeps the graphics card to itself. 
 they are needed, and stop when they have been idle for a while."""
 import ctypes as c
 import os
+import subprocess
 import time
 
 GB = 1 << 30
@@ -24,8 +25,15 @@ def memory() -> tuple[int, int]:
 
 def used(pid: int | None) -> int:
     """Private memory of one process in bytes."""
-    if not pid or os.name != "nt":
+    if not pid:
         return 0
+    if os.name != "nt":
+        # What it holds in memory now, in units of 1024 bytes.
+        try:
+            shown = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=3).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return 0
+        return int(shown) * 1024 if shown.isdigit() else 0
     kernel = c.WinDLL("kernel32")
     kernel.OpenProcess.restype = c.c_void_p
     handle = c.c_void_p(kernel.OpenProcess(0x1000 | 0x10, False, pid))
