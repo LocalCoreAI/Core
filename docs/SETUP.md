@@ -73,6 +73,27 @@ Core offers these the first time you need them, shows the size and checks the fi
 
 PDF, Office and text files need no download. Scanned pages use the text recognition languages installed in Windows.
 
+## Services on the internet
+
+Open **Settings → Models**. Choose **Continue with ChatGPT** to use your plan, or pick a service under **API key** and paste a key from your account there. You can go back to a model on your PC at any time.
+
+## Pictures and video
+
+1. Install [ComfyUI](https://www.comfy.org/download) and start it with its usual address, 127.0.0.1:8188. Stable Diffusion WebUI also works for pictures, if you start it with `--api`.
+2. In ComfyUI, load a template and let it get its models. Core knows Z-Image Turbo and ordinary checkpoints for pictures, and Wan 2.2 5B for video.
+3. In Core, open **Settings → Images & video** and choose what to use. For any other model, export its workflow with **File → Export (API)** and add that file.
+4. In Thread, press **+** and choose **Create image** or **Create video**.
+
+Picture models need graphics memory. If yours is full, close the chat model first.
+
+## Talk with Core
+
+Press the headphones in Thread. The first time, Core offers the speech download (0.5 GB). Speak, pause, and Core answers out loud. **Interrupt** cuts an answer short. **End**, Esc or saying "goodbye" ends the conversation. Choose the voice under **Settings → Voice**.
+
+## Connectors, plugins and skills
+
+Open **Settings → Connectors & plugins**. Paste the address of an MCP server, its command such as `npx -y some-server`, or the JSON from its instructions. Some need Node.js or uv. Plugins and skills come from a folder, a ZIP or a Markdown file.
+
 ## Pilot (beta)
 
 1. Load a model that can call tools. Pilot is built and tested with Qwen 4 in PolyStrata.
@@ -104,5 +125,7 @@ Run the installed executable with `--check-install`. A zero exit code means the 
 - One running instance per profile. Existing data may be upgraded. Restore a backup before downgrading. A new profile can import a local Barnum database if present.
 - The app and installer are unsigned. Windows may display a publisher warning.
 - Core has been tested on one PC. Other PCs and graphics cards, assistive technology, other microphones and OCR still need testing.
-- Pilot is a beta. It has been tested on one PC with practice pages and a few apps. Its check for risky steps knows English only.
+- Pilot is a beta. It has been tested on one PC with practice pages and a few apps. Its check for risky steps goes by known words, best in English.
+- ChatGPT sign-in, API services, connectors, ComfyUI and spoken conversations were tested with stand-ins. Real ones can behave differently.
+- On macOS and Linux, Core only runs from source and has not been tried by its maker.
 - Review candidate code and test evidence. Passing checks only cover the cases that ran.

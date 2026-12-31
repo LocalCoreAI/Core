@@ -32,6 +32,20 @@ The working context, with the facts Core recorded, is saved after every step, so
 
 PolyStrata has its own adapter (`backend/providers.py`). Ollama, LM Studio, llama.cpp and others share one (`backend/llama.py`). It asks each server in its own way which models can use tools, see images or skip thinking, and how large the context is. Ollama names the context only for a loaded model, so Core loads the model with a tiny request first. Without any answer, Core counts on 4,096 tokens. `/api/provider/find` looks for servers on this PC.
 
+Services on the internet are in `backend/cloud.py`: ChatGPT sign-in, and API keys for OpenAI, Claude, Gemini and compatible services. Keys and sign-ins are kept by `backend/vault.py`. `backend/starter.py` suggests a first model by graphics memory.
+
+## Memory
+
+`learn.py` waits until a Thread chat is quiet, then asks the model for at most three lasting facts, each with a quote. Code decides what stays: the quote must be the user's, and secrets, private matters and passing states are dropped. `memory.py` ranks by words, topic, age and use, and only what fits the question is sent. Memories the user wrote are never replaced.
+
+## Add-ons
+
+`connectors.py` speaks MCP with programs and remote servers, including their sign-in. Their tools join the ordinary tool list with the permission `mcp`. With more than 16, only those that fit the request are offered. `plugins.py` installs skills and connectors, and gives the model `use_skill`.
+
+## Pictures, video and voice
+
+`create.py` finds ComfyUI and Stable Diffusion WebUI on their usual ports and sends them a workflow. **Create image** skips the chat model. `voice.py` cuts a growing reply into sentences and passes them to `voice_worker.py`, a small process that uses the Windows voices. `studio.rs` runs the conversation: listen, stop the microphone, send, wait until it is quiet, listen again.
+
 ## Tools
 
 A tool is one `Tool(...)` value: name, description, argument type, result type and handler, listed in `tools.py`. Permission, limits, parallel use and approval are fields on it. A tool can be installed, available, offered, called, and succeeded or failed. The reply details show each state.

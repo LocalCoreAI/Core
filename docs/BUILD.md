@@ -1,4 +1,12 @@
-# Windows build
+# Build Core
+
+## macOS and Linux (early)
+
+`tools/run.sh` makes a Python environment, builds the app and starts it. You need Rust and Python 3.14, and on Linux the packages for OpenSSL, Wayland and xkbcommon. Pilot, dictation, the isolated Python worker, automatic updates and a ready-made package are missing. GitHub builds the app and runs the service tests on both systems, but nobody has used it there for real yet. Reports and fixes are welcome.
+
+What differs between systems is in `backend/system.py` and behind `cfg(windows)` in the app.
+
+## Windows
 
 Use Windows x64 with Visual Studio C++ Build Tools, the Windows SDK including rc.exe, Rust 1.100.1 MSVC, PowerShell 7 and Inno Setup 6.7.3. Use a developer shell. The checked-in lockfile pins Rust dependencies.
 

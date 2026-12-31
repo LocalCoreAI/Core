@@ -31,11 +31,24 @@ FINAL = re.compile(
     r"\b(?:delete|remove|erase|discard|trash|wipe|uninstall|format|reset|overwrite|replace all|don.?t save|empty|permanently|clear (?:all|history|data|everything|chat)|"
     r"deactivate|close account|cancel (?:my |your |the )?(?:subscription|order|plan|booking|account|membership)|leave (?:the )?(?:server|group|team)|block|ban|kick|"
     r"buy|purchase|pay|checkout|check out|order now|place (?:your |the |my )?order|book (?:now|it|this)|subscribe|donate|transfer|withdraw|deposit|trade|sell|bid|"
-    r"authorize|merge|deploy|shut ?down|restart)\b", re.I)
+    r"authorize|merge|deploy|shut ?down|restart|"
+    # German, French, Spanish, Portuguese, Italian, Dutch, Polish, Turkish, Swedish: delete, remove, uninstall, buy, pay, order, discard.
+    r"löschen|entfernen|deinstallieren|verwerfen|kaufen|bezahlen|zahlungspflichtig|bestellen|überweisen|kündigen|zurücksetzen|"
+    r"supprimer|effacer|désinstaller|acheter|payer|commander|réinitialiser|résilier|"
+    r"eliminar|borrar|desinstalar|comprar|pagar|realizar pedido|restablecer|descartar|"
+    r"excluir|apagar|remover|redefinir|elimina|rimuovi|disinstalla|acquista|compra|paga|ordina|ripristina|svuota|"
+    r"verwijderen|wissen|kopen|betalen|bestelling plaatsen|usuń|odinstaluj|kup|zapłać|zamów|sil|kaldır|satın al|öde|"
+    r"ta bort|radera|avinstallera|köp|betala)\b|"
+    r"удалить|стереть|купить|оплатить|заказать|видалити|придбати|"
+    r"删除|刪除|移除|卸载|解除安裝|购买|購買|支付|付款|下单|清空|削除|消去|購入|支払|注文|アンインストール|삭제|제거|구매|결제|주문", re.I)
 # Leaves this PC. Fine when the user spoke of it, and a question when they did not: then a page may have talked the model into it.
-OUT = re.compile(r"\b(?:send|submit|post|publish|share|tweet|reply|forward|register|sign up|install)\b", re.I)
+OUT = re.compile(r"\b(?:send|submit|post|publish|share|tweet|reply|forward|register|sign up|install|"
+                 r"senden|absenden|veröffentlichen|teilen|envoyer|publier|partager|enviar|publicar|compartir|compartilhar|invia|pubblica|condividi|verzenden|versturen|wyślij|opublikuj|gönder|paylaş|skicka)\b|"
+                 r"отправить|опубликовать|发送|發送|提交|发布|送信|投稿|보내기|전송|게시", re.I)
 TOLD = re.compile(r"\b(?:send|sent|sending|submit|post|publish|share|tweet|reply|replies|replying|respond|responds|responding|response|answer|answering|forward|write|writing|type|typing|say|saying|tell|telling|ask|asking|prompt|conversation|text|message|dm|e-?mail|mail|comment|invite|greet|wish|"
-                  r"thank|let \w+ know|chat|talk|talking|fill|register|sign up|install|enter)\b", re.I)
+                  r"thank|let \w+ know|chat|talk|talking|fill|register|sign up|install|enter|"
+                  r"schick\w*|send\w*|schreib\w*|antwort\w*|sag\w*|envo\w+|écri\w+|répon\w+|dis|env[ií]\w*|escri\w+|respond\w+|manda\w*|diga|dile|invi\w+|scriv\w+|rispond\w+|stuur|schrijf|wyślij|napisz|gönder|yaz|skicka|skriv)\b|"
+                  r"отправ|напиши|ответь|发|發|写|寫|回复|送|書いて|返信|보내|써", re.I)
 PLAIN_YES = re.compile(r"^(?:ok|okay|yes|continue|proceed|apply|finish|confirm|approve|accept|agree|allow)\b", re.I)
 # Places where Enter sends what was typed.
 TALK_APPS = {"discord.exe", "slack.exe", "teams.exe", "ms-teams.exe", "whatsapp.exe", "telegram.exe", "signal.exe", "outlook.exe", "olk.exe", "hxoutlook.exe",

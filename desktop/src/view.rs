@@ -247,7 +247,7 @@ fn sign(code: &'static str) -> &'static str {
         "\u{e74a}" => "↑",
         "\u{e74d}" => "⌫",
         "\u{e756}" => "»",
-        "\u{e767}" | "\u{e995}" => "♪",
+        "\u{e767}" | "\u{e7f6}" => "♪",
         "\u{e76c}" => "›",
         "\u{e783}" => "⚠",
         "\u{e7a7}" => "↶",
@@ -2689,7 +2689,7 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     }
     if !app.busy() && app.studio.talk.is_none() {
         if !app.in_core() && !app.listening() && app.edit.is_none() && app.studio.making.is_none() && room > 340. {
-            bar = bar.push(round("\u{e995}", "Talk with Core", (app.can_dictate() && app.may_generate()).then_some(Message::Studio(crate::studio::Act::Talk))));
+            bar = bar.push(round("\u{e7f6}", "Talk with Core", (app.can_dictate() && app.may_generate()).then_some(Message::Studio(crate::studio::Act::Talk))));
         }
         bar = bar.push(if app.listening() {
             round("\u{e73e}", "Finish dictation", Some(Message::Dictate))

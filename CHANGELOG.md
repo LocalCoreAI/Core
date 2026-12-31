@@ -2,12 +2,36 @@
 
 ## Unreleased
 
+Most of what is new here was tested with stand-ins, not with every real service, model or account. Please report what breaks.
+
 ### Added
+
+**Use ChatGPT or another service.** Sign in with ChatGPT to use your plan, or save an API key for OpenAI, Claude, Gemini and others. Nothing goes to a service until you choose one. Keys are encrypted for your Windows account.
+
+**Connectors, plugins and skills.** Add MCP servers by address, command or JSON, and decide for each when it asks. Install plugins from a folder or ZIP, or write your own skills.
+
+**Pictures and video.** Create them in Thread through ComfyUI, Stable Diffusion WebUI or OpenAI. Other models work with your own ComfyUI workflow.
+
+**Talk with Core.** Speak, and Core answers out loud. Every reply also has a read-aloud button.
+
+**Memory that chooses.** Core picks out lasting facts after a chat, with your own words as proof, and recalls only those that fit.
+
+**Your old chats.** Bring them from a ChatGPT or Claude export.
+
+- **First model:** the start page suggests one that fits the graphics card, and Ollama can download it from there.
+- **Crash log and problem reports:** Settings → About makes a report without words from your chats.
+- **macOS and Linux:** Core can be built and run from source. This is early and untested by hand.
 
 **Core can run a model file itself.** Choose a GGUF file on the start page or in Settings → Models, and no other program is needed. Core starts llama.cpp for it, closes it again and can change its context size. If llama.cpp is missing, Core gets one checked version from GitHub when you ask for it. This is new and has only been tested with a stand-in for llama.cpp so far, not with a real model.
 
+### Changed
+
+- **New chat layout:** your messages are bubbles, replies use the full width, and the steps of Core are short lines that open when you want more.
+- **License:** Core is now under the GNU AGPL 3.0 with credit required. Changed versions must stay open source. Alpha 10 and older stay under MIT.
+
 ### Improved
 
+- **Pilot:** it also recognizes common words for delete, buy, pay and send in about fifteen other languages.
 - **llama.cpp:** Core asks it for the exact size of a prompt instead of estimating it, can limit how long a model thinks, and offers the finer sampling settings. Chat names continue the chat, so the next message does not have to be read again.
 
 ## 0.1.0-alpha.10 · December 30, 2026

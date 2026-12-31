@@ -6,7 +6,9 @@
 
 **Local AI for Windows that answers questions, works on your code and uses your PC**
 
-Runs with a model on your own PC. No account and no cloud model.
+Runs with a model on your own PC, without an account. ChatGPT and other services are there if you choose them.
+
+[![Tests](https://github.com/LocalCoreAI/Core/actions/workflows/tests.yml/badge.svg)](https://github.com/LocalCoreAI/Core/actions/workflows/tests.yml) [![Security](https://github.com/LocalCoreAI/Core/actions/workflows/security.yml/badge.svg)](https://github.com/LocalCoreAI/Core/actions/workflows/security.yml) [![License: AGPL 3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
 [Download Alpha 10](https://github.com/LocalCoreAI/Core/releases/download/v0.1.0-alpha.10/Core-Setup-0.1.0-alpha.10-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/LocalCoreAI/Core/issues/new)
 
@@ -14,7 +16,7 @@ Runs with a model on your own PC. No account and no cloud model.
 
 ![Core fixing a bug: a plan, a failing test, the edited lines and the tests running again](docs/images/core-run.png)
 
-> **Early alpha for Windows x64, and a work in progress.** Things break and change between versions. The build is unsigned, so Windows may show a warning. Core does not include a model. You need one from a program such as [Ollama or LM Studio](docs/SETUP.md#connect-a-model). Back up your profile before you upgrade.
+> **Early alpha for Windows x64, and a work in progress.** Things break and change between versions. The build is unsigned, so Windows may show a warning. Core does not include a model, but suggests one that fits your PC. [Connect a model](docs/SETUP.md#connect-a-model). Back up your profile before you upgrade.
 
 ## New: Pilot (beta)
 
@@ -28,7 +30,7 @@ Runs with a model on your own PC. No account and no cloud model.
 - **Has limits.** It does not type passwords, and it stays out of command lines, system tools and password managers.
 - **Stays on your PC.** The model you run sees the screen as text, or as a picture when it needs one. Core does not save either.
 
-**Pilot is early and makes mistakes.** It got 31 of 34 practice tasks right in the last long test, on made-up web pages with Qwen 4. It can click the wrong thing or say it is done too soon, so watch it and keep it away from anything important. It recognizes risky buttons by English words only. [What Pilot can see and do](SECURITY.md#pilot)
+**Pilot is early and makes mistakes.** It got 31 of 34 practice tasks right in the last long test, on made-up web pages with Qwen 4. It can click the wrong thing or say it is done too soon, so watch it and keep it away from anything important. It recognizes risky buttons by their words, best in English. [What Pilot can see and do](SECURITY.md#pilot)
 
 Press **Ctrl+3** or the Pilot button to start. Qwen 4 with PolyStrata is recommended. Other models can work if they can use tools, but that is little tested.
 
@@ -53,10 +55,22 @@ Commands run with your Windows account and are not isolated. Read them before yo
 - **Files and images.** Drop in PDF, Word, Excel, PowerPoint, text, code or pictures. The reply says how much of a long file it read.
 - **Web search.** Answers link their sources. It needs no account, and you can turn it off. [What it sends](SECURITY.md)
 - **Dictation.** Press **Ctrl+D** and speak. Your voice stays on the PC.
-- **Memory.** Core can remember facts between chats. You can see, change, export or delete them.
+- **Talk.** Press the headphones, speak, and Core answers out loud with a Windows voice. Any reply can be read aloud.
+- **Pictures and video.** Choose **Create image** or **Create video** in the + menu. ComfyUI or Stable Diffusion WebUI makes them on your PC. OpenAI is an option with your own key.
+- **Memory.** Core picks out lasting facts by itself after a chat, and uses the ones that fit the question. You can see, change, export or delete them.
+- **Your old chats.** Bring them from a ChatGPT or Claude export under Settings → Privacy.
 - **Code checks.** Python runs in an isolated worker, and [the test result](docs/images/verified.png) is shown apart from what the model says.
 
 ![An answer about an attached report that names the page and says how many pages were read](docs/images/files.png)
+
+## Models and add-ons
+
+- **On your PC:** Ollama, LM Studio, llama.cpp, PolyStrata, or a GGUF model file that Core runs itself.
+- **Your ChatGPT plan or an API key:** sign in with ChatGPT, or use a key for OpenAI, Claude, Gemini and other services. Your messages then go to that service, and a key is billed by it.
+- **Connectors:** add MCP servers by address or command, so the model can use your other apps. You decide for each one when it asks.
+- **Plugins and skills:** install a folder, ZIP or Markdown file, or write a skill in Core.
+
+ChatGPT sign-in, connectors, pictures, video and talking are new. They were tested with stand-ins, not yet with every real service.
 
 Core also has projects, token usage counted on your PC and a Performance Lab for testing your own model setup. **Ctrl+K** opens all commands.
 
@@ -76,11 +90,11 @@ The everyday profile wrote **100.8 tokens/s** in short chats and **109.8 tokens/
 
 ## Your data
 
-Chats, memories and backups are stored on your PC as plain text, without encryption. Web search, update checks and optional downloads use the internet. A model server on your PC can still forward what it receives, so use one you trust. [Data and privacy](SECURITY.md)
+Chats, memories and backups are stored on your PC as plain text, without encryption. Web search, update checks, optional downloads, and the services and connectors you add use the internet. A model server on your PC can still forward what it receives, so use one you trust. [Data and privacy](SECURITY.md)
 
 ## Build it yourself
 
-The desktop app is written in Rust with Iced. A local Python service handles chats, models and tools. See the [build guide](docs/BUILD.md), [architecture](docs/ARCHITECTURE.md) and [known limits](docs/SETUP.md#alpha-limits).
+The desktop app is written in Rust with Iced. A local Python service handles chats, models and tools. There is an early way to run it from source on macOS and Linux, without Pilot and dictation. See the [build guide](docs/BUILD.md), [architecture](docs/ARCHITECTURE.md) and [known limits](docs/SETUP.md#alpha-limits).
 
 ## License
 

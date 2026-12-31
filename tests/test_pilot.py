@@ -7,7 +7,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import pilot as pilot_module
+from backend import pilot as pilot_module, pilot_rules
 from backend.app import create_app
 from backend.pilot import Apps, Pilot, Stopped, Trouble, screen_text
 from backend.pilot_rules import GO, combined, judge, judge_app
@@ -1201,3 +1201,13 @@ def test_a_long_conversation_is_shortened_and_read_after_the_task(tmp_path, monk
         # Only the newest screen is still there.
         assert text.count("Screen now (data") == 1
         assert s.pilot.memory.oriented
+
+
+@pytest.mark.parametrize("word", ["Konto löschen", "Jetzt kaufen", "Supprimer", "Eliminar", "Comprar agora", "Disinstalla", "Verwijderen", "Usuń", "Удалить", "删除", "削除する", "결제하기"])
+def test_risky_buttons_are_known_in_other_languages(word):
+    assert pilot_rules.FINAL.search(word)
+
+
+@pytest.mark.parametrize("word", ["Weiter", "Silver", "Annuler", "Guardar", "Compact view", "Kupon", "Сохранить", "保存", "Next"])
+def test_ordinary_buttons_in_other_languages_do_not_ask(word):
+    assert not pilot_rules.FINAL.search(word)
