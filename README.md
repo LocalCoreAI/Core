@@ -10,7 +10,7 @@ Runs with a model on your own PC, without an account. ChatGPT and other services
 
 [![Tests](https://github.com/LocalCoreAI/Core/actions/workflows/tests.yml/badge.svg)](https://github.com/LocalCoreAI/Core/actions/workflows/tests.yml) [![Security](https://github.com/LocalCoreAI/Core/actions/workflows/security.yml/badge.svg)](https://github.com/LocalCoreAI/Core/actions/workflows/security.yml) [![License: AGPL 3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-[Download Alpha 10](https://github.com/LocalCoreAI/Core/releases/download/v0.1.0-alpha.10/Core-Setup-0.1.0-alpha.10-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/LocalCoreAI/Core/issues/new)
+[Download Alpha 11](https://github.com/LocalCoreAI/Core/releases/download/v0.1.0-alpha.11/Core-Setup-0.1.0-alpha.11-x64.exe) · [Setup guide](docs/SETUP.md) · [Release notes](CHANGELOG.md) · [Report a bug](https://github.com/LocalCoreAI/Core/issues/new)
 
 </div>
 
@@ -76,7 +76,7 @@ Core also has projects, token usage counted on your PC and a Performance Lab for
 
 ## Get started
 
-1. Download the [installer and its checksum](https://github.com/LocalCoreAI/Core/releases/tag/v0.1.0-alpha.10) and run it under your normal Windows account.
+1. Download the [installer and its checksum](https://github.com/LocalCoreAI/Core/releases/tag/v0.1.0-alpha.11) and run it under your normal Windows account.
 2. Start a model on your PC, for example with Ollama, LM Studio, llama.cpp or PolyStrata. Core finds it and shows a **Connect** button. [Step by step](docs/SETUP.md#connect-a-model)
 3. Press **Ctrl+1** for Thread, **Ctrl+2** for Core or **Ctrl+3** for Pilot.
 
@@ -100,4 +100,4 @@ The desktop app is written in Rust with Iced. A local Python service handles cha
 
 Core is free and open source under the [GNU AGPL 3.0](LICENSE). You may use, change and share it. If you publish a changed version, or offer one over a network, you must publish its source under the same license, [credit Core](NOTICE) and use another name. Versions up to Alpha 10 were under the MIT License. Third-party parts keep their own licenses, which Setup installs in the `notices` folder. Models have their own terms.
 
-<sub>The screenshots are drawn by the Alpha 9 app itself with made-up examples.</sub>
+<sub>The screenshots are drawn by the app itself with made-up examples.</sub>

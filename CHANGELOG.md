@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 0.1.0-alpha.11 · December 30, 2026
 
 Most of what is new here was tested with stand-ins, not with every real service, model or account. Please report what breaks.
 
