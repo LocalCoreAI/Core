@@ -1,6 +1,7 @@
 """Core looks at pages it built. The browser is real and invisible, the model is simulated."""
 import functools
 import json
+import re
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -55,7 +56,7 @@ def test_core_tries_out_a_page_it_built(tmp_path, place):
         told = outputs(asked[1])[0]
         assert "Count 2" in told and "Hello Zoë" in told and "something is odd" in told and "missing is not defined" in told
         notes = " ".join(json.loads(first["output"])["notes"])
-        assert "https://example.com/" in notes and "outside.html" in notes and ".env" in notes
+        assert re.search(r"https://example\.com/", notes) and "outside.html" in notes and ".env" in notes
         assert "nothing visible on the page that matches “Remove”" in outputs(asked[2])[-1] and "window 390 x 844" in outputs(asked[2])[-1]
         # The user sees the last picture, and the model that cannot see got none.
         picture, = message["images"]
