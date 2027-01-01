@@ -1,0 +1,82 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  service:
+    name: Service on ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest, early: false }
+          # Core is not released for these yet. Their results are shown, but do not fail the run.
+          - { name: Linux, os: ubuntu-latest, early: true }
+          - { name: macOS, os: macos-latest, early: true }
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.early }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.14" }
+      - run: python -m pip install --disable-pip-version-check -r requirements.txt -r requirements-engine.txt pytest
+      - name: Get the isolated Python worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          $kit = "$env:RUNNER_TEMP\kit.zip"
+          gh release download v0.1.0-alpha.1 --repo LocalCoreAI/Core --pattern Core-Runtime-win-x64.zip --output $kit
+          if ((Get-FileHash $kit).Hash -ne (Get-Content installer\runtime.sha256 -Raw).Trim()) { throw 'The kit does not match its checksum' }
+          & "$env:SystemRoot\System32\tar.exe" -xf $kit isolation
+      - name: Run the tests with an empty profile
+        shell: bash
+        run: |
+          export CORE_DATA="$RUNNER_TEMP/core/data" LOCALAPPDATA="$RUNNER_TEMP/core/local" WORKBENCH_DB="$RUNNER_TEMP/core/data/t.sqlite3"
+          mkdir -p "$CORE_DATA" "$LOCALAPPDATA"
+          python -X utf8 -m pytest -q -p no:cacheprovider tests
+
+  app:
+    name: App on Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Find the Windows SDK
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\rc.exe" | Sort-Object FullName | Select-Object -Last 1
+          $rc.DirectoryName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - run: cargo test --locked
+
+  app-elsewhere:
+    name: App builds on ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-latest }
+          - { name: macOS, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libxkbcommon-dev libwayland-dev
+      - run: cargo build --locked

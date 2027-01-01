@@ -19,13 +19,13 @@ def memory():
 
 
 def profile_notes(terminal, choices):
-    from .engine_profiles import config_filename, ram_mib
+    from .engine_profiles import config_filename, ram_mib, tuned
     info=memory()
     notes={}
     for n in choices:
         try:
             config=json.loads((terminal/config_filename(n)).read_bytes())
-            args=config["args"]
+            args=tuned(config)["args"]
             if int(args[args.index("--max-context")+1])!=n:
                 continue
             reserve=int(args[args.index("--vram-reserve-mib")+1])

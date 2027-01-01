@@ -195,15 +195,10 @@ pub(crate) struct Preferences {
 
 impl Preferences {
     fn path(endpoint: &str) -> Option<std::path::PathBuf> {
-        let root = std::env::var_os("LOCALAPPDATA")?;
         if std::env::var_os("CORE_SESSION").is_some() {
-            return Some(
-                std::env::var_os("CORE_DATA")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::path::PathBuf::from(root).join("Core"))
-                    .join("desktop-7342.json"),
-            );
+            return Some(update::profile()?.join("desktop-7342.json"));
         }
+        let root = std::env::var_os("LOCALAPPDATA")?;
         let port = reqwest::Url::parse(endpoint)
             .ok()?
             .port_or_known_default()?;
@@ -361,6 +356,11 @@ pub struct CoreApp {
     pub provider: Option<ProviderStatus>,
     /// Model servers on this PC, looked for while none is connected.
     pub servers: Option<Vec<crate::domain::Found>>,
+    pub model_file: Option<crate::model_file::ModelFile>,
+    pub desk: crate::cloud::Desk,
+    pub extras: crate::extras::Extras,
+    pub studio: crate::studio::Studio,
+    pub desk_work: crate::work::State,
     pub composer: text_editor::Content,
     pub verification_tests: text_editor::Content,
     pub tool_catalog: Vec<AvailableTool>,
@@ -518,6 +518,11 @@ pub enum Message {
     Refreshed(Option<ProviderStatus>),
     Probed(Result<String, String>, bool),
     ServersFound(Vec<crate::domain::Found>),
+    ModelFile(crate::model_file::Step),
+    Cloud(crate::cloud::Act),
+    Extras(crate::extras::Act),
+    Studio(crate::studio::Act),
+    Work(crate::work::Act),
     UseServer(String, String),
     EditEndpoint,
     ToggleAdapter,
@@ -647,6 +652,7 @@ pub enum Message {
     Copy(Uuid, bool),
     Select(Uuid, bool),
     CopyDiagnostics(String),
+    CopyReport,
     CopyCode(String),
     Rename,
     RenameInput(String),
@@ -829,6 +835,11 @@ impl CoreApp {
             token_limit_edits: HashMap::new(),
             provider: None,
             servers: None,
+            model_file: None,
+            desk: Default::default(),
+            extras: Default::default(),
+            studio: Default::default(),
+            desk_work: Default::default(),
             composer: text_editor::Content::with_text(
                 preferences
                     .prompts
@@ -948,6 +959,12 @@ impl CoreApp {
             } else {
                 Subscription::none()
             },
+            // A program can start in the middle of a reply, and end by itself at any time.
+            if self.in_core() && self.selected.is_some() && (self.desk_work.running() > 0 || self.busy_here()) {
+                iced::time::every(Duration::from_secs(3)).map(|_| Message::Work(crate::work::Act::Poll))
+            } else {
+                Subscription::none()
+            },
             if self.lab_open && self.lab.state == "running" {
                 iced::time::every(Duration::from_millis(900)).map(|_| Message::Lab("status"))
             } else {
@@ -1057,6 +1074,9 @@ impl CoreApp {
                     ("\u{e8e5}", "Open files".into(), "Ctrl+O", Some(Message::Browse)),
                     ("\u{e77f}", "Paste".into(), "Clipboard", Some(Message::PasteText)),
                     ("\u{e8c1}", "Text from image".into(), "", cfg!(windows).then_some(Message::BrowseImage)),
+                    LINE,
+                    ("\u{e790}", "Create image".into(), "", (!self.in_core()).then_some(Message::Studio(crate::studio::Act::Make(Some(crate::studio::Making::Image))))),
+                    ("\u{e714}", "Create video".into(), "", (!self.in_core()).then_some(Message::Studio(crate::studio::Act::Make(Some(crate::studio::Making::Video))))),
                     LINE,
                     ("\u{e8a5}", "Sources & memory".into(), "", Some(Message::Sources)),
                 ],
@@ -1198,6 +1218,8 @@ impl CoreApp {
             ("Token usage", Preferences("Usage")),
             ("Archived chats", Preferences("Archived chats")),
             ("Memory", Preferences("Projects & memory")),
+            ("Images and video", Preferences("Images & video")),
+            ("Connectors and plugins", Preferences("Connectors & plugins")),
             ("Dictation and microphone", Preferences("Voice")),
             ("Privacy and data", Preferences("Privacy")),
             ("Models and connection", Preferences("Models")),
@@ -1273,6 +1295,9 @@ impl CoreApp {
                     .iter()
                     .map(|m| (format!("Use model · {}", m.id), PickModel(m.clone()))),
             );
+        }
+        if self.settings_editable() {
+            list.extend(self.places().into_iter().map(|place| (format!("Use model · {place}"), place.message())));
         }
         list.retain(|(title, _)| {
             q.split_whitespace()
@@ -1351,6 +1376,11 @@ impl CoreApp {
     }
 
     /// The chat that is being answered.
+    /// The reply that is being written.
+    pub fn running_reply(&self) -> Option<Uuid> {
+        self.active.as_ref().and_then(|job| job.id)
+    }
+
     pub fn working_chat(&self) -> Option<Uuid> {
         self.active.as_ref().and_then(|job| job.chat)
     }
@@ -1831,6 +1861,7 @@ impl CoreApp {
         self.editing_memory = None;
         self.project_form = false;
         self.source_panel = false;
+        self.clear_work();
         self.greeting = greeting(self.greeting.0);
         self.selected = id;
         let draft = self
@@ -2044,6 +2075,10 @@ impl CoreApp {
                 | Message::Pulse
                 | Message::Refreshed(_)
                 | Message::ServersFound(_)
+                | Message::ModelFile(crate::model_file::Step::Look | crate::model_file::Step::Came(_))
+                | Message::Studio(crate::studio::Act::Look | crate::studio::Act::Came(_) | crate::studio::Act::Voice | crate::studio::Act::VoiceCame(_) | crate::studio::Act::Quiet(..))
+                | Message::Extras(crate::extras::Act::Load | crate::extras::Act::Connectors(_) | crate::extras::Act::Plugins(_))
+                | Message::Cloud(crate::cloud::Act::Look | crate::cloud::Act::Came(_) | crate::cloud::Act::Starter | crate::cloud::Act::Started(_))
                 | Message::Probed(_, _)
                 | Message::Scrolled(_)
                 | Message::Resize(..)
@@ -2290,7 +2325,7 @@ impl CoreApp {
                 self.plus = None;
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(true))
+                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(crate::chrome::IMAGES))
                             .await
                             .ok()
                             .flatten()
@@ -2424,7 +2459,7 @@ impl CoreApp {
                 return Task::perform(
                     async {
                         tokio::task::spawn_blocking(|| {
-                            crate::chrome::choose_file(true)
+                            crate::chrome::choose_file(crate::chrome::IMAGES)
                                 .map(crate::ocr::read_image)
                                 .transpose()
                         })
@@ -2567,14 +2602,12 @@ impl CoreApp {
                     .and_then(|links| links.first().map(|url| (*url).to_owned()))
                     .unwrap_or(link);
                 if let Some(url) = browsable(&link)
-                    && std::process::Command::new("rundll32.exe")
-                        .args(["url.dll,FileProtocolHandler", &url])
-                        .spawn()
-                        .is_err()
+                    && crate::chrome::browse(&url).is_err()
                 {
-                    self.flash("Windows could not open the link");
+                    self.flash("The link could not be opened");
                 }
             }
+            Message::Escape if self.studio.talk.is_some() => return self.end_talk(),
             Message::Escape if self.listening() => {
                 return self.dictation(crate::assist::Dictation::Cancel);
             }
@@ -3079,7 +3112,7 @@ impl CoreApp {
                 self.saving = true;
                 return Task::perform(
                     async {
-                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(false))
+                        tokio::task::spawn_blocking(|| crate::chrome::choose_file(crate::chrome::DOCUMENTS))
                             .await
                             .ok()
                             .flatten()
@@ -3170,6 +3203,11 @@ impl CoreApp {
                 }
             }
             Message::ServersFound(servers) => self.servers = Some(servers),
+            Message::ModelFile(step) => return self.file_step(step),
+            Message::Cloud(act) => return self.cloud_step(act),
+            Message::Extras(act) => return self.extras_step(act),
+            Message::Studio(act) => return self.studio_step(act),
+            Message::Work(act) => return self.work_act(act),
             Message::UseServer(kind, url)
                 if !self.busy() && !self.switching() && !self.saving =>
             {
@@ -3217,12 +3255,14 @@ impl CoreApp {
                 }
             }
             Message::EditEndpoint if !self.busy() && !self.switching() && !self.saving => {
-                self.endpoint_edit = Some(
-                    self.inference
-                        .as_ref()
-                        .map_or_else(|| self.endpoint.clone(), |e| e.base_url.clone()),
-                );
-                self.adapter = match self.inference.as_ref().map(|e| e.kind.as_str()) {
+                // The address of the engine that Core runs itself means nothing to a person.
+                let theirs = self.inference.as_ref().filter(|_| !self.runs_file());
+                self.endpoint_edit = Some(match theirs {
+                    Some(e) => e.base_url.clone(),
+                    None if self.runs_file() => "http://127.0.0.1:8080/v1".into(),
+                    None => self.endpoint.clone(),
+                });
+                self.adapter = match theirs.map(|e| e.kind.as_str()) {
                     Some("openai") => "openai",
                     Some("anthropic") => "anthropic",
                     _ => "polystrata",
@@ -3244,7 +3284,9 @@ impl CoreApp {
                     Ok(e) => {
                         self.inference = Some(e);
                         self.endpoint_edit = None;
-                        return self.connect();
+                        // Which place was left is known only now.
+                        let places = self.cloud_step(crate::cloud::Act::Look);
+                        return Task::batch([self.connect(), places]);
                     }
                     Err(e) => self.error = Some(e),
                 }
@@ -3320,7 +3362,10 @@ impl CoreApp {
                             self.selected = None;
                             self.transcript.clear();
                         }
-                        return Task::batch([focus_box(), self.load_usage(), self.find_servers()]);
+                        let file = self.file_step(crate::model_file::Step::Look);
+                        let cloud = self.cloud_step(crate::cloud::Act::Look);
+                        let starter = if self.modelless() { self.cloud_step(crate::cloud::Act::Starter) } else { Task::none() };
+                        return Task::batch([focus_box(), self.load_usage(), self.find_servers(), file, cloud, starter]);
                     }
                     Err(error) => {
                         self.provider = None;
@@ -3356,7 +3401,7 @@ impl CoreApp {
                         } else {
                             Task::batch([bottom(), focus_box()])
                         };
-                        return Task::batch([load, focus]);
+                        return Task::batch([load, focus, self.look_at_work()]);
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -3484,6 +3529,7 @@ impl CoreApp {
                 }
             }
             Message::FocusComposer => return focus_box(),
+            Message::Send if self.may_add() => return self.add_words(),
             Message::Send if self.busy() && self.has_message() => {
                 self.flash(if self.away() { "Core is still replying in another chat. Your message is kept here." } else { "Core is still replying. Your message is kept here." })
             }
@@ -3494,7 +3540,7 @@ impl CoreApp {
                     return Task::none();
                 }
                 if !self.pictures.is_empty() {
-                    if !self.sees_images() {
+                    if !self.sees_images() && self.studio.making.is_none() {
                         self.flash("This model cannot see images yet");
                         return self.handle(Message::Vision("check"));
                     }
@@ -3651,7 +3697,13 @@ impl CoreApp {
                 self.match_open = true;
                 self.endpoint_edit = None;
                 if section == "Voice" {
-                    return Task::batch([top, self.dictation(crate::assist::Dictation::Open)]);
+                    return Task::batch([top, self.dictation(crate::assist::Dictation::Open), self.studio_step(crate::studio::Act::Voice)]);
+                }
+                if section == "Images & video" {
+                    return Task::batch([top, self.studio_step(crate::studio::Act::Look)]);
+                }
+                if section == "Connectors & plugins" {
+                    return Task::batch([top, self.extras_step(crate::extras::Act::Load)]);
                 }
                 if section == "Projects & memory" {
                     return Task::batch([top, self.remember(crate::assist::Remember::Load)]);
@@ -3858,6 +3910,7 @@ impl CoreApp {
                 self.trial_detail = None;
             }
 
+            Message::Escape if self.desk_work.page && self.in_core() => self.desk_work.page = false,
             Message::Escape if self.source_panel => {
                 self.source_panel = false;
             }
@@ -4066,6 +4119,12 @@ impl CoreApp {
                     self.flash("Copied");
                     return clipboard::write(value);
                 }
+            }
+            Message::CopyReport => {
+                let server = self.inference.as_ref().map_or("none", |p| if self.runs_file() { "llama.cpp, run by Core" } else { p.kind.as_str() }).to_owned();
+                let system = format!("{} {}", std::env::consts::OS, crate::chrome::system_version());
+                self.notice = Some("The report is copied. Paste it on GitHub and read it before you send it.".into());
+                return iced::clipboard::write(crate::report::text(&system, &server));
             }
             Message::CopyDiagnostics(data) => {
                 self.flash("Diagnostics copied");
@@ -4294,7 +4353,7 @@ impl CoreApp {
             .unwrap_or_else(|| crate::sources::site(url).to_owned())
     }
 
-    fn connect(&mut self) -> Task<Message> {
+    pub fn connect(&mut self) -> Task<Message> {
         match Bridge::new(&self.endpoint) {
             Ok(bridge) => {
                 self.bridge = Some(bridge.clone());
@@ -4314,7 +4373,8 @@ impl CoreApp {
 
     pub(crate) fn load(&mut self, id: Uuid) -> Task<Message> {
         if self.away() && self.working_chat() == Some(id) {
-            return self.come_back();
+            let back = self.come_back();
+            return Task::batch([back, self.look_at_work()]);
         }
         let Some(bridge) = self.bridge.clone() else {
             return Task::none();
@@ -4432,6 +4492,7 @@ impl CoreApp {
             ask_execution: true,
             allow_execution: std::mem::take(&mut self.allow_execution),
             include_sources: self.include_sources,
+            spoken: self.studio.talk.is_some(),
             action,
             images: if consumes_draft {
                 self.pictures.iter().map(|image| image.id).collect()
@@ -4448,7 +4509,7 @@ impl CoreApp {
                 Vec::new()
             },
             settings,
-            tools: Vec::new(),
+            tools: if consumes_draft && !self.in_core() { self.studio.making.take().map(|m| m.tool().to_owned()).into_iter().collect() } else { Vec::new() },
             verification_tests: include_tests.then_some(tests),
         };
         let (task, handle) = Task::run(
@@ -4613,7 +4674,7 @@ impl CoreApp {
                         // The reader is in another chat. Nothing there moves.
                         return Task::batch([task, later]);
                     }
-                    return Task::batch([task, later, self.follow(), focus_box()]);
+                    return Task::batch([task, later, self.follow(), focus_box(), self.look_at_work()]);
                 }
             }
             Err(error) => self.abort_stream(Some(error)),
@@ -4790,6 +4851,20 @@ mod tests {
             ("first-found", 1190, 770, 1.),
             ("first-found-light", 1190, 770, 1.),
             ("first-small", 520, 560, 1.),
+            ("first-file", 1190, 770, 1.),
+            ("models-file", 1190, 1000, 1.),
+            ("models-file-light", 1190, 1000, 1.),
+            ("models-get", 1190, 1000, 1.),
+            ("models-cloud", 1190, 1000, 1.),
+            ("first-starter", 1190, 770, 1.),
+            ("extras", 1190, 1100, 1.),
+            ("studio", 1190, 800, 1.),
+            ("voice-own", 1190, 900, 1.),
+            ("made", 1190, 860, 1.),
+            ("making", 1190, 770, 1.),
+            ("talk", 1190, 770, 1.),
+            ("talk-light-answer", 700, 700, 1.),
+            ("extras-light", 700, 1300, 1.),
             ("usage", 1190, 800, 1.),
             ("usage-light", 600, 800, 1.),
             ("home", 980, 740, 1.5),
@@ -4859,6 +4934,9 @@ mod tests {
             ("privacy", 1100, 1600, 1.),
             ("core-settings-light", 1200, 1000, 1.),
             ("core-context", 1100, 760, 1.),
+            ("core-run-said", 1190, 1000, 1.),
+            ("core-changes", 1190, 860, 1.),
+            ("core-changes-light", 1000, 760, 1.),
             ("core-settings", 1200, 1000, 1.),
         ] {
             // CORE_SCENES=skim,home draws only scenes that start with one of these.
@@ -4884,6 +4962,7 @@ mod tests {
                     | "menu-edit-light"
                     | "home-light"
                     | "first-found-light"
+                    | "models-file-light"
                     | "usage-light"
                     | "skim-light"
                     | "core-done-light"
@@ -4967,7 +5046,7 @@ mod tests {
             app.provider=Some(serde_json::from_value(serde_json::json!({"online":true,"models":[{"id":"Qwen4-35B-A3B","context":32768,"capabilities":{"top_k":true,"min_p":true,"repetition_penalty":true,"seed":true,"reasoning":["default","instant","high"]}}],"engine_context":32768})).unwrap());
             if scene.starts_with("first") {
                 app.provider = Some(serde_json::from_value(serde_json::json!({"online":false,"models":[],"detail":"Could not connect to the inference provider."})).unwrap());
-                app.servers = Some(if scene == "first-none" { vec![] } else {
+                app.servers = Some(if matches!(scene, "first-none" | "first-file" | "first-starter") { vec![] } else {
                     serde_json::from_value(serde_json::json!([{"name":"Ollama","kind":"openai","base_url":"http://127.0.0.1:11434/v1","models":5,"tools":3},{"name":"LM Studio","kind":"openai","base_url":"http://127.0.0.1:1234/v1","models":1,"tools":0}])).unwrap()
                 });
             }
@@ -4996,6 +5075,60 @@ mod tests {
             } else {
                 "Appearance"
             };
+            if scene.starts_with("models-") {
+                app.inspector_open = true;
+                app.settings_section = "Models";
+            }
+            if scene == "first-file" || scene.starts_with("models-") {
+                let ready = scene.starts_with("models-file");
+                app.model_file = Some(crate::model_file::ModelFile { active: ready, model: r"D:\Models\Example-35B-Q4_K_M.gguf".into(), size: 21_166_323_776, images: true,
+                    program: if ready { r"C:\llama.cpp\llama-server.exe".into() } else { String::new() }, ..Default::default() });
+            }
+            if scene == "first-starter" || scene.starts_with("models") {
+                let service = |id: &str, name: &str, saved| crate::cloud::Service { id: id.into(), name: name.into(), base_url: format!("https://{id}/v1"), keys: "https://x".into(), saved };
+                app.desk.cloud = Some(crate::cloud::Cloud { services: vec![service("openai", "OpenAI", false), service("anthropic", "Anthropic (Claude)", true)], ..Default::default() });
+                app.desk.starter = Some(crate::cloud::Starter { graphics: 12., memory: 32., offers: vec![crate::cloud::Offer { tag: "gemma4:12b".into(), name: "Gemma 4 12B".into(), size: 8. }], ..Default::default() });
+            }
+            if scene == "models-cloud" {
+                app.inference = Some(crate::domain::Endpoint { kind: "chatgpt".into(), base_url: "https://api.openai.com/v1".into() });
+                let plan = &mut app.desk.cloud.as_mut().unwrap().chatgpt;
+                (plan.state, plan.account) = ("ready".into(), "alex@example.com".into());
+                app.desk.picked = Some(app.desk.cloud.as_ref().unwrap().services[0].clone());
+            }
+            if matches!(scene, "studio" | "voice-own") {
+                app.inspector_open = true;
+                app.settings_section = if scene == "studio" { "Images & video" } else { "Voice" };
+                let maker = |id: &str, kind: &str| crate::studio::Maker { id: id.into(), name: id.into(), kind: kind.into(), remote: false };
+                app.studio.makers = Some(crate::studio::Makers { makers: vec![maker("Z-Image", "image"), maker("Wan 2.2", "video")], image: "Z-Image".into(), video: "Wan 2.2".into(), workflows: vec!["Flux portrait".into()] });
+                app.studio.voice = Some(crate::studio::Voice { voices: vec![crate::studio::Tongue { id: "z".into(), name: "Zira - English (United States)".into() }], voice: "z".into(), rate: 1, ..Default::default() });
+            }
+            if scene == "voice-own" {
+                app.speech.status = Some(crate::domain::SpeechStatus { state: "ready".into(), done: 0, total: 0, detail: String::new() });
+            }
+            if scene == "making" {
+                app.studio.making = Some(crate::studio::Making::Image);
+            }
+            if scene.starts_with("talk") {
+                let listening = scene == "talk";
+                app.studio.talk = Some(if listening { crate::studio::Talk::Listening } else { crate::studio::Talk::Answering });
+                if listening {
+                    let (_, handle) = Task::<Message>::none().abortable();
+                    app.speech.session = Some(crate::assist::Session { phase: crate::assist::Phase::Listening, epoch: 1, settled: String::new(), partial: "What should I cook tonight".into(), level: 0.7, handle });
+                }
+            }
+            if scene.starts_with("extras") {
+                app.inspector_open = true;
+                app.settings_section = "Connectors & plugins";
+                let item = |name: &str, state: &str, detail: &str, tools: &[&str]| crate::extras::Connector { id: name.into(), name: name.into(), enabled: state != "off", state: state.into(), detail: detail.into(),
+                    place: "https://example.com/mcp".into(), remote: true, tools: tools.iter().map(|t| t.to_string()).collect(), ..Default::default() };
+                app.extras.connectors = Some(vec![item("GitHub", "ready", "", &["search_issues", "get_file", "create_issue"]), item("Linear", "sign_in", "", &[]),
+                    item("Files", "failed", "The program “npx” was not found. Install Node.js first.", &[]), item("Notion", "off", "", &[])]);
+                let skill = |name: &str, about: &str| crate::extras::Skill { name: name.into(), about: about.into(), path: "skills/a/SKILL.md".into() };
+                app.extras.plugins = vec![crate::extras::Plugin { id: "release".into(), name: "Release helper".into(), about: "Writes release notes.".into(), enabled: true, skills: vec![skill("release-notes", "")], connectors: vec!["Tracker".into()], ..Default::default() },
+                    crate::extras::Plugin { id: "my-skills".into(), enabled: true, skills: vec![skill("Weekly report", "When I ask for my weekly report")], ..Default::default() }];
+                app.extras.source = "npx -y some-server".into();
+                app.extras.writing = scene == "extras-light";
+            }
             if scene.starts_with("about") {
                 app.inspector_open = true;
                 app.settings_section = "About";
@@ -5040,7 +5173,7 @@ size: 0,
                     | "bubbles"
                     | "light-bubbles"
                     | "bubble-list"
-                    | "pictures"
+                    | "made" | "pictures"
                     | "light-pictures"
                     | "picture-need"
                     | "picture-fetch"
@@ -5064,6 +5197,7 @@ size: 0,
                 if scene.contains("picture") {
                     let refs: Vec<ImageRef> = (10..13)
                         .map(|n| ImageRef {
+                            clip: None,
                             id: Uuid::from_u128(n),
                             name: format!("photo-{n}.png"),
                         })
@@ -5081,6 +5215,13 @@ size: 0,
                     if scene == "light-pictures" {
                         chat.messages[0].images = refs;
                     }
+                }
+                if scene == "made" {
+                    let id = Uuid::from_u128(20);
+                    app.thumbs.insert(id, crate::pictures::Thumb::sample(480, 270, 170));
+                    chat.messages[0].content = "Waves at night, slow camera".into();
+                    chat.messages[1].content = String::new();
+                    chat.messages[1].images = vec![ImageRef { id, name: "Waves".into(), clip: Some("a.mp4".into()) }];
                 }
                 if scene.starts_with("skim") {
                     chat.messages[0].content = "Does the regression line fit, and what does it predict for 2014?".into();
@@ -5481,6 +5622,7 @@ size: 0,
             let handle = crate::pictures::Thumb::sample(1, 1, 0);
             (
                 ImageRef {
+                    clip: None,
                     id: Uuid::from_u128(n),
                     name: "a.png".into(),
                 },
@@ -5962,14 +6104,14 @@ size: 0,
             runs.push(ok("run_command", 400, serde_json::json!({"command":"@'\nfrom shop.cart import total\nprint(total([], 0.1))\n'@ | python -","folder":folder}), serde_json::json!({"exit_code":0,"output":"0.0"})));
         }
         let mut turn = serde_json::json!({"id":Uuid::from_u128(2),"role":"assistant","status":"running","content":"","reasoning":"x",
-            "updates":[{"text":"I’ll look at how totals are calculated first.","tools":1},{"text":"The discount leaves out shipping. A test shows it, so I’m fixing that line.","tools":5}],
+            "updates":[{"text":"I’ll look at how totals are calculated first.","tools":1},{"text":"Only orders above 50 € have this problem.","tools":3,"user":scene.starts_with("core-run-said")},{"text":"The discount leaves out shipping. A test shows it, so I’m fixing that line.","tools":5}],
             "metrics":{"core_context_tokens":{"value":11840,"source":"estimate"},"core_context_budget":{"value":22937,"source":"app"},"total_ms":{"value":74000,"source":"app"}}});
         match scene {
             "core-check" => {
                 turn["updates"].as_array_mut().unwrap().push(serde_json::json!({"text":"The work is ready. Now a second reading, by someone who only knows your request and the result.","tools":6}));
                 turn["work"] = serde_json::json!({"stage":"checking","verification":"own_tests","tests":{"command":"pytest","passed":3,"failed":0,"ok":true}});
             }
-            "core-run" | "core-run-small" | "core-run-light" | "core-away-light" | "core-away-small" | "away-new" | "away-new-light" | "away-stopped" | "away-stopped-small" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"output\":\"collected 3 items\\n..\"}"})),
+            "core-run" | "core-run-said" | "core-run-small" | "core-run-light" | "core-away-light" | "core-away-small" | "away-new" | "away-new-light" | "away-stopped" | "away-stopped-small" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"output\":\"collected 3 items\\n..\"}"})),
             "core-ask" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","approval":Uuid::nil(),"duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder,"seconds":120},"output":""})),
             "core-ask-edit" => runs.push(serde_json::json!({"name":"edit_file","ok":false,"status":"running","approval":Uuid::nil(),"duration_ms":0,"inputs":{"path":file,"old":"def shipping(items):\n    return 5","new":"def shipping(items):\n    return 0 if len(items) > 3 else 5","all":false},"output":""})),
             _ => {
@@ -5992,6 +6134,21 @@ size: 0,
         }
         app.apply_history(serde_json::from_value(serde_json::json!({"id":Uuid::nil(),"title":"Totals are wrong with a discount","kind":"core","folder":folder,"access":"edit","messages":[
             {"id":Uuid::from_u128(1),"role":"user","status":"complete","content":"The total is too high when I use a discount code. Find out why and fix it."}, turn]})).unwrap());
+        if scene == "core-run-said" {
+            app.composer = text_editor::Content::with_text("And keep the old rounding.");
+            app.desk_work.programs = serde_json::from_value(serde_json::json!([{"number":1,"command":"python -m uvicorn shop.main:app --port 8010","running":true,"seconds":83,
+                "output":"INFO:     Started server process\nINFO:     Uvicorn running on http://127.0.0.1:8010\nINFO:     GET /cart 200 OK"}])).unwrap();
+            app.desk_work.open = true;
+        }
+        if scene.starts_with("core-changes") || scene.starts_with("core-done") {
+            let _ = app.work_act(crate::work::Act::Git(Uuid::nil(), Ok(serde_json::from_value(serde_json::json!({"repository":true,"branch":"fix-discount","ahead":2,"branches":["fix-discount","main"],"files":[
+                {"path":"shop/cart.py","state":"changed","added":2,"removed":1},{"path":"shop/old_cart.py","state":"deleted","removed":48},
+                {"path":"tests/test_cart.py","state":"new","added":31},{"path":".env","state":"new","added":3,"private":true}]})).unwrap())));
+            app.desk_work.page = scene.starts_with("core-changes");
+            app.desk_work.words = text_editor::Content::with_text("Apply the discount to shipping too");
+            let _ = app.work_act(crate::work::Act::Shown(Uuid::nil(), Ok(serde_json::from_value(serde_json::json!({"path":"shop/cart.py",
+                "diff":"--- a\n+++ b\n@@ -10,4 +10,5 @@\n def total(items, discount=0):\n-    return subtotal * (1 - discount) + shipping(items)\n+    # Shipping is part of the discount since version 2.\n+    return (subtotal + shipping(items)) * (1 - discount)"})).unwrap())));
+        }
         if scene == "core-open-light" {
             app.core.toggled.insert((Uuid::from_u128(2), 7));
         }
@@ -6049,6 +6206,24 @@ size: 0,
                 {"id":Uuid::from_u128(2),"role":"assistant","status":"complete","content":"Answer","reasoning":"internal"}
             ]
         })).unwrap()
+    }
+
+    #[test]
+    fn the_model_list_leads_to_every_place_with_models() {
+        let mut app = ready();
+        assert!(app.places().is_empty());
+        let mut cloud = crate::cloud::Cloud::default();
+        cloud.chatgpt.state = "ready".into();
+        app.desk.cloud = Some(cloud);
+        let shown = |app: &CoreApp| app.places().iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(shown(&app), ["ChatGPT plan · online"]);
+        app.inference = Some(crate::domain::Endpoint { kind: "chatgpt".into(), base_url: "https://api.openai.com/v1".into() });
+        assert_eq!(shown(&app), ["Qwen 4 · on this PC"]);
+        // Also when the service does not answer and has no models to show.
+        app.provider = None;
+        assert!(matches!(app.places().remove(0).message(), Message::UseServer(kind, url) if kind == "polystrata" && url == "http://127.0.0.1:8080/v1"));
+        app.desk.cloud.as_mut().unwrap().local = Some(crate::domain::Endpoint { kind: "openai".into(), base_url: "http://127.0.0.1:11434/v1".into() });
+        assert_eq!(shown(&app), ["Local models · on this PC"]);
     }
 
     #[test]
@@ -6128,9 +6303,9 @@ size: 0,
         assert!(!app.search_open && !app.archived);
         let _ = app.update(Message::Anchored(Pop::Attach, iced::Rectangle::default()));
         let _ = app.update(Message::Step(-1));
-        assert_eq!(app.menu_index, Some(5));
+        assert_eq!(app.menu_index, Some(8));
         let _ = app.update(Message::Step(-1));
-        assert_eq!(app.menu_index, Some(3), "the dividing line is passed over");
+        assert_eq!(app.menu_index, Some(6), "the dividing line is passed over");
         let _ = app.update(Message::Escape);
         let _ = app.update(Message::ToggleMore);
         let _ = app.update(Message::Step(-1));

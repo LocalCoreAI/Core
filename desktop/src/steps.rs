@@ -51,9 +51,17 @@ pub struct Step {
 #[derive(Debug, Clone)]
 pub enum Line {
     Note(String),
+    /// What the user added while the work went on.
+    Heard(String),
     Step(Step),
     /// Several looks in a row, shown as one line.
     Group(Vec<Step>),
+}
+
+impl Line {
+    fn of(note: &crate::domain::ProgressNote) -> Self {
+        if note.user { Self::Heard(note.text.clone()) } else { Self::Note(note.text.clone()) }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +177,11 @@ impl Step {
             "read_file" => (Kind::Read, ["Reading", "Wants to read", "Read", "Could not read"]),
             "write_file" => (Kind::Edit, ["Writing", "Wants to write", "Wrote", "Could not write"]),
             "edit_file" => (Kind::Edit, ["Editing", "Wants to edit", "Edited", "Could not edit"]),
+            "run_command" if inputs["background"].as_bool() == Some(true) => (Kind::Run, ["Starting", "Wants to start in the background", "Started in the background", "Could not keep running"]),
+            "background_program" if field(inputs, "action") == "stop" => (Kind::Run, ["Stopping", "", "Stopped", "Could not stop"]),
+            "background_program" => (Kind::Run, ["Watching", "", "Looked at the output of", "Could not look at"]),
             "run_command" => (Kind::Run, ["Running", "Wants to run", "Ran", "Could not run"]),
+            "view_page" => (Kind::Web, ["Looking at", "Wants to look at", "Looked at", "Could not look at"]),
             "web_search" => (Kind::Web, ["Searching the web", "Wants to search the web", "Searched the web", "Web search failed"]),
             "read_page" => (Kind::Web, ["Opening", "Wants to open", "Opened", "Could not open"]),
             "compact" => (Kind::Tidy, ["Tidying up the context", "", "Tidied up the context", "Could not tidy up"]),
@@ -184,6 +196,8 @@ impl Step {
         };
         let mut target = match run.name.as_str() {
             "run_command" => headline(field(inputs, "command")),
+            "view_page" => field(inputs, "address").to_owned(),
+            "background_program" => format!("program {}", inputs["number"]),
             "search_text" => field(inputs, "text").to_owned(),
             "find_files" => field(inputs, "pattern").to_owned(),
             "web_search" => field(inputs, "query").to_owned(),
@@ -209,6 +223,29 @@ impl Step {
             if body.is_empty() { Detail::None } else { Detail::Text(body.to_owned()) }
         };
         match run.name.as_str() {
+            "view_page" if output["text"].is_string() => {
+                let notes: Vec<_> = output["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let clicks = inputs["steps"].as_array().map_or(0, Vec::len);
+                let mut facts = Vec::new();
+                if clicks > 0 {
+                    facts.push(if clicks == 1 { "1 action".to_owned() } else { format!("{clicks} actions") });
+                }
+                if !notes.is_empty() {
+                    facts.push(if notes.len() == 1 { "1 message".to_owned() } else { format!("{} messages", notes.len()) });
+                }
+                stat = facts.join("  ·  ");
+                let parts = [field(&output, "problem").to_owned(), notes.join("\n"), field(&output, "text").to_owned()];
+                detail = Detail::Text(parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n"));
+            }
+            "run_command" | "background_program" if output["program"].is_number() => {
+                detail = text("output");
+                if output["running"].as_bool() == Some(false)
+                    && let Some(code) = output["exit_code"].as_i64()
+                    && field(inputs, "action") != "stop"
+                {
+                    stat = format!("ended with exit {code}");
+                }
+            }
             "run_command" => {
                 detail = text("output");
                 if let Some(code) = output["exit_code"].as_i64() {
@@ -287,16 +324,6 @@ impl Step {
     fn quiet(&self) -> bool {
         self.state == State::Done && matches!(self.kind, Kind::Folder | Kind::Read | Kind::Search)
     }
-
-    /// Whether the detail is on screen before anyone asks for it.
-    pub fn opens(&self) -> bool {
-        match self.state {
-            State::Failed => true,
-            State::Running => self.kind == Kind::Run,
-            State::Done => matches!(&self.detail, Detail::Diff(lines) if lines.len() <= 24),
-            _ => false,
-        }
-    }
 }
 
 impl Work {
@@ -326,7 +353,7 @@ impl Work {
         let mut notes = turn.updates.iter().peekable();
         for (index, run) in turn.tool_runs.iter().enumerate() {
             while let Some(note) = notes.next_if(|note| note.tools <= index) {
-                work.lines.push(Line::Note(note.text.clone()));
+                work.lines.push(Line::of(note));
             }
             let output = || serde_json::from_str::<Value>(&run.output).unwrap_or(Value::Null);
             if run.name == "update_plan" {
@@ -363,7 +390,7 @@ impl Work {
                 _ => work.lines.push(Line::Step(step)),
             }
         }
-        work.lines.extend(notes.map(|note| Line::Note(note.text.clone())));
+        work.lines.extend(notes.map(Line::of));
         work
     }
 }
@@ -399,10 +426,10 @@ mod tests {
             panic!("{:?}", work.lines)
         };
         assert_eq!((a.as_str(), b.as_str(), group.len()), ("Start", "Fixing", 2));
-        assert_eq!((edit.verb, edit.stat.as_str(), edit.opens()), ("Edited", "+1 −1", true));
+        assert_eq!((edit.verb, edit.stat.as_str()), ("Edited", "+1 −1"));
         assert_eq!(edit.detail, Detail::Diff(vec![('@', "@@ -1 +1 @@".into()), ('-', "old".into()), ('+', "new".into())]));
         assert_eq!((run.verb, run.stat.as_str(), run.state), ("Ran", "exit 1  ·  1 min 1 s", State::Failed));
-        assert_eq!((denied.verb, denied.state, denied.opens()), ("You declined", State::Declined, false));
+        assert_eq!((denied.verb, denied.state), ("You declined", State::Declined));
     }
 
     #[test]
@@ -461,5 +488,17 @@ mod tests {
         assert_eq!(short("C:\\x", Some("C:\\")), "x");
         assert_eq!(short("é", Some("C:\\ab")), "é");
         assert_eq!((thousands(940.), thousands(4210.), thousands(44_900.)), ("940".into(), "4.2k".into(), "45k".into()));
+    }
+
+    #[test]
+    fn programs_in_the_background_are_named_as_such() {
+        let run = |name: &str, inputs: Value, output: Value| serde_json::json!({"name":name,"ok":true,"status":"succeeded","duration_ms":2500,"inputs":inputs,"output":output.to_string()});
+        let work = Work::of(&turn(serde_json::json!([
+            run("run_command", serde_json::json!({"command":"npm run dev","background":true}), serde_json::json!({"program":1,"running":true,"output":"ready"})),
+            run("background_program", serde_json::json!({"number":1,"action":"read"}), serde_json::json!({"program":1,"running":false,"exit_code":3,"output":""})),
+            run("background_program", serde_json::json!({"number":1,"action":"stop"}), serde_json::json!({"program":1,"running":false,"exit_code":1,"output":""}))]),
+            serde_json::json!([{"text":"Use port 90","tools":1,"user":true}])));
+        let said = work.lines.iter().map(|line| match line { Line::Step(s) => format!("{} {} {}", s.verb, s.target, s.stat), Line::Heard(w) => w.clone(), _ => String::new() }).collect::<Vec<_>>();
+        assert_eq!(said, ["Started in the background npm run dev ", "Use port 90", "Looked at the output of program 1 ended with exit 3", "Stopped program 1 "]);
     }
 }

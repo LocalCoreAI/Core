@@ -16,7 +16,7 @@ pub fn entry(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     hint(
         button(row![icon("\u{e7c9}", 15.), label].spacing(7).align_y(Alignment::Center))
             .padding([8, 11])
-            .on_press(say(Act::Open))
+            .on_press_maybe(cfg!(windows).then(|| say(Act::Open)))
             .style(move |_, state| styled(skin, ButtonLook::Line, state)),
         "Let the model use this PC  ·  Ctrl+3",
     )

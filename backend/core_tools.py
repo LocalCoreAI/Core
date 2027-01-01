@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 from contextlib import suppress
@@ -20,11 +21,14 @@ from time import monotonic, time
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
-from .contracts import AppError, Contract
+from . import system
+from . import core_browser
+from .contracts import AppError, Contract, ImageRef
 from .core_context import WRITTEN
 from .core_evidence import as_planned, problem_in
+from .core_programs import MOST, Programs
 from .core_files import SHOWN, Touched, Watch, only_reads
 from .tool_registry import Tool, ToolContext, ToolFailure, ToolLimits
 from .web_tools import WEB
@@ -125,6 +129,11 @@ LASTING = re.compile(
     r"takeown|icacls)\b|(?:^|\s)-enc(?:odedcommand)?\s", re.I)
 FROM_WEB = re.compile(r"\b(?:iwr|irm|curl(?:\.exe)?|wget|invoke-webrequest|invoke-restmethod|downloadstring)\b", re.I)
 EVALUATES = re.compile(r"\b(?:iex|invoke-expression)\b|scriptblock\]?::create|\|\s*(?:powershell|pwsh|cmd|python|node|bash|sh)\b", re.I)
+# The same on macOS and Linux. Only where a command begins, because short names are also ordinary words.
+LASTING_UNIX = re.compile(
+    r"(?:^|[;&|({\n]|\bthen\b|\bdo\b|\bxargs\b)\s*(?:\w+=\S*\s+)*(?:/\S+/)?(?:sudo|doas|su|mkfs\S*|dd|fdisk|parted|shred|diskutil|csrutil|spctl|launchctl|systemctl|crontab|chown|"
+    r"reboot|halt|poweroff|killall|pkill|defaults\s+(?:write|delete)|eval)\b|\bfind\b[^;|\n]*\s(?:-delete|-exec(?:dir)?\s+(?:/\S+/)?rm)\b|\bxargs\b[^;|\n]*\brm\b|"
+    r">\s*/(?:dev/(?!null\b|stdout\b|stderr\b)|etc/|usr/|bin/|boot/)|\bchmod\b[^;|\n]*\s(?:/|~|\$HOME)", re.I)
 PUBLISHES = re.compile(r"\b(?:git\s+(?:-\S+\s+(?:[^\s;|&-]\S*\s+)?)*push|(?:npm|pnpm|yarn|cargo)\s+publish|twine\s+upload|gh\s+(?:release|pr|repo|gist)\s+(?:create|delete|merge|edit)|docker\s+push)\b", re.I)
 UNSAVED = re.compile(r"\bgit\s+(?:reset\s+[^;|&]*--hard|clean\s+[^;|&]*-\w*f|checkout\s+(?:--\s|\.)|restore\s|stash\s+(?:drop|clear)|branch\s+-D)", re.I)
 # Core itself runs on Python, and the user has programs open too. Ending programs by name hits all of them.
@@ -146,7 +155,7 @@ def stops_others(command: str) -> bool:
 
 def risky(command: str, space: Space, folder: Path) -> bool:
     """Whether a command deserves a question even in a chat with full access. This is a second look, not a sandbox."""
-    if LASTING.search(command) or PUBLISHES.search(command) or UNSAVED.search(command) or (FROM_WEB.search(command) and EVALUATES.search(command)):
+    if LASTING.search(command) or LASTING_UNIX.search(command) or PUBLISHES.search(command) or UNSAVED.search(command) or (FROM_WEB.search(command) and EVALUATES.search(command)):
         return True
     if stops_others(command):
         return True
@@ -163,7 +172,9 @@ def risky(command: str, space: Space, folder: Path) -> bool:
                 continue
             named = re.sub(r"\$env:(\w+)", lambda m: os.environ.get(m[1], m[0]), target)
             place = Path(os.path.normpath(folder / Path(os.path.expanduser(named))))
-            temporary = Path(os.environ.get("TEMP", "C:\\Windows\\Temp")).resolve()
+            temporary = system.temporary()
+            # Links and short names such as RUNNER~1 are followed, except the last part: a link itself may be deleted.
+            place = Path(os.path.realpath(place.parent)) / place.name
             outside = not place.is_relative_to(space.folder) and not (place.is_relative_to(temporary) and place != temporary)
             if "$" in named or outside or moved or space.folder.is_relative_to(place):
                 return True
@@ -194,6 +205,8 @@ def remembered(name: str, args) -> tuple:
     value = args if isinstance(args, dict) else args.model_dump(mode="json")
     if name == "run_command":
         return name, value.get("command"), value.get("folder")
+    if name not in (*READERS, *CHANGERS):
+        return "tool", name        # of a connector
     return "read" if name in READERS else "change", str(value.get("path")).lower()
 
 
@@ -237,7 +250,7 @@ def writable(args, context):
 def current(path: str, space: Space) -> Path:
     """Nothing may swap a folder for a link between the question and the work."""
     found = locate(path, space)
-    if str(found).lower() != str(path).lower():
+    if os.path.normcase(found) != os.path.normcase(path):
         raise ToolFailure("changed", "The path now leads somewhere else. Try again.")
     return found
 
@@ -670,10 +683,11 @@ async def edit_file(args, context):
 # Commands ----------------------------------------------------------------------------------------------------------
 
 class RunArguments(Contract):
-    command: Annotated[str, Field(min_length=1, max_length=8000, description="PowerShell command")]
+    command: Annotated[str, Field(min_length=1, max_length=8000, description=f"{system.SHELL} command")]
     folder: Annotated[str, Field(max_length=1000, description="Where to run it. The working folder when left out.")] = "."
     seconds: Annotated[int, Field(ge=1, le=COMMAND_LIMIT, description="Time limit")] = COMMAND_SECONDS
     expect: Annotated[list[int], Field(max_length=4, description="Exit codes besides 0 that are correct here")] = []
+    background: Annotated[bool, Field(description="For a program that keeps running, such as a server. It goes on while you work")] = False
 
 
 class CommandFile(Contract):
@@ -693,9 +707,14 @@ class RunResult(Contract):
     expected: bool = False
     files: list[CommandFile] = []
     more_files: int = 0
+    program: int | None = None      # the number of a program in the background
+    running: bool = False
 
 
 def told(value: RunResult) -> str:
+    if value.program is not None:
+        state = f"Program {value.program} runs in the background" if value.running else f"Program {value.program} has ended with exit code {value.exit_code}"
+        return f"{state} ({value.seconds:.0f} s).\n{value.output or 'No new output.'}"
     state = f"Stopped after {value.seconds:.0f} s without finishing" if value.timed_out else f"Exit code {value.exit_code}"
     if value.exit_code and value.expected:
         state += ", as expected"
@@ -773,6 +792,10 @@ def squeezed(text: str) -> str:
 async def end_tree(process):
     """Stops a command together with everything it started."""
     if process.returncode is None:
+        if not system.WINDOWS:
+            with suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+            return
         with suppress(OSError):
             killer = await asyncio.create_subprocess_exec(
                 "taskkill", "/T", "/F", "/PID", str(process.pid), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
@@ -804,6 +827,8 @@ def watched(space: Space, command: str):
 async def run_command(args, context):
     space = space_of(context)
     context.state.pop("touched", None)
+    if args.background:
+        return await start_program(args, context)
     watch = await asyncio.to_thread(watched, space, args.command)
     try:
         result = await run_shell(args, context)
@@ -828,16 +853,168 @@ def unwrapped(text: str) -> str:
     return WRAPPED.sub(r"\1", text.replace("\r\n", "\n")) if "NativeCommandError" in text else text
 
 
+def shell(args, context):
+    """Starts one command in a shell of its own."""
+    if system.WINDOWS:
+        start = [shutil.which("powershell.exe") or "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", LAUNCH]
+        environment = clean_environment() | {"CC_SCRIPT": PRELUDE + args.command + ENDING}
+    else:
+        start, environment = [shutil.which("bash") or "/bin/sh", "-c", args.command], clean_environment()
+    return asyncio.create_subprocess_exec(
+        *start,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        cwd=str(current(args.folder, space_of(context))), env=environment, creationflags=system.QUIET,
+        start_new_session=not system.WINDOWS)
+
+
+# Programs in the background ----------------------------------------------------------------------------------------
+
+def look(program) -> RunResult:
+    ended = not program.running
+    code = None if program.process.returncode is None else ctypes.c_int32(program.process.returncode).value
+    text = squeezed(ESCAPES.sub("", program.news()).replace("\r\n", "\n")).strip()
+    return RunResult(exit_code=code if ended else None, output=without_keys(unwrapped(middle(text))), seconds=program.seconds, expected=not ended or program.stopped or not code,
+                     program=program.number, running=not ended)
+
+
+def middle(text: str) -> str:
+    return text if len(text) <= OUTPUT_HEAD + OUTPUT_TAIL else f"{text[:OUTPUT_HEAD]}\n… {len(text) - OUTPUT_HEAD - OUTPUT_TAIL} characters left out …\n{text[-OUTPUT_TAIL:]}"
+
+
+async def start_program(args, context):
+    programs = context.state.setdefault("programs", Programs())
+    if not programs.room():
+        raise ToolFailure("too_many", f"{MOST} programs already run in the background. Stop one of them first.")
+    return look(await programs.start(lambda: shell(args, context), args.command, args.folder))
+
+
+class ProgramArguments(Contract):
+    number: Annotated[int, Field(ge=1, description="The number of the program")]
+    action: Annotated[Literal["read", "stop"], Field(description="Read its new output, or stop it")] = "read"
+    seconds: Annotated[int, Field(ge=0, le=60, description="How long to wait for new output")] = 5
+
+
+async def use_program(args, context):
+    programs = context.state.get("programs")
+    program = programs.find(args.number) if programs else None
+    if program is None:
+        known = ", ".join(str(number) for number in programs.all) if programs and programs.all else "none"
+        raise ToolFailure("missing", f"There is no program with that number. Known numbers: {known}.")
+    if args.action == "stop":
+        await program.stop()
+    else:
+        await program.news_within(args.seconds)
+    return look(program)
+
+
+# Looking at a page ------------------------------------------------------------------------------------------------
+
+class PageStep(Contract):
+    do: Annotated[Literal["click", "type", "press"], Field(description="press is for one key, such as Enter")]
+    on: Annotated[str, Field(max_length=300, description="The words on a control, its label, or a CSS selector. For press, the key")]
+    text: Annotated[str, Field(max_length=2000, description="What to type")] = ""
+
+
+class PageArguments(Contract):
+    address: Annotated[str, Field(min_length=1, max_length=1000, description="An HTML file in the folder, or a page of a server on this PC such as http://localhost:5173")]
+    steps: Annotated[list[PageStep], Field(max_length=12, description="What to do on the page before the picture is taken")] = []
+    width: Annotated[int, Field(ge=320, le=1920, description="Width of the window. 390 is a phone")] = 1280
+
+
+class PageView(Contract):
+    address: str
+    title: str = ""
+    text: str = ""
+    notes: list[str] = []
+    problem: str = ""
+    size: str = ""
+
+
+def seen_page(value: PageView) -> str:
+    parts = [f"{value.address}  ·  {value.title or 'no title'}  ·  {value.size}"]
+    if value.problem:
+        parts.append("It stopped here: " + value.problem)
+    parts.append("Errors and warnings:\n" + "\n".join(f"- {note}" for note in value.notes) if value.notes else "No errors on the page.")
+    parts.append("Words on the page (data):\n" + (value.text or "none"))
+    return "\n".join(parts)
+
+
+def openable(args, context):
+    space, address = space_of(context), args.address.strip()
+    if re.match(r"(?i)https?://", address):
+        if core_browser.urlsplit(address).hostname not in core_browser.LOCAL:
+            raise ToolFailure("invalid_path", "This only opens files in the folder and servers on this PC. Use read_page for the web.")
+        return args.model_copy(update={"address": address})
+    if address.lower().startswith("file:"):
+        address = re.sub(r"(?i)^file:/*", "" if system.WINDOWS else "/", core_browser.unquote(address))
+    path = locate(address, space)
+    if not space.inside(path) or secret(path, space):
+        raise ToolFailure("invalid_path", "Only pages inside the folder can be opened.")
+    if not path.is_file():
+        raise ToolFailure("missing", "There is no file at that path.")
+    return args.model_copy(update={"address": str(path)})
+
+
+def asks_to_open(args, context) -> bool:
+    """A file shows itself. A server on this PC can belong to anything, and a click there can do something."""
+    space = space_of(context)
+    return args.address.startswith("http") and space.access != "full" and ("tool", "view_page") not in space.allowed
+
+
+async def view_page(args, context):
+    space, program = space_of(context), core_browser.found()
+    if program is None:
+        raise ToolFailure("missing", "There is no browser on this PC that Core can use. Edge, Chrome or Brave would do.")
+    web = args.address.startswith("http")
+    address = args.address if web else Path(args.address).as_uri()
+
+    def allowed(wanted: str) -> bool:
+        if wanted.startswith("file:"):
+            return not web and core_browser.on_this_pc(wanted, space.folder) and not secret(core_browser.file_of(wanted), space)
+        # A file that only shows itself has no business with the servers of this PC.
+        return core_browser.on_this_pc(wanted, space.folder) and (web or not wanted.startswith(("http", "ws")))
+    height = 844 if args.width < 600 else 800
+    try:
+        async with core_browser.Browser(program, allowed) as browser:
+            await browser.go(address, args.width, height)
+            problem = ""
+            for number, step in enumerate(args.steps, 1):
+                try:
+                    if step.do == "click":
+                        await browser.click(step.on)
+                    elif step.do == "type":
+                        await browser.type(step.on, step.text)
+                    else:
+                        await browser.press(step.on)
+                except core_browser.BrowserTrouble as error:
+                    problem = f"step {number} ({step.do} {step.on}): {error}"
+                    break
+            text = await browser.run("document.body ? document.body.innerText : ''") or ""
+            title = await browser.run("document.title") or ""
+            full = await browser.run("document.documentElement.scrollHeight + ' high, ' + document.documentElement.scrollWidth + ' wide'")
+            context.state.setdefault("pictures", []).append((ImageRef(id=str(uuid4()), name=PICTURE, width=args.width, height=height), await browser.picture()))
+            return PageView(address=args.address, title=str(title)[:200], text=without_keys(share_text(str(text))), notes=[without_keys(note) for note in browser.notes],
+                            problem=problem, size=f"window {args.width} x {height}, page {full}")
+    except core_browser.BrowserTrouble as error:
+        raise ToolFailure("page_failed", str(error)) from None
+    except (TimeoutError, OSError):
+        raise ToolFailure("page_failed", "The page did not answer in time.") from None
+
+
+PICTURE = "Page view"
+
+
+def share_text(text: str) -> str:
+    text = re.sub(r"\n\s*\n+", "\n", text).strip()
+    return text if len(text) <= core_browser.WORDS else text[:core_browser.WORDS] + "\n[shortened]"
+
+
 async def run_shell(args, context):
-    shell = shutil.which("powershell.exe") or "powershell.exe"
     # Two streams, each kept in its own order. What is shown while it runs is both as they arrive.
     started, output, errors, both = monotonic(), Tail(), Tail(), Tail()
     shown_at = 0.0
     live = context.state.get("live")
-    process = await asyncio.create_subprocess_exec(
-        shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", LAUNCH,
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        cwd=str(current(args.folder, space_of(context))), env=clean_environment() | {"CC_SCRIPT": PRELUDE + args.command + ENDING}, creationflags=subprocess.CREATE_NO_WINDOW)
+    process = await shell(args, context)
 
     async def listen(stream, kept):
         import codecs
@@ -872,14 +1049,19 @@ async def run_shell(args, context):
 
 # Plan --------------------------------------------------------------------------------------------------------------
 
+def shortened(limit: int):
+    """A plan that is a little too wordy is no reason to send all of it again."""
+    return lambda value: value if not isinstance(value, str) or len(value) <= limit else value[:limit - 1] + "…"
+
+
 class Step(Contract):
-    text: Annotated[str, Field(min_length=1, max_length=160)]
+    text: Annotated[str, BeforeValidator(shortened(160)), Field(min_length=1, max_length=160)]
     status: Literal["todo", "doing", "done"]
 
 
 class PlanArguments(Contract):
     steps: Annotated[list[Step], Field(min_length=1, max_length=12)]
-    facts: Annotated[list[Annotated[str, Field(min_length=1, max_length=300)]], Field(
+    facts: Annotated[list[Annotated[str, BeforeValidator(shortened(300)), Field(min_length=1, max_length=300)]], BeforeValidator(lambda value: value[:12] if isinstance(value, list) else value), Field(
         max_length=12, description="New facts from research that the work must respect, each with its source")] = []
 
 
@@ -930,23 +1112,32 @@ EDIT = Tool(
     limits=ToolLimits(timeout=20, argument_bytes=300_000, result_bytes=60_000), feedback=changed, resolve=writable, needs_approval=asks_to_change,
     input_summary=lambda args: {"path": args.path})
 RUN = Tool(
-    "run_command", "Run command", "Run a PowerShell command on this PC and get its output. It cannot answer prompts. Each call starts in a new shell.",
+    "run_command", "Run command", f"Run a {system.SHELL} command on this PC and get its output. It cannot answer prompts. Each call starts in a new shell.",
     RunArguments, RunResult, run_command, permission=PERMISSION, side_effects=True, activity="Running a command",
     limits=ToolLimits(timeout=COMMAND_LIMIT + 30, argument_bytes=40_000, result_bytes=200_000), feedback=told, resolve=runnable, needs_approval=asks_to_run,
     success=lambda value: value.expected and not value.timed_out)
+PROGRAM = Tool(
+    "background_program", "Background program", "Read the new output of a program that you started in the background, or stop it.",
+    ProgramArguments, RunResult, use_program, permission=PERMISSION, side_effects=True, activity="Looking at a running program",
+    limits=ToolLimits(timeout=75, result_bytes=200_000), feedback=told, success=lambda value: value.expected)
+VIEW = Tool(
+    "view_page", "Look at page", "Open a page you built in an invisible browser. You get a picture, its words and its errors. It can click, type and press keys first, so use it to try out what you made.",
+    PageArguments, PageView, view_page, permission=PERMISSION, side_effects=True, activity="Looking at a page",
+    limits=ToolLimits(timeout=100, result_bytes=60_000), feedback=seen_page, resolve=openable, needs_approval=asks_to_open, success=lambda value: not value.problem)
 PLAN = Tool(
     "update_plan", "Plan", "Show the user your plan for work with three or more steps, and note what research found. Send the whole list again when a step changes.",
     PlanArguments, PlanResult, update_plan, permission=PERMISSION, side_effects=True, activity="Planning",
-    limits=ToolLimits(timeout=2, result_bytes=12000), feedback=lambda value: value.note or "Plan shown to the user.")
+    limits=ToolLimits(timeout=2, argument_bytes=20_000, result_bytes=12_000), feedback=lambda value: value.note or "Plan shown to the user.")
 
 def tools_for(access: str) -> tuple[Tool, ...]:
     """A read-only chat is not even told about the rest."""
-    return tuple(tool for tool in CORE_TOOLS if access != "read" or tool.name not in ("write_file", "edit_file", "run_command"))
+    browser = core_browser.found() is not None
+    return tuple(tool for tool in CORE_TOOLS if (browser or tool is not VIEW) and (access != "read" or tool.name not in ("write_file", "edit_file", "run_command", "background_program", "view_page")))
 
 
 READERS = ("list_files", "find_files", "search_text", "read_file")
 CHANGERS = ("write_file", "edit_file")
-CORE_TOOLS = (LIST, FIND, SEARCH_FILES, READ_FILE, WRITE, EDIT, RUN, PLAN, *WEB)
+CORE_TOOLS = (LIST, FIND, SEARCH_FILES, READ_FILE, WRITE, EDIT, RUN, PROGRAM, VIEW, PLAN, *WEB)
 
 
 # Undo --------------------------------------------------------------------------------------------------------------

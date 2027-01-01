@@ -1,10 +1,10 @@
-Core 0.1.0 Alpha 10
+Core 0.1.0 Alpha 11
 
 This early Windows build is for testing. Close any running Core session first. Back up your existing Core folder in %LOCALAPPDATA% before trying this build.
 
 Setup installs the desktop app, its local service and an isolated Python worker for this Windows account. Model files and the inference engine are separate. Start one on this PC, such as Ollama, LM Studio or PolyStrata, and Core shows a Connect button for it.
 
-New since Alpha 9: Pilot (beta) lets the model use this PC with the mouse and keyboard. It is early and makes mistakes. Watch it while it works. Esc stops it.
+New in this version: talking with Core, pictures and video, ChatGPT and other services, connectors, plugins and better memory. Pilot (beta) lets the model use this PC with the mouse and keyboard. It makes mistakes, so watch it while it works. Esc stops it.
 
 Core uses your existing local profile. Chats and backups are stored in plaintext. Uninstalling removes the application and leaves your profile and models in place.
 

@@ -1,15 +1,16 @@
 ---
-name: Alpha bug
-about: Report a reproducible problem in Core
-title: "[Alpha] "
+name: Something does not work
+about: Tell us what went wrong
+title: ""
+labels: bug
 ---
 
-**Build and Windows version**
+<!-- In Core, press Settings → About → Copy report, and paste it over this text. Remove private text before you send it. -->
 
-**Provider and model, if relevant**
+**What happened**
 
-**Steps using sample data**
+**What I did before**
 
-**Expected and observed behavior**
+**Core version, Windows version and graphics card**
 
-Remove private text, credentials and local account paths before attaching screenshots.
+**Model and the program that runs it**

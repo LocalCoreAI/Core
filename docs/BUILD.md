@@ -1,4 +1,12 @@
-# Windows build
+# Build Core
+
+## macOS and Linux (early)
+
+`tools/run.sh` makes a Python environment, builds the app and starts it. You need Rust and Python 3.14, and on Linux the packages for OpenSSL, Wayland and xkbcommon. Pilot, dictation, the isolated Python worker, automatic updates and a ready-made package are missing. GitHub builds the app and runs the service tests on both systems, but nobody has used it there for real yet. Reports and fixes are welcome.
+
+What differs between systems is in `backend/system.py` and behind `cfg(windows)` in the app.
+
+## Windows
 
 Use Windows x64 with Visual Studio C++ Build Tools, the Windows SDK including rc.exe, Rust 1.100.1 MSVC, PowerShell 7 and Inno Setup 6.7.3. Use a developer shell. The checked-in lockfile pins Rust dependencies.
 
@@ -21,7 +29,7 @@ The script verifies the runtime kit, builds the native executable, assembles the
 
 Installed copies look for a GitHub release that is not a draft, has a higher version than their own and includes the matching Setup file.
 
-1. Set the version in `desktop/Cargo.toml`, `desktop/Core.rc` (text and FILEVERSION) and `backend/mcp.py`. Add a `CHANGELOG.md` section. A native test fails if they disagree. Use `X.Y.Z`, or `X.Y.Z-alpha.N`, `-beta.N` or `-rc.N`.
+1. Set the version in `desktop/Cargo.toml`, `desktop/Core.rc` (text and FILEVERSION) and `backend/__init__.py`. Add a `CHANGELOG.md` section. A native test fails if they disagree. Use `X.Y.Z`, or `X.Y.Z-alpha.N`, `-beta.N` or `-rc.N`.
 2. Run the tests and Build.ps1. Create a draft release tagged `vVERSION`, attach `Core-Setup-VERSION-x64.exe` with its unchanged name, then publish. Final versions are only offered other final versions.
 3. The repository must be public for updates to work. Core sends no GitHub credentials.
 

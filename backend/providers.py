@@ -1,5 +1,7 @@
 import json
+import re
 from collections.abc import AsyncIterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from urllib.parse import urlsplit, urlunsplit
@@ -19,6 +21,7 @@ class ProviderError(AppError):
 @dataclass(frozen=True)
 class ToolReasoning:
     text: str
+    raw: dict | None = None      # what a service on the internet wants back unchanged
 
 
 ReplayItem = PromptMessage | ToolReasoning | ToolCall | ToolOutput
@@ -116,10 +119,10 @@ def usage_metrics(usage: dict, timings: dict) -> Metrics:
     return metrics
 
 
-async def sse_data(response: httpx.Response) -> AsyncIterator[dict]:
+async def sse_data(source: AsyncIterator[str]) -> AsyncIterator[dict]:
     lines: list[str] = []
     size = 0
-    async for line in response.aiter_lines():
+    async for line in source:
         if line.startswith("data:"):
             size += len(line)
             if size > 8 * 1024 * 1024:
@@ -142,6 +145,28 @@ async def sse_data(response: httpx.Response) -> AsyncIterator[dict]:
         raise ProviderError("The provider stream ended mid-event.", 502)
 
 
+class NoStream(Exception):
+    """The answer is something else than a stream. Holds its beginning."""
+
+
+async def stream_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """The lines of an event stream. Some services send one without saying so in the header, so the content decides."""
+    named, begun, other, size = "text/event-stream" in response.headers.get("content-type", ""), False, [], 0
+    async for line in response.aiter_lines():
+        if named or begun:
+            yield line
+        elif not other and re.match(r"\ufeff?(?:data|event|id|retry)?:", line):
+            begun = True
+            yield line.removeprefix("\ufeff")
+        elif line.strip():
+            other.append(line)
+            size += len(line)
+            if size > 100_000:
+                break
+    if not named and not begun:
+        raise NoStream("\n".join(other))
+
+
 class OpenAIProvider:
     def __init__(self, client: httpx.AsyncClient, config: ProviderConfig, key: str = ""):
         self.client = client
@@ -153,19 +178,40 @@ class OpenAIProvider:
         self.origin = urlunsplit((url.scheme, url.netloc, "", "", ""))
         self.pictures: dict[str, str] = {}
         self.headers = {"Authorization": f"Bearer {key}"} if key else {}
+        # Holds a request while Core renews its own engine. Other servers have none.
+        self.turn = lambda writes: nullcontext()
+
+    def failure(self, status: int, raw: bytes = b"") -> ProviderError:
+        return _provider_http_error(status)
+
+    def unstreamed(self, said: str, kind: str) -> ProviderError:
+        """The request was accepted, but no stream came back."""
+        try:
+            body = json.loads(said)
+        except ValueError:
+            body = None
+        if isinstance(body, dict) and (body.get("error") or body.get("detail")):
+            return self.failure(400, said.encode())
+        sent = kind.split(";")[0][:60] or "something without a type" if said else "nothing"
+        return ProviderError(f"The model service accepted the request but did not stream an answer. It sent {sent}.", 502)
+
+    async def ready(self):
+        """Runs before every request."""
 
     async def _json(self, method: str, url: str, body: dict | None = None, *, optional: bool = False,
                     timeout: float = 10) -> dict:
+        await self.ready()
         try:
-            response = await self.client.request(
-                method, url, json=body, headers=self.headers, timeout=httpx.Timeout(timeout, connect=3)
-            )
+            async with self.turn(method == "POST"):
+                response = await self.client.request(
+                    method, url, json=body, headers=self.headers, timeout=httpx.Timeout(timeout, connect=3)
+                )
         except httpx.RequestError as error:
             raise _transport_error(error) from error
         if response.status_code != 200:
             if optional and response.status_code in (404, 405, 501):
                 return {}
-            raise _provider_http_error(response.status_code)
+            raise self.failure(response.status_code, response.content)
         try:
             data = response.json()
         except ValueError:
@@ -223,8 +269,9 @@ class OpenAIProvider:
         return {"max_tokens": settings.max_tokens, **self.sampling(settings)}
 
     async def _events(self, path: str, body: dict) -> AsyncIterator[dict]:
+        await self.ready()
         try:
-            async with self.client.stream(
+            async with self.turn(True), self.client.stream(
                 "POST", self.base_url + path, json=body, headers=self.headers
             ) as response:
                 # Older compatible servers implement streaming but reject the optional usage flag.
@@ -233,14 +280,15 @@ class OpenAIProvider:
                     if b"stream_options" in raw.lower() or b"include_usage" in raw.lower():
                         fallback = {key: value for key, value in body.items() if key != "stream_options"}
                     else:
-                        raise _provider_http_error(response.status_code)
+                        raise self.failure(response.status_code, raw)
                 else:
                     if response.status_code != 200:
-                        raise _provider_http_error(response.status_code)
-                    if "text/event-stream" not in response.headers.get("content-type", ""):
-                        raise ProviderError("The inference provider did not open an SSE stream.", 502)
-                    async for event in sse_data(response):
-                        yield event
+                        raise self.failure(response.status_code, await response.aread())
+                    try:
+                        async for event in sse_data(stream_lines(response)):
+                            yield event
+                    except NoStream as other:
+                        raise self.unstreamed(str(other), response.headers.get("content-type", "")) from None
                     return
             async for event in self._events(path, fallback):
                 yield event

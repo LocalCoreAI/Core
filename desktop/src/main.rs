@@ -4,21 +4,27 @@ mod app;
 mod assist;
 mod bridge;
 mod chrome;
+mod cloud;
+mod extras;
 mod day;
 mod domain;
 mod flight;
 mod greetings;
 mod math;
+mod model_file;
 mod ocr;
 mod pictures;
+mod report;
 #[cfg(windows)]
 mod pilot;
 mod sources;
 mod space;
 mod sse;
 mod steps;
+mod studio;
 mod update;
 mod view;
+mod work;
 
 use iced::{Font, Size, window};
 
@@ -88,6 +94,11 @@ fn main() -> iced::Result {
         }
         return Ok(());
     }
+    #[cfg(not(windows))]
+    if !check && std::env::var_os("CORE_SESSION").is_none() {
+        eprintln!("Start Core with tools/run.sh, which also starts its service.");
+        std::process::exit(2);
+    }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--check-client")
@@ -120,6 +131,7 @@ fn main() -> iced::Result {
             std::process::exit(1);
         });
     }
+    report::watch();
     let _ = tracing_subscriber::fmt().with_ansi(false).try_init();
     iced::application(app::CoreApp::boot, app::CoreApp::update, view::render)
         .title("Core")

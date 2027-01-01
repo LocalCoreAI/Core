@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, ValidationInfo, field_validator, model_validator
 
 
 class Contract(BaseModel):
@@ -115,14 +115,19 @@ class Settings(Contract):
 
 
 class ProviderConfig(Contract):
-    kind: Literal["polystrata", "openai", "anthropic"] = "polystrata"
+    kind: Literal["polystrata", "openai", "anthropic", "cloud", "chatgpt"] = "polystrata"
     base_url: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] = (
         "http://127.0.0.1:8080/v1"
     )
 
+    @property
+    def remote(self) -> bool:
+        """Whether chats leave this PC."""
+        return self.kind in ("cloud", "chatgpt")
+
     @field_validator("base_url")
     @classmethod
-    def local_endpoint(cls, value: str) -> str:
+    def endpoint(cls, value: str, info: ValidationInfo) -> str:
         if any(char.isspace() or ord(char) < 32 for char in value) or "\\" in value:
             raise ValueError("Enter a valid local inference URL.")
         try:
@@ -130,6 +135,13 @@ class ProviderConfig(Contract):
             valid_port = url.port is None or 1 <= url.port <= 65535
         except ValueError:
             raise ValueError("Enter a valid local inference URL.") from None
+        if info.data.get("kind") in ("cloud", "chatgpt"):
+            if (url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None
+                    or url.query or url.fragment or not valid_port):
+                raise ValueError("Enter an address that starts with https://, without a key in it.")
+            if info.data["kind"] == "chatgpt" and value.rstrip("/") != "https://api.openai.com/v1":
+                raise ValueError("A ChatGPT plan works only with OpenAI.")
+            return value.rstrip("/")
         if (
             url.scheme not in ("http", "https")
             or url.hostname not in ("127.0.0.1", "localhost", "::1")
@@ -220,6 +232,7 @@ class ImageRef(Contract):
     name: Annotated[str, StringConstraints(max_length=200)] = "Image"
     width: Annotated[int, Field(ge=1, le=20000)]
     height: Annotated[int, Field(ge=1, le=20000)]
+    clip: str | None = None         # the video that this picture is the first frame of
 
 
 class FileRef(Contract):
@@ -255,6 +268,8 @@ class Generate(Contract):
     ask_execution: bool = False
     allow_execution: bool = False
     include_sources: bool = True
+    # The person talks with Core and hears the reply.
+    spoken: bool = False
     mode: Literal["send", "edit", "regenerate", "continue"] = "send"
     content: Text | None = None
     message_id: UUID | None = None
@@ -315,6 +330,7 @@ class ProgressNote(Contract):
     """A line the model wrote before using tools. `tools` is how many calls came before it."""
     text: str
     tools: int
+    user: bool = False      # the user said this while the work was going on
 
 
 class ToolRun(Contract):
@@ -447,6 +463,27 @@ class NewConversation(Contract):
     kind: Space = "thread"
     folder: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
     access: Access = "edit"
+
+
+class Said(Contract):
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20_000)]
+
+
+GitPath = Annotated[str, StringConstraints(min_length=1, max_length=1000, pattern=r"^[^\x00]+$")]
+
+
+class GitFile(Contract):
+    path: GitPath
+
+
+class GitCommit(Contract):
+    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=5000, pattern=r"^[^\x00]+$")]
+    paths: Annotated[list[GitPath], Field(min_length=1, max_length=300)]
+
+
+class GitBranch(Contract):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    new: bool = False
 
 
 class CoreChange(Contract):

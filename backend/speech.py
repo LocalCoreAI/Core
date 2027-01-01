@@ -17,6 +17,7 @@ import httpx
 from pydantic import Field
 
 from .contracts import AppError, Contract
+from .system import QUIET
 from .network import offline
 from .resources import GB, Part
 
@@ -192,7 +193,7 @@ class Speech(Part):
         self.child = await asyncio.create_subprocess_exec(
             sys.executable, "-I", "-B", str(script), str(self.root / "runtime"), str(self.root / "model"), str(self.root / "vad" / "silero_vad.onnx"), str(threads),
             cwd=script.parent, env={key: os.environ[key] for key in ("SystemRoot", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA") if key in os.environ},
-            creationflags=0x08000000, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=1 << 22)
+            creationflags=QUIET, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=1 << 22)
         first = await self.next(60)
         if first["event"] != "ready":
             await self.release()

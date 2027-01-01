@@ -16,6 +16,11 @@ A Core request runs in these stages. None of them is a fixed extra round of the 
 The working context, with the facts Core recorded, is saved after every step, so an interrupted request can go on.
 
 - `core_tools.py` has the file and command tools, the access rules, backups and undo.
+- `core_rules.py` counts the rules of a request and of the documents it names. From 16 on, Core lets the model think the whole program through before the first code, up to 24,576 tokens that all steps until then share, and does not take a second draft of the same code for a loop. Later steps of such work may think longer as well.
+- `core_programs.py` keeps programs running between steps and replies, in a Windows job that ends with Core. Undo does not cover files that they change.
+- `core_browser.py` opens pages for `view_page` in a Chromium browser of this PC, without a window and with an empty profile. Requests are filtered, and names and addresses other than this PC lead nowhere. The model gets a picture if it can see, and the last one is shown under the reply.
+- `core_git.py` is the Git page. Only the user calls it. Looking never starts hooks or outside diff programs, a commit runs the hooks of the project.
+- Words that the user sends during a reply (`/api/generations/{id}/say`) join the request between two steps (`Turn.hear`).
 - `core_files.py` compares the folder before and after a command. It copies files first unless the command only reads, and hands the originals of changed files to undo. Looking and copying have time limits, so files in a very large folder can end up listed without a copy.
 - `core_agent.py` runs one task: think, call tools, ask for approval, continue. It reports each step as a tool run, and `steps.rs` turns those into the timeline.
 - `core_context.py` keeps the request under a token limit. It first clears old tool results, then asks the model for a summary. Your requests, changed files and commands are kept as an exact list by plain code. The state is saved in the `core_context` table, and the chat on screen stays complete.
@@ -31,6 +36,20 @@ The working context, with the facts Core recorded, is saved after every step, so
 ## Model servers
 
 PolyStrata has its own adapter (`backend/providers.py`). Ollama, LM Studio, llama.cpp and others share one (`backend/llama.py`). It asks each server in its own way which models can use tools, see images or skip thinking, and how large the context is. Ollama names the context only for a loaded model, so Core loads the model with a tiny request first. Without any answer, Core counts on 4,096 tokens. `/api/provider/find` looks for servers on this PC.
+
+Services on the internet are in `backend/cloud.py`: ChatGPT sign-in, and API keys for OpenAI, Claude, Gemini and compatible services. Keys and sign-ins are kept by `backend/vault.py`. `backend/starter.py` suggests a first model by graphics memory.
+
+## Memory
+
+`learn.py` waits until a Thread chat is quiet, then asks the model for at most three lasting facts, each with a quote. Code decides what stays: the quote must be the user's, and secrets, private matters and passing states are dropped. `memory.py` ranks by words, topic, age and use, and only what fits the question is sent. Memories the user wrote are never replaced.
+
+## Add-ons
+
+`connectors.py` speaks MCP with programs and remote servers, including their sign-in. Their tools join the ordinary tool list with the permission `mcp`. With more than 16, only those that fit the request are offered. `plugins.py` installs skills and connectors, and gives the model `use_skill`.
+
+## Pictures, video and voice
+
+`create.py` finds ComfyUI and Stable Diffusion WebUI on their usual ports and sends them a workflow. **Create image** skips the chat model. `voice.py` cuts a growing reply into sentences and passes them to `voice_worker.py`, a small process that uses the Windows voices. `studio.rs` runs the conversation: listen, stop the microphone, send, wait until it is quiet, listen again.
 
 ## Tools
 
@@ -96,6 +115,10 @@ The chat model is the only one on the graphics card. Speech, scans, files and im
 ## Data
 
 One SQLite database (`store.py`) with numbered migrations. Core copies the database before it upgrades it.
+
+## Running a model file
+
+`backend/own_engine.py` starts `llama-server` for a GGUF file. The setting holds a fixed address that means "the engine Core runs", and `Manager.route` replaces it with the real port and key, which are new at every start. The key goes through the environment, not the command line. A Windows job object ends the server together with Core, also after a crash. `facts()` reads only the first values of a file, to refuse wrong files in plain words and to know the longest context. If the part for images does not fit, the model starts without it. The version Core downloads is fixed in the source with its SHA-256.
 
 ## What the engine remembers
 

@@ -13,8 +13,10 @@ from uuid import uuid4
 import httpx
 from pydantic import Field
 
+from . import __version__
 from . import sandbox
 from .contracts import Contract
+from .system import QUIET
 from .tool_registry import Tool, ToolLimits, ToolFailure, unique_fields, reject_constant, compact
 
 VERSION = "2025-06-18"
@@ -46,7 +48,7 @@ async def exchange(send, name, query):
                 and "method" not in reply and isinstance(reply.get("result"),dict))
         return reply["result"]
     info = await rpc("initialize",dict(protocolVersion=VERSION,capabilities={},
-                                       clientInfo=dict(name="Core",version="0.1.0-alpha.10")),1)
+                                       clientInfo=dict(name="Core",version=__version__)),1)
     require(info.get("protocolVersion")==VERSION and isinstance(info.get("capabilities"),dict)
             and isinstance(info["capabilities"].get("tools"),dict))
     await rpc("notifications/initialized",{},None)
@@ -121,7 +123,7 @@ async def isolated_stdio(program):
                 "--user=65534:65534","--log-driver=none","--entrypoint=/usr/bin/timeout",sandbox.IMAGE,
                 "--kill-after=1s","18s","/usr/local/bin/python","-I","-B","-u","-c",bootstrap,
                 env={k:os.environ[k] for k in ("SystemRoot","WINDIR") if k in os.environ},
-                creationflags=0x08000000,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
+                creationflags=QUIET,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,limit=LIMIT)
             process.stdin.write(json.dumps(program).encode()+b"\n")
             async def send(message):

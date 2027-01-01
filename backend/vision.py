@@ -1,8 +1,11 @@
 """Optional image reading for the local model.
 
-There are two readers. The one for Radeon RX 9000 cards reads a picture in 0.1 to 0.2 seconds and keeps 1.3 GB of graphics
-memory, which makes the model write about 3 percent slower. The one for the processor takes 1 to 3 seconds. It starts when a picture
-arrives and stops when idle. The engine uses it by itself when the first one cannot start or finds no room.
+There are two readers. The one for Radeon RX 9000 cards reads a picture in 0.1 to 0.2 seconds and takes 1.5 GB of graphics
+memory. The one for the processor takes 1 to 3 seconds. The engine uses it by itself when the first one cannot start or finds
+no room.
+
+On a card with 16 GB the reader is there from the start. The model is as fast beside it (99 and 105 tokens per second), and making room for it in
+the middle of a task took 17 seconds and left the model slower than before. On a smaller card it starts with the first picture and stops when idle.
 """
 import asyncio
 import hashlib
@@ -15,6 +18,7 @@ from pydantic import BaseModel
 from .contracts import AppError
 from .images import READER_TOKENS
 from .network import offline
+from .starter import graphics
 
 READER = Path(__file__).resolve().parents[1]/"vision/strata-vision.exe"
 GPU_READER = READER.with_name("strata-vision-hip.exe")
@@ -25,6 +29,9 @@ SOURCE = ("https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/resolv
           "e7d39139c8de44ba535ae9b10c56bfa34870f160/" + NAME)
 
 
+ROOM_MIB = 1536   # what it takes on the card (1,480 MiB). The usual 2,048 pushed out more experts and took longer
+STAYS_GB = 14     # a card this large has room for the reader and the model at the same time
+IDLE = 180        # seconds without a picture until the reader gives its memory back
 fast = False      # the engine that runs now reads pictures on the graphics card
 
 
@@ -54,6 +61,8 @@ def section(profile) -> dict | None:
              "threads":max(2,min(12,(os.cpu_count() or 8)//2)),"max_tokens":READER_TOKENS}
     if profile.get("backend") == "hip" and GPU_READER.is_file() and libraries(profile):
         found.update(exe=str(GPU_READER),cpu_exe=str(READER),gpu=True)
+        if graphics() < STAYS_GB:
+            found.update(elastic=True,elastic_idle_s=IDLE,elastic_mib=ROOM_MIB)
     return found
 
 

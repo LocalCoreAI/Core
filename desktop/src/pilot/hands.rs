@@ -53,7 +53,7 @@ pub fn point(x: i32, y: i32) -> Result<(), Failure> {
 }
 
 /// A short glide, so that the user can follow where the pointer goes.
-fn glide(x: i32, y: i32) -> Result<(), Failure> {
+pub fn glide(x: i32, y: i32) -> Result<(), Failure> {
     let mut from = POINT::default();
     let _ = unsafe { GetCursorPos(&mut from) };
     // A longer way takes longer, up to a quarter of a second. A jump is hard to follow.

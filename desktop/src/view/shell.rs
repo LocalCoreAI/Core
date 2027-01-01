@@ -83,15 +83,14 @@ pub fn title_bar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     container(bar).width(Fill).style(move |_| flat(skin.panel, 0.)).into()
 }
 
-/// A date, a folder or "Pinned". The line and the room above keep it apart from the chats.
+/// A date, a folder or "Pinned". The room above keeps it apart from the chats.
 fn heading(code: Option<&'static str>, label: String, first: bool, skin: Skin) -> Element<'static, Message> {
     container(
         row![
-            code.map(|code| icon(code, 12.).color(skin.ink)),
-            text(label).size(13).font(semibold()).color(skin.ink).wrapping(text::Wrapping::None),
-            container(Space::new().height(1)).width(Fill).style(move |_| flat(skin.line, 0.)),
+            code.map(|code| icon(code, 12.).color(skin.muted)),
+            text(label).size(13).color(skin.muted).wrapping(text::Wrapping::None),
         ]
-        .spacing(9)
+        .spacing(8)
         .align_y(Alignment::Center),
     )
     .padding(iced::Padding { top: if first { 8. } else { 22. }, right: 10., bottom: 7., left: 10. })
@@ -326,7 +325,7 @@ pub fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let new = button(
         row![
             container(icon("\u{e70f}", 16.)).center_x(20),
-            text("New chat").size(15).font(semibold()).width(Fill),
+            text("New chat").size(15).width(Fill),
             text("Ctrl+N").size(12.5).color(skin.muted)
         ]
         .spacing(10)
@@ -337,8 +336,7 @@ pub fn sidebar(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     .on_press_maybe(app.can_browse().then_some(Message::Create))
     .style(move |_, state| button::Style {
         text_color: skin.ink,
-        border: border::rounded(12),
-        ..styled(skin, ButtonLook::Line, state)
+        ..styled(skin, ButtonLook::Quiet, state)
     });
     container(
         column![

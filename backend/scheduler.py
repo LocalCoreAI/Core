@@ -11,6 +11,7 @@ class BackgroundQueue:
         self.wake = asyncio.Event()
         self.active = None
         self.key = None
+        self.others = []        # more background work that steps aside
 
     def start(self, handler, task_handler=None):
         with self.store.connection() as db:
@@ -31,6 +32,8 @@ class BackgroundQueue:
             return [dict(row) for row in db.execute("SELECT * FROM work ORDER BY created DESC LIMIT 100")]
 
     async def preempt(self):
+        for step_aside in self.others:
+            await step_aside()
         if job := self.active:
             job.cancel()
             with suppress(asyncio.CancelledError):

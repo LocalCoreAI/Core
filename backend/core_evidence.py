@@ -164,6 +164,8 @@ class Ledger:
             self.researched += run.ok
         elif run.name in ("write_file", "edit_file"):
             return self.change(str(value.get("path") or inputs.get("path")), run, value, text)
+        elif value.get("program") is not None:
+            return None     # A server that runs proves nothing about the code.
         elif run.name == "run_command" and "exit_code" in value | {"timed_out": 0} and (run.ok or run.error_code == "unsuccessful_result"):
             return self.command(str(inputs.get("command", inputs.get("preview", ""))), value, run.ok, text)
         return None

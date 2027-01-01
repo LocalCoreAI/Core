@@ -101,7 +101,7 @@ def contents(path) -> str:
 def reading(ledger: Ledger, folder: Path, window: int = 262_144) -> str:
     """Everything the reviewer needs for judging the work, so that looking around costs no steps."""
     def name(path):
-        place = PureWindowsPath(path)
+        place = Path(path)
         return str(place.relative_to(folder)) if place.is_relative_to(folder) else str(place)
     facts, earlier = ledger.facts.findings, ledger.facts.requests[:-1]
     context = "".join((
@@ -119,7 +119,7 @@ def reading(ledger: Ledger, folder: Path, window: int = 262_144) -> str:
     papers, room = [], min(room, 16_000)
     for path in ledger.facts.read:
         # What the author read to know the rules. Code that was only read is looked up when it matters.
-        if PureWindowsPath(path).suffix.lower() in (".md", ".txt", ".rst", ".adoc") and PureWindowsPath(path).is_relative_to(folder) and path not in ledger.facts.changed:
+        if PureWindowsPath(path).suffix.lower() in (".md", ".txt", ".rst", ".adoc") and Path(path).is_relative_to(folder) and path not in ledger.facts.changed:
             text = contents(path)
             if text and len(text) <= room:
                 papers.append(f"--- {name(path)}\n{text}\n")

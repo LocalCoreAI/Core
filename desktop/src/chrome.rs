@@ -523,8 +523,17 @@ fn caption_regions_scale_without_stealing_buttons() {
     }
 }
 
+/// What the file picker offers: a name and its patterns, each ended by a zero.
+pub const IMAGES: &str = "Images\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tiff\0\0";
+pub const DOCUMENTS: &str = "Documents, tables and code\0*.pdf;*.docx;*.xlsx;*.pptx;*.csv;*.tsv;*.txt;*.md;*.json;*.wav;*.yaml;*.toml;*.xml;*.py;*.rs;*.js;*.ts;*.html;*.css;*.log\0All files\0*.*\0\0";
+pub const MODELS: &str = "Model files\0*.gguf\0\0";
+pub const LLAMA: &str = "llama.cpp server\0llama-server.exe\0\0";
+pub const WORKFLOWS: &str = "ComfyUI workflows\0*.json\0\0";
+pub const EXPORTS: &str = "Exports from ChatGPT or Claude\0*.zip;*.json\0\0";
+pub const PLUGINS: &str = "Plugins and skills\0*.zip;*.plugin;*.md\0\0";
+
 #[cfg(windows)]
-pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
+pub fn choose_file(kinds: &str) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     #[repr(C)]
     struct OpenFileName {
@@ -556,7 +565,7 @@ pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
     unsafe extern "system" {
         fn GetOpenFileNameW(dialog: *mut OpenFileName) -> i32;
     }
-    let filter:Vec<u16>=if image {"Images\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp;*.tiff\0\0"} else {"Documents, tables and code\0*.pdf;*.docx;*.xlsx;*.pptx;*.csv;*.tsv;*.txt;*.md;*.json;*.wav;*.yaml;*.toml;*.xml;*.py;*.rs;*.js;*.ts;*.html;*.css;*.log\0All files\0*.*\0\0"}.encode_utf16().collect();
+    let filter: Vec<u16> = kinds.encode_utf16().collect();
     let mut buf = vec![0u16; 32768];
     // No filename is supplied by a model. The picker leaves the working directory unchanged.
     let mut dlg: OpenFileName = unsafe { std::mem::zeroed() };
@@ -571,8 +580,36 @@ pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
     Some(std::ffi::OsString::from_wide(&buf[..buf.iter().position(|c| *c == 0)?]).into())
 }
 #[cfg(not(windows))]
-pub fn choose_file(image: bool) -> Option<std::path::PathBuf> {
-    None
+pub fn choose_file(_kinds: &str) -> Option<std::path::PathBuf> {
+    choose(false)
+}
+
+/// The picker of the system: AppleScript on a Mac, Zenity or KDialog on Linux. What was picked is checked where it is used.
+#[cfg(not(windows))]
+fn choose(folder: bool) -> Option<std::path::PathBuf> {
+    let ways: &[(&str, &[&str])] = match (cfg!(target_os = "macos"), folder) {
+        (true, true) => &[("osascript", &["-e", "POSIX path of (choose folder)"])],
+        (true, false) => &[("osascript", &["-e", "POSIX path of (choose file)"])],
+        (false, true) => &[("zenity", &["--file-selection", "--directory"]), ("kdialog", &["--getexistingdirectory", "."])],
+        (false, false) => &[("zenity", &["--file-selection"]), ("kdialog", &["--getopenfilename", "."])],
+    };
+    // The first one that exists answers, also when that is "cancelled".
+    let shown = ways.iter().find_map(|(program, args)| std::process::Command::new(program).args(*args).output().ok())?;
+    let path = String::from_utf8(shown.stdout).ok()?;
+    let path = path.trim_end_matches(['\r', '\n']);
+    (shown.status.success() && !path.is_empty()).then(|| path.into())
+}
+
+/// Opens a web address in the person's browser.
+pub fn browse(url: &str) -> std::io::Result<()> {
+    let (program, before): (_, &[&str]) = if cfg!(windows) {
+        ("rundll32.exe", &["url.dll,FileProtocolHandler"])
+    } else if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else {
+        ("xdg-open", &[])
+    };
+    std::process::Command::new(program).args(before).arg(url).spawn().map(|_| ())
 }
 
 /// The standard Windows folder picker.
@@ -638,5 +675,32 @@ pub fn choose_folder() -> Option<std::path::PathBuf> {
 }
 #[cfg(not(windows))]
 pub fn choose_folder() -> Option<std::path::PathBuf> {
-    None
+    choose(true)
+}
+
+/// The version of Windows as three numbers. Other systems name only themselves.
+#[cfg(windows)]
+pub fn system_version() -> String {
+    #[repr(C)]
+    struct Info {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut Info) -> i32;
+    }
+    let mut info = Info { size: size_of::<Info>() as u32, major: 0, minor: 0, build: 0, platform: 0, pack: [0; 128] };
+    // Fills in the structure above, whose size it checks.
+    unsafe { RtlGetVersion(&mut info) };
+    format!("{}.{}.{}", info.major, info.minor, info.build)
+}
+
+#[cfg(not(windows))]
+pub fn system_version() -> String {
+    String::new()
 }

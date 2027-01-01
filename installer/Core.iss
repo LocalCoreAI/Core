@@ -39,9 +39,11 @@ Source: "{#Payload}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cr
 Name: "{userprograms}\Core"; Filename: "{app}\Core.exe"; WorkingDir: "{app}"
 Name: "{userdesktop}\Core"; Filename: "{app}\Core.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 [Run]
-Filename: "{app}\Core.exe"; Description: "Open Core"; Flags: nowait postinstall skipifsilent
+; Windows opens Core, not Setup. Setup may not follow folder links, and what it opens itself inherits that:
+; Core would not find models behind a link, and commands in a project would not find linked packages.
+Filename: "{win}\explorer.exe"; Parameters: """{app}\Core.exe"""; Description: "Open Core"; Flags: nowait postinstall skipifsilent
 ; The in-app updater runs Setup silently and asks for Core to be reopened.
-Filename: "{app}\Core.exe"; WorkingDir: "{app}"; Flags: nowait; Check: Relaunch
+Filename: "{win}\explorer.exe"; Parameters: """{app}\Core.exe"""; Flags: nowait; Check: Relaunch
 [Code]
 var
   Installed: Boolean;
@@ -72,6 +74,17 @@ begin
     Installed := True;
 end;
 
+{ Chats and settings stay unless the person asks for more. The answer that keeps them is the default. }
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  Data: String;
+begin
+  Data := ExpandConstant('{localappdata}\Core');
+  if (Step = usPostUninstall) and not UninstallSilent and DirExists(Data) then
+    if MsgBox('Also delete your chats, memories, settings and downloads of Core?' + #13#10 + #13#10 + Data + #13#10 + #13#10 + 'This cannot be undone. Models of other programs stay.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+      DelTree(Data, True, True, True);
+end;
+
 { Nothing is on screen during an update, so a failed one must still bring Core back. It then says what happened. }
 procedure DeinitializeSetup;
 var
@@ -80,5 +93,5 @@ var
 begin
   App := AddBackslash(ExpandConstant('{param:DIR}')) + 'Core.exe';
   if Relaunch and not Installed and FileExists(App) then
-    Exec(App, '', ExtractFileDir(App), SW_SHOWNORMAL, ewNoWait, Code);
+    Exec(ExpandConstant('{win}\explorer.exe'), '"' + App + '"', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;

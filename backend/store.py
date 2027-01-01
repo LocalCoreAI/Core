@@ -63,6 +63,9 @@ MIGRATIONS = (
     ALTER TABLE conversations ADD COLUMN access TEXT NOT NULL DEFAULT 'edit';
     CREATE TABLE core_context(chat TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
         after TEXT NOT NULL, document TEXT NOT NULL);""",
+    """ALTER TABLE memories ADD COLUMN topics TEXT NOT NULL DEFAULT '';
+    ALTER TABLE memories ADD COLUMN uses INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE memories ADD COLUMN used TEXT;""",
 )
 
 
@@ -151,6 +154,14 @@ class Store:
             db.execute("INSERT OR REPLACE INTO preferences VALUES ('engine_context', ?)", (str(tokens),))
         return effective
 
+    def fit_context(self, tokens: int) -> Settings:
+        """A limit someone set themselves cannot be larger than what the engine holds."""
+        settings = self.settings()
+        if settings.context_window is not None and settings.context_window > tokens:
+            settings = settings.model_copy(update={"context_window": None})
+            self.save_preference("settings", settings)
+        return settings
+
     def save_preference(self, name: str, value: ProviderConfig | Settings):
         with self.connection() as db:
             db.execute("UPDATE preferences SET document = ? WHERE name = ?", (value.model_dump_json(), name))
@@ -205,6 +216,7 @@ class Store:
                         CASE WHEN json_extract(document,'$.metrics.output_tokens.source') = 'backend'
                             THEN json_extract(document,'$.metrics.output_tokens.value') END AS outp
                     FROM messages WHERE role='assistant' AND json_extract(document,'$.status') != 'running'
+                    AND json_extract(document,'$.finish_reason') IS NOT 'imported'
                 ), windows(days) AS (VALUES (1),(7),(30),(NULL))
                 SELECT days, count(age) replies,
                     count(CASE WHEN inp IS NOT NULL AND outp IS NOT NULL THEN 1 END) measured,
@@ -225,6 +237,7 @@ class Store:
                     CAST({count('input_tokens')} AS INTEGER) AS input,
                     CAST({count('output_tokens')} AS INTEGER) AS output, count(*) AS replies
                 FROM messages WHERE role='assistant' AND json_extract(document,'$.status') != 'running'
+                    AND json_extract(document,'$.finish_reason') IS NOT 'imported'
                 GROUP BY day HAVING day > date('now','localtime','-30 days') ORDER BY day
             """).fetchall()
         return [UsageDay(**dict(row)) for row in rows]

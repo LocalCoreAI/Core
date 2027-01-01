@@ -33,7 +33,7 @@ New-Item -ItemType Directory $payload | Out-Null
 if($LASTEXITCODE){throw 'Runtime extraction failed'}
 Copy-Item "$target\release\core-desktop.exe" "$payload\Core.exe"
 if([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$payload\Core.exe")) -match '(?i)(vcruntime|msvcp)\d+\w*\.dll'){throw "Core.exe still needs $($Matches[0])"}
-Copy-Item LICENSE,runtime.py,requirements*.txt,installer\Welcome.txt -Destination $payload
+Copy-Item LICENSE,NOTICE,runtime.py,requirements*.txt,installer\Welcome.txt -Destination $payload
 Copy-Item installer\notices\* -Destination "$payload\notices" -Recurse
 Copy-Item Cargo.lock -Destination "$payload\notices\Cargo.lock" -Force
 New-Item -ItemType Directory "$payload\backend" | Out-Null

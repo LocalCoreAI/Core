@@ -26,7 +26,7 @@ const CHEVRON: &str = "\u{e76c}";
 const CHECK: &str = "\u{e73e}";
 
 /// Name, icon, introduction and search words for each section.
-const SECTIONS: [(&str, &str, &str, &str); 12] = [
+const SECTIONS: [(&str, &str, &str, &str); 14] = [
     (
         "Appearance",
         "\u{e790}",
@@ -58,6 +58,18 @@ const SECTIONS: [(&str, &str, &str, &str); 12] = [
         "python permissions verification mcp web search specialist core access folder context commands files",
     ),
     (
+        "Images & video",
+        "\u{e790}",
+        "Which program makes pictures and videos for you.",
+        "image picture photo video create generate comfyui stable diffusion wan flux openai workflow art",
+    ),
+    (
+        "Connectors & plugins",
+        "\u{ea86}",
+        "Services and skills you add, so that Core can do more.",
+        "mcp server connector plugin skill extension github notion linear slack tools integration",
+    ),
+    (
         "Projects & memory",
         "\u{e8b7}",
         "What Core remembers between chats, and the files it can draw on.",
@@ -78,7 +90,7 @@ const SECTIONS: [(&str, &str, &str, &str); 12] = [
     (
         "Voice",
         "\u{e720}",
-        "Dictation that stays on this PC.",
+        "Talking with Core and dictation, all on this PC.",
         "dictation microphone audio speech recognizer vocabulary transcription words",
     ),
     (
@@ -578,6 +590,8 @@ fn content<'a>(app: &'a CoreApp, kit: &Kit, section: &str, search: &str) -> Vec<
         "Projects & memory" => {
             return remembered(app, kit);
         }
+        "Images & video" => return making(app, kit),
+        "Connectors & plugins" => return extras(app, kit),
         "Archived chats" => return archive(app, kit),
         "Usage" => return usage(app, kit),
         "Performance lab" => {
@@ -1032,9 +1046,11 @@ fn engine_window<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
         context.push(kit.wide(
             "Engine context window",
             if app.changing_context {
-                "Reloading Qwen 4 with the new context…"
+                "Reloading the model with the new context…"
             } else if let Some(detail) = &provider.detail {
                 detail
+            } else if app.runs_file() {
+                "How much of a chat the model can read. Larger sizes need more memory and can make it slower."
             } else {
                 "How much of a chat Qwen can read. Large sizes wait in system RAM, not on the GPU."
             },
@@ -1075,19 +1091,22 @@ fn engine_window<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
     context
 }
 
+use crate::model_file::{Part, Step};
+
 fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
     let skin = kit.skin;
     let current = app.model();
     let mut rows = Vec::new();
-    if let Some(provider) = &app.provider
-        && !provider.models.is_empty()
-        && kit.steady
-    {
+    use crate::cloud::Choice;
+    let mut choices = app.places();
+    let elsewhere = !choices.is_empty();
+    choices.extend(app.provider.iter().flat_map(|p| &p.models).cloned().map(Choice::Model));
+    if !choices.is_empty() && kit.steady {
         rows.push(
             kit.wide(
                 "Model",
-                "You can also press Ctrl+K and type “Use model”.",
-                pick_list(provider.models.as_slice(), current, Message::PickModel)
+                if elsewhere { "The list also switches between this PC and your online services." } else { "You can also press Ctrl+K and type “Use model”." },
+                pick_list(choices, current.cloned().map(Choice::Model), Choice::message)
                     .placeholder("Choose model")
                     .text_size(14)
                     .style(field_style)
@@ -1166,7 +1185,7 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
     );
     let active = app.inference.as_ref().map_or_else(
         || "The server Core sends prompts to.".into(),
-        |e| format!("{} · {}", e.kind, e.base_url),
+        |e| if app.runs_file() { "llama.cpp, run by Core".into() } else if app.leaves().is_some() { "Not used now. A service on the internet answers.".into() } else { format!("{} · {}", e.kind, e.base_url) },
     );
     let mut window = engine_window(app, kit);
     if window.is_empty() {
@@ -1186,9 +1205,10 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
     let editing = app.endpoint_edit.is_some();
     vec![
         kit.card(rows),
+        online(app, kit),
         kit.group("Context window", window),
         kit.group(
-            "Local inference",
+            "On this PC",
             [column![
                 kit.row(
                     "Server",
@@ -1217,9 +1237,289 @@ fn models<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
                     )
                 )
             ]
-            .into()],
+            .into()]
+            .into_iter()
+            .chain(model_file(app, kit)),
         ),
     ]
+}
+
+/// Services on the internet. Nothing is sent there before someone signs in and chooses one.
+fn online<'a>(app: &'a CoreApp, kit: &Kit) -> El<'a> {
+    use crate::cloud::{Act, Service};
+    let skin = kit.skin;
+    let Some(cloud) = &app.desk.cloud else {
+        return Space::new().into();
+    };
+    let send = |act| kit.live.then_some(Message::Cloud(act));
+    let here = |url: &str, kind: &str| app.inference.as_ref().is_some_and(|e| e.kind == kind && e.base_url == url);
+    let mut rows = Vec::new();
+    if let Some(name) = app.leaves() {
+        rows.push(kit.row(
+            "Your chats leave this PC",
+            format!("Messages, attached files, matching memories and tool results go to {name}. Pilot stays off, because it would send your screen."),
+            kit.button("Use this PC", send(Act::Local), Tone::Strong),
+        ));
+    }
+    let plan = &cloud.chatgpt;
+    let using = app.inference.as_ref().is_some_and(|e| e.kind == "chatgpt");
+    rows.push(match plan.state.as_str() {
+        "ready" => kit.row(
+            "ChatGPT plan",
+            if plan.account.is_empty() { "Signed in.".to_owned() } else { format!("Signed in as {}.", plan.account) },
+            row![
+                (!using).then(|| kit.button("Use it", kit.live.then(|| Message::UseServer("chatgpt".into(), "https://api.openai.com/v1".into())), Tone::Strong)),
+                using.then(|| kit.button("Manage usage", Some(Message::OpenLink(plan.manage.clone())), Tone::Soft)),
+                kit.button("Sign out", send(Act::SignOut), Tone::Bare),
+            ]
+            .spacing(8),
+        ),
+        "waiting" => kit.row("ChatGPT plan", "Finish the sign-in in your browser.", kit.button("Open again", send(Act::SignIn), Tone::Soft)),
+        _ => kit.row(
+            "ChatGPT plan",
+            if plan.detail.is_empty() { "Use the GPT models of your own ChatGPT account. You sign in on the page of OpenAI, and Core never sees your password." } else { plan.detail.as_str() },
+            kit.button("Continue with ChatGPT", send(Act::SignIn), Tone::Strong),
+        ),
+    });
+    if using && !plan.noticed {
+        rows.push(kit.row("You’re using your ChatGPT plan", "Replies in Core count toward the limits of your plan.", kit.button("Got it", Some(Message::Cloud(Act::Noticed)), Tone::Soft)));
+    }
+    for service in cloud.services.iter().filter(|s| s.saved) {
+        let active = here(&service.base_url, "cloud");
+        rows.push(kit.row(
+            &service.name,
+            if active { "In use, with your API key." } else { "Your API key is saved, encrypted for your Windows account." },
+            row![
+                (!active).then(|| kit.button("Use it", kit.live.then(|| Message::UseServer("cloud".into(), service.base_url.clone())), Tone::Soft)),
+                kit.button("Remove key", send(Act::Forget(service.base_url.clone())).filter(|_| !active), Tone::Bare),
+            ]
+            .spacing(8),
+        ));
+    }
+    let mut choices: Vec<Service> = cloud.services.iter().filter(|s| !s.saved).cloned().collect();
+    choices.push(Service { id: "custom".into(), name: "Another service".into(), base_url: String::new(), keys: String::new(), saved: false });
+    rows.push(kit.row(
+        "API key",
+        "For a service you have an account with. It bills you for what you use.",
+        pick_list(choices, app.desk.picked.clone(), |s| Message::Cloud(Act::Pick(s)))
+            .placeholder("Choose a service")
+            .text_size(14)
+            .padding(8)
+            .style(field_style)
+            .menu_style(menu_surface),
+    ));
+    if let Some(service) = &app.desk.picked {
+        let custom = service.id == "custom";
+        rows.push(under(
+            column![
+                custom.then(|| super::input(skin, "Address, such as https://example.com/v1", &app.desk.address).on_input(|t| Message::Cloud(Act::Address(t))).size(14)),
+                row![
+                    super::input(skin, "Paste the key", &app.desk.key)
+                        .secure(true)
+                        .on_input(|t| Message::Cloud(Act::Key(t)))
+                        .on_submit(Message::Cloud(Act::Save))
+                        .size(14)
+                        .width(Fill),
+                    kit.button("Save and use", send(Act::Save).filter(|_| !app.desk.key.trim().is_empty()), Tone::Strong),
+                    (!custom).then(|| kit.button("Get a key", Some(Message::OpenLink(service.keys.clone())), Tone::Bare)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+            ]
+            .spacing(8)
+            .padding(iced::padding::top(12)),
+        ));
+    }
+    kit.group("On the internet", rows)
+}
+
+/// Connected services, plugins and the person's own skills.
+fn extras<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    use crate::extras::{Act, Ask};
+    let (skin, desk) = (kit.skin, &app.extras);
+    let send = |act| kit.live.then_some(Message::Extras(act));
+    let Some(list) = &desk.connectors else {
+        return vec![kit.card([padded(kit.working("Loading…"))])];
+    };
+    let removing = |id: &str| desk.leaving.as_deref() == Some(id);
+    let mut rows = Vec::new();
+    for item in list {
+        let mut buttons = row![].spacing(8).align_y(Alignment::Center);
+        if item.enabled && item.state == "sign_in" && item.detail.is_empty() {
+            buttons = buttons.push(kit.button("Sign in", send(Act::SignIn(item.id.clone())), Tone::Strong));
+        } else if item.enabled && matches!(item.state.as_str(), "failed" | "off" | "sign_in") {
+            buttons = buttons.push(kit.button("Try again", send(Act::Retry(item.id.clone())), Tone::Soft));
+        }
+        if item.enabled {
+            let id = item.id.clone();
+            buttons = buttons.push(pick_list(Ask::ALL, Some(item.ask), move |ask| Message::Extras(Act::Ask(id.clone(), ask))).text_size(14).padding(8).style(field_style).menu_style(menu_surface));
+        }
+        buttons = buttons
+            .push(kit.button(if removing(&item.id) { "Really remove" } else { "Remove" }, send(Act::Remove(item.id.clone())), if removing(&item.id) { Tone::Strong } else { Tone::Bare }))
+            .push(kit.toggle(item.enabled, send(Act::Enable(item.id.clone(), !item.enabled))));
+        rows.push(kit.wide(&item.name, item.about(), buttons));
+    }
+    let remote = desk.source.trim_start().to_lowercase().starts_with("http");
+    let empty = desk.source.trim().is_empty();
+    let program = !empty && !remote;
+    rows.push(kit.below(
+        "Add a connector",
+        "Paste what the instructions of an MCP server show: an https address, a command such as npx …, or its JSON.",
+        column![
+            super::input(skin, "https://… or npx … or { \"mcpServers\": … }", &desk.source).on_input(|t| Message::Extras(Act::Source(t))).on_submit(Message::Extras(Act::Add)).size(14).width(Fill),
+            remote.then(|| super::input(skin, "Access token, only if the service gave you one", &desk.token).secure(true).on_input(|t| Message::Extras(Act::Token(t))).size(14).width(Fill)),
+            program.then(|| text("This starts a program on your PC with your rights. Only add one from someone you trust.").size(14).color(skin.muted)),
+            row![kit.button("Add", send(Act::Add).filter(|_| !empty), Tone::Strong), kit.button("Find connectors", Some(Message::OpenLink("https://github.com/modelcontextprotocol/servers".into())), Tone::Bare)].spacing(8),
+        ]
+        .spacing(10),
+    ));
+    let mut cards = vec![kit.group("Connectors", rows)];
+
+    let mut rows = Vec::new();
+    for plugin in desk.plugins.iter().filter(|p| !p.own()) {
+        let missing = !plugin.connectors.is_empty() && !plugin.connectors.iter().all(|name| list.iter().any(|c| c.name == *name));
+        rows.push(kit.wide(
+            &plugin.name,
+            plugin.summary(),
+            row![
+                (missing && plugin.enabled).then(|| kit.button("Show its connectors", send(Act::Bring(plugin.id.clone())), Tone::Soft)),
+                kit.button(if removing(&plugin.id) { "Really remove" } else { "Remove" }, send(Act::RemovePlugin(plugin.id.clone())), if removing(&plugin.id) { Tone::Strong } else { Tone::Bare }),
+                kit.toggle(plugin.enabled, send(Act::Turn(plugin.id.clone(), !plugin.enabled))),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ));
+    }
+    rows.push(kit.wide(
+        "Add a plugin",
+        "A folder or zip with skills and connectors. Plugins made for Claude Code fit too. Nothing in it runs by itself.",
+        row![kit.button("Folder…", send(Act::PickFolder), Tone::Soft), kit.button("File…", send(Act::PickFile), Tone::Soft)].spacing(8),
+    ));
+    cards.push(kit.group("Plugins", rows));
+
+    let mut rows = Vec::new();
+    for skill in desk.plugins.iter().filter(|p| p.own()).flat_map(|p| &p.skills) {
+        rows.push(kit.row(
+            &skill.name,
+            skill.about.as_str(),
+            row![
+                control("\u{e70f}", "Edit", send(Act::OpenSkill(skill.path.clone())), skin),
+                control("\u{e74d}", "Delete", send(Act::DropSkill(skill.path.clone())), skin)
+            ],
+        ));
+    }
+    if desk.writing {
+        rows.push(padded(
+            column![
+                super::input(skin, "Name, such as Weekly report", &desk.name).on_input(|t| Message::Extras(Act::Name(t))).size(14),
+                super::input(skin, "When to use it, such as: when I ask for my weekly report", &desk.about).on_input(|t| Message::Extras(Act::About(t))).size(14),
+                editor(&desk.text, "How it should be done, step by step", 190., skin, |a| Message::Extras(Act::Text(a))),
+                row![kit.button("Save skill", send(Act::SaveSkill).filter(|_| desk.complete()), Tone::Strong), kit.button("Cancel", Some(Message::Extras(Act::Compose(false))), Tone::Bare)].spacing(8),
+            ]
+            .spacing(10),
+        ));
+    } else {
+        rows.push(kit.row("Write a skill", "Instructions for something you do often. The model reads them when your request fits.", kit.button("New skill", send(Act::Compose(true)), Tone::Soft)));
+    }
+    cards.push(kit.group("Your skills", rows));
+    cards
+}
+
+/// Programs and services that make pictures and videos.
+fn making<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    use crate::studio::Act;
+    let Some(found) = &app.studio.makers else {
+        return vec![kit.card([padded(kit.working("Looking for image programs…"))])];
+    };
+    let send = |act| kit.live.then_some(Message::Studio(act));
+    let choose = |kind: &str| {
+        let (all, chosen) = found.of(kind);
+        pick_list(all, chosen, |maker| Message::Studio(Act::Pick(maker))).placeholder("Nothing found").text_size(14).padding(8).style(field_style).menu_style(menu_surface)
+    };
+    let (_, image) = found.of("image");
+    let (_, video) = found.of("video");
+    let mut rows = vec![
+        kit.wide(
+            "Pictures",
+            match &image {
+                Some(maker) if maker.remote => "Your description goes to OpenAI, which bills your API key.",
+                Some(_) => "Made on this PC.",
+                None if found.makers.iter().any(|m| m.kind == "image") => "Choose one. A service bills your API key.",
+                None => "Start ComfyUI or Stable Diffusion WebUI, and Core finds it.",
+            },
+            choose("image"),
+        ),
+        kit.wide("Videos", if video.is_some() { "Made on this PC. A few seconds of video can take many minutes." } else { "Needs ComfyUI with Wan 2.2 5B, or a workflow of your own." }, choose("video")),
+    ];
+    rows.push(kit.row(
+        "Missing something?",
+        "Both programs are free and run on this PC. For OpenAI, save an API key under Models.",
+        row![kit.button("Look again", send(Act::Look), Tone::Soft), kit.button("Get ComfyUI", Some(Message::OpenLink("https://www.comfy.org/download".into())), Tone::Bare)].spacing(8),
+    ));
+    let mut own: Vec<El<'a>> = found
+        .workflows
+        .iter()
+        .map(|name| kit.row(name, "Your ComfyUI workflow", control("\u{e74d}", "Remove", send(Act::DropWorkflow(name.clone())), kit.skin)))
+        .collect();
+    own.push(kit.row("Add a workflow", "For any other image or video model. In ComfyUI choose File, then Export (API).", kit.button("File…", send(Act::AddWorkflow), Tone::Soft)));
+    vec![
+        kit.group("What Core uses", rows),
+        kit.group("ComfyUI workflows", own),
+        subtitle("In Thread, open the + menu and choose Create image or Create video. You can also just ask for a picture.", kit.skin).into(),
+    ]
+}
+
+fn own_voice<'a>(app: &'a CoreApp, kit: &Kit) -> Option<El<'a>> {
+    use crate::studio::Act;
+    let voice = app.studio.voice.as_ref()?;
+    if voice.voices.is_empty() {
+        return Some(kit.card([padded(kit.words("Core's voice", "This PC has no voice installed."))]));
+    }
+    let chosen = voice.voices.iter().find(|v| v.id == voice.voice).or(voice.voices.first()).cloned();
+    Some(kit.card([
+        kit.wide(
+            "Core's voice",
+            "For talking with Core and reading replies aloud. These voices come with Windows and work offline. More are in Windows Settings under Speech.",
+            pick_list(voice.voices.clone(), chosen, |v| Message::Studio(Act::Speaker(v))).text_size(14).padding(8).style(field_style).menu_style(menu_surface),
+        ),
+        kit.wide(
+            "Speed",
+            match voice.rate { ..=-1 => "Slow", 0..=1 => "Normal", 2..=3 => "Fast", _ => "Very fast" },
+            row![
+                kit.button("Slower", Some(Message::Studio(Act::Rate(voice.rate - 1))), Tone::Soft),
+                kit.button("Faster", Some(Message::Studio(Act::Rate(voice.rate + 1))), Tone::Soft),
+                kit.button("Try it", Some(Message::Studio(Act::Say("Hello. This is how I sound when we talk.".into()))), Tone::Bare),
+            ]
+            .spacing(8),
+        ),
+    ]))
+}
+
+/// The model file that Core runs itself, and llama.cpp when it is missing.
+fn model_file<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
+    let Some(file) = &app.model_file else {
+        return vec![];
+    };
+    let press = |label, step, tone| kit.button(label, kit.live.then_some(Message::ModelFile(step)), tone);
+    let ready = !file.active && file.size > 0 && !file.program.is_empty();
+    let mut rows = vec![kit.row(
+        "Model file",
+        file.about(),
+        row![
+            ready.then(|| press("Use it", Step::Use, Tone::Strong)),
+            press(if file.model.is_empty() { "Choose…" } else { "Change…" }, Step::Choose(Part::Model), Tone::Soft),
+        ]
+        .spacing(8),
+    )];
+    if file.needs_program() || file.downloading {
+        let control: El<'a> = if file.downloading {
+            text(file.progress()).size(14).color(kit.skin.muted).into()
+        } else {
+            row![press("Get", Step::Get, Tone::Strong), press("I have it", Step::Choose(Part::Program), Tone::Bare)].spacing(8).into()
+        };
+        rows.push(kit.row("llama.cpp is missing", "The free program that runs the file. About 31 MB, from its page on GitHub.", control));
+    }
+    rows
 }
 
 fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>> {
@@ -1403,7 +1703,7 @@ fn agents<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings) -> Vec<El<'a>
             on,
             column![
                 kit.wide(
-                    "When Qwen wants to use the web",
+                    "When the model wants to use the web",
                     "Pages that did not come from you or a search always ask first.",
                     kit.track(
                         &crate::domain::WebApproval::ALL,
@@ -1536,6 +1836,11 @@ fn privacy<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
                     kit.live.then_some(Message::ExportChat(None)),
                     Tone::Soft,
                 ),
+            ),
+            kit.row(
+                "Bring chats from ChatGPT or Claude",
+                "Ask that app for a data export and choose the ZIP file here. It is only read on this PC.",
+                kit.button("Choose…", kit.live.then_some(Message::Studio(crate::studio::Act::Import)), Tone::Soft),
             )],
         ),
         kit.group("Network activity", activity),
@@ -1581,6 +1886,7 @@ fn voice<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
         _ => padded(kit.words("Speech recognition", "Dictation needs Windows.")),
     };
     let mut cards = vec![kit.card([model])];
+    cards.extend(own_voice(app, kit));
     if let Some(settings) = &app.speech.settings {
         let mut devices = vec![DEFAULT_DEVICE.to_owned()];
         devices.extend(settings.devices.iter().cloned());
@@ -1779,7 +2085,7 @@ fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
     let version = padded(kit.words(
         "Core",
         format!(
-            "{} · Windows x64. Unsigned development build. Local data is stored in your Windows profile. Third-party notices are in the application folder.",
+            "{} · Unsigned. Copyright © 2026 jeremymhayes and contributors. Free software under the GNU AGPL 3.0, without any warranty. You may share and change it under that license. Your data stays in your own profile.",
             crate::update::CURRENT
         ),
     ));
@@ -1788,9 +2094,27 @@ fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
         crate::update::build(),
         kit.button("Copy", Some(Message::CopyDiagnostics(format!("Core {} · {}", crate::update::CURRENT, crate::update::build()))), Tone::Soft),
     );
+    let source = kit.row(
+        "Source code",
+        "The full source, the license and the notices of the parts from others.",
+        kit.button("Open GitHub", Some(Message::OpenLink("https://github.com/LocalCoreAI/Core".into())), Tone::Soft),
+    );
+    let problems = kit.group(
+        "Problems",
+        [kit.row(
+            "Report a problem",
+            "Copies a report with the version of Core and Windows, the kind of model server and recent crashes. It holds no chats or file names. Nothing is sent until you paste it.",
+            row![
+                kit.button("Copy report", Some(Message::CopyReport), Tone::Soft),
+                kit.button("Open GitHub", Some(Message::OpenLink("https://github.com/LocalCoreAI/Core/issues/new".into())), Tone::Soft),
+            ]
+            .spacing(8),
+        )],
+    );
     if !app.updatable {
         return vec![
-            kit.card([version, build]),
+            kit.card([version, build, source]),
+            problems,
             kit.group(
                 "Updates",
                 [padded(subtitle(
@@ -1871,7 +2195,7 @@ fn about<'a>(app: &'a CoreApp, kit: &Kit) -> Vec<El<'a>> {
             .spacing(8),
         ));
     }
-    vec![kit.card([version, build]), kit.group("Updates", updates)]
+    vec![kit.card([version, build, source]), kit.group("Updates", updates), problems]
 }
 
 fn advanced<'a>(app: &'a CoreApp, kit: &Kit, settings: &'a Settings, search: &str) -> Vec<El<'a>> {

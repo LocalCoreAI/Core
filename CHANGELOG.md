@@ -1,5 +1,56 @@
 # Release notes
 
+## 0.1.0-alpha.11 · January 1, 2027
+
+Much of what is new here was tested with stand-ins, not with every real service, model or account. Please report what breaks.
+
+**Not tested for real yet:** pictures and video, connectors, GGUF files, API keys, and a spoken conversation with a real microphone. Pilot's more exact clicks on large screens have not been tried with a model. Nobody has used Core on macOS or Linux by hand.
+
+### Added
+
+**Use ChatGPT or another service.** Sign in with ChatGPT to use your plan, or save an API key for OpenAI, Claude, Gemini and others. Nothing goes to a service until you choose one. Keys are encrypted for your Windows account.
+
+**Better at large tasks.** When a request has many rules, Core lets the model think the whole program through before the first line of code. For the best result on a large build choose the effort “Extra high”. It takes about one and a half times as long. Small tasks work as before.
+
+**Git in the app.** The branch under the message box opens a page with everything that changed since the last commit. Look at each file, choose what belongs together, write a message and commit. You can also switch or make a branch. Files that may hold passwords or keys stay out unless you choose them. Core does not push.
+
+**Say something while Core works.** Your message reaches it after the current step, and the work goes on with it.
+
+**Core looks at the pages it builds.** It opens them in an invisible browser, reads errors, clicks and types to try them out, and shows you the last picture under its reply. This needs Edge, Chrome, Brave or Vivaldi.
+
+**Programs in the background.** Core can start a server, go on working and read its output. You see what runs above the message box and can stop it there. Everything ends with the chat or when Core closes.
+
+**Connectors, plugins and skills.** Add MCP servers by address, command or JSON, and decide for each when it asks. Install plugins from a folder or ZIP, or write your own skills.
+
+**Pictures and video.** Create them in Thread through ComfyUI, Stable Diffusion WebUI or OpenAI. Other models work with your own ComfyUI workflow.
+
+**Talk with Core.** Speak, and Core answers out loud. Every reply also has a read-aloud button.
+
+**Memory that chooses.** Core picks out lasting facts after a chat, with your own words as proof, and recalls only those that fit.
+
+**Your old chats.** Bring them from a ChatGPT or Claude export.
+
+- **First model:** the start page suggests one that fits the graphics card, and Ollama can download it from there.
+- **Crash log and problem reports:** Settings → About makes a report without words from your chats.
+- **macOS and Linux:** Core can be built and run from source. This is early and untested by hand.
+
+**Core can run a model file itself.** Choose a GGUF file on the start page or in Settings → Models, and no other program is needed. Core starts llama.cpp for it, closes it again and can change its context size. If llama.cpp is missing, Core gets one checked version from GitHub when you ask for it. This is new and has only been tested with a stand-in for llama.cpp so far, not with a real model.
+
+### Changed
+
+- **PolyStrata:** Core starts poly.19 as well as poly.18, and takes the newer one when both are installed.
+- **New chat layout:** your messages are bubbles, replies use the full width, and the steps of Core are short lines that open when you want more.
+- **License:** Core is now under the GNU AGPL 3.0 with credit required. Changed versions must stay open source. Alpha 10 and older stay under MIT.
+
+### Improved
+
+- **Pilot, faster:** it reads only what changed on the screen, and plays simple games without asking the model before each click.
+- **Pilot, more exact:** it gets sharper pictures of large windows, a near miss lands on the button next to it, and it notices a missed click even when an ad moves on the page.
+- **Pilot, better at reading and typing:** it puts loose letters on a page back together, and does not type the same text twice in typing games.
+- **Pilot, listening:** something new you say comes before the old plan. It also recognizes common words for delete, buy, pay and send in about fifteen other languages.
+- **Graphics memory with PolyStrata:** Core starts the engine again between two requests when a lot of memory has come free, when the card stays full, or when Windows has moved part of the model to slow memory. A running task goes on.
+- **llama.cpp:** Core asks it for the exact size of a prompt instead of estimating it, can limit how long a model thinks, and offers the finer sampling settings. Chat names continue the chat, so the next message does not have to be read again.
+
 ## 0.1.0-alpha.10 · December 30, 2026
 
 ### Fixed
@@ -9,7 +60,6 @@
 ### Changed
 
 - **License:** Core is now under the MIT License, and Setup installs its text.
-
 
 ## 0.1.0-alpha.9 · December 30, 2026
 

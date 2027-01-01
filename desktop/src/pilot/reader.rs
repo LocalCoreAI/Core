@@ -213,6 +213,17 @@ impl Reader {
         if picture.width < 40 || picture.height < 20 { vec![] } else { read().unwrap_or_default() }
     }
 
+    /// What stands on a small part of the window.
+    pub fn words_in(&self, whole: &eyes::Picture, area: RECT, (x, y): (i32, i32)) -> String {
+        let there = self.at(x, y);
+        // The page itself is no name of a card.
+        let fits = there.area.2 - there.area.0 <= (area.right - area.left) * 2 && there.area.3 - there.area.1 <= (area.bottom - area.top) * 2;
+        if fits && !there.name.is_empty() {
+            return there.name;
+        }
+        self.lines(&whole.cut(area)).into_iter().map(|t| t.name).collect::<Vec<_>>().join(" ")
+    }
+
     pub fn at(&self, x: i32, y: i32) -> Target {
         unsafe { self.ui.ElementFromPointBuildCache(POINT { x, y }, &self.wanted) }
             .and_then(|e| Self::describe(&e))
@@ -222,6 +233,10 @@ impl Reader {
 
     /// The control that has the keyboard.
     pub fn keyboard(&self) -> Option<Target> {
+        // Windows would answer for the desktop of the user, after two seconds.
+        if super::hidden() {
+            return None;
+        }
         unsafe { self.ui.GetFocusedElementBuildCache(&self.wanted) }.ok().and_then(|e| Self::describe(&e).ok()).map(|(target, ..)| target)
     }
 
@@ -320,6 +335,10 @@ impl Reader {
     pub fn empty(&self, x: i32, y: i32) -> bool {
         let clear = || unsafe {
             let value: IUIAutomationValuePattern = self.box_at(x, y)?.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+            // Setting it takes a browser two seconds there.
+            if value.CurrentValue().ok()?.is_empty() {
+                return Some(());
+            }
             value.SetValue(&windows::core::BSTR::new()).ok()
         };
         clear().is_some()
@@ -355,6 +374,9 @@ impl Reader {
     }
 
     pub fn password_focused(&self) -> bool {
+        if super::hidden() {
+            return false;
+        }
         unsafe { self.ui.GetFocusedElementBuildCache(&self.wanted).and_then(|e| e.CachedIsPassword()) }.is_ok_and(|p| p.as_bool())
     }
 }
@@ -400,6 +422,11 @@ fn compare(before: &str, text: &str, now: &str) -> Arrived {
     }
     if there.matches(&sent).count() > before.matches(&sent).count() {
         return Arrived::Whole;
+    }
+    // A typing game takes each word away once it is written. What is left then are the last words, whole.
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if before.is_empty() && (2..words.len()).any(|n| letters(&words[n..].concat()) == there) {
+        return Arrived::Unknown;
     }
     // What came is the text with gaps, and nothing else.
     let added = there.strip_prefix(&before).or_else(|| there.strip_suffix(&before)).unwrap_or(&there);
@@ -597,8 +624,11 @@ pub fn look(reader: &Reader, scene: &mut Scene, picture: bool, side: u32) -> Res
             }
         }
     }
+    let mut text = joined(text);
     beside(&mut usable, &text);
-    belongs(&mut usable, &text);
+    belongs(&mut usable, &text, 24);
+    let all = text.clone();
+    belongs(&mut text, &all, 12);
     let mut targets = ordered(usable, CONTROLS);
     let count = targets.len();
     targets.extend(ordered(text, LINES));
@@ -620,12 +650,17 @@ pub fn look(reader: &Reader, scene: &mut Scene, picture: bool, side: u32) -> Res
         "spot": scene.seen.as_ref().zip(scene.clicked.take()).is_some_and(|(last, at)| seen.differs_at(last, at)),
     });
     if picture {
-        let (bytes, width, height) = seen.jpeg(side)?;
+        let (bytes, width, height) = seen.jpeg(sharp(side, seen.width))?;
         reply["picture"] = json!({"jpeg": base64_lite(&bytes), "width": width, "height": height});
     }
     (scene.view, scene.targets, scene.seen) = (view, targets, Some(seen));
     reply["flashes"] = lit(scene).into();
     Ok(reply)
+}
+
+/// A window that fills a 1440p screen would reach the model with things half as large as those of a small window. It gets more pixels.
+fn sharp(side: u32, width: usize) -> u32 {
+    if width > 1600 { side * 4 / 3 } else { side }
 }
 
 /// The middles of what lit up since the last click, with the time in tenths of a second. Told once.
@@ -676,17 +711,16 @@ fn beside(usable: &mut [Target], text: &[Target]) {
 }
 
 /// A shop has "Add to cart" under every product. Without the words around it, one is like the other.
-fn belongs(usable: &mut [Target], text: &[Target]) {
-    const MOST: usize = 24;
+fn belongs(usable: &mut [Target], text: &[Target], most: usize) {
     let mut often = std::collections::HashMap::new();
     // A browser names what is on its page twice.
     let mut once = std::collections::HashSet::new();
-    for t in usable.iter().filter(|t| matches!(t.role, "button" | "link") && !t.name.is_empty() && once.insert((t.name.clone(), t.x / 8, t.y / 8))) {
+    for t in usable.iter().filter(|t| matches!(t.role, "button" | "link" | "text") && !t.name.is_empty() && once.insert((t.name.clone(), t.x / 8, t.y / 8))) {
         *often.entry((t.role, t.name.clone())).or_insert(0usize) += 1;
     }
     let mut groups: Vec<_> = often.into_iter().filter(|(_, n)| *n > 1).collect();
     groups.sort_by_key(|(key, n)| (*n, key.1.clone()));
-    let mut left = MOST;
+    let mut left = most;
     for ((role, name), n) in groups {
         if n > left {
             break;
@@ -697,11 +731,11 @@ fn belongs(usable: &mut [Target], text: &[Target]) {
             let (l, _, r, _) = t.area;
             // In a table, the words are in the same row. The next twin to the left has its own.
             let edge = twins.iter().filter(|(x, y)| *x < l && (y - t.y).abs() <= 16).map(|(x, _)| *x).max().unwrap_or(i32::MIN);
-            let mut words: Vec<&Target> = text.iter().filter(|w| (w.y - t.y).abs() <= 16 && w.x < l && w.area.0 > edge && !w.name.is_empty()).collect();
+            let mut words: Vec<&Target> = text.iter().filter(|w| (w.y - t.y).abs() <= 16 && w.x < l && w.area.0 > edge && !w.name.is_empty() && w.name != name).collect();
             if words.is_empty() {
                 // On a card, they are above it, down from the twin before.
                 let top = twins.iter().filter(|(x, y)| *y < t.y - 16 && (l..r).contains(x)).map(|(_, y)| *y + 12).max().unwrap_or(i32::MIN).max(t.y - 420);
-                words = text.iter().filter(|w| (top..t.y).contains(&w.y) && w.area.0 < r + 40 && w.area.0 > l - 60 && !w.name.is_empty()).collect();
+                words = text.iter().filter(|w| (top..t.y).contains(&w.y) && w.area.0 < r + 40 && w.area.0 > l - 60 && !w.name.is_empty() && w.name != name).collect();
                 // The words nearest to the button matter. A heading of the page is far away.
                 words.sort_by_key(|w| -w.y);
                 let mut last = t.area.1;
@@ -725,6 +759,59 @@ fn belongs(usable: &mut [Target], text: &[Target]) {
             }
         }
     }
+}
+
+/// Typing games put every letter or word into a part of its own. Loose letters are no words, and of two equal ones side by side only one would
+/// stay. Pieces that touch become one line again. A few words side by side stay as they are: those are most often things of their own.
+fn joined(mut text: Vec<Target>) -> Vec<Target> {
+    text.sort_by_key(|t| (t.y, t.x));
+    let mut rows: Vec<Vec<Target>> = Vec::new();
+    for t in text {
+        let tall = |t: &Target| t.area.3 - t.area.1;
+        let fits = |row: &&mut Vec<Target>| (row[0].y - t.y).abs() * 3 <= tall(&t).min(tall(&row[0])) && tall(&t) * 2 <= tall(&row[0]) * 3 && tall(&row[0]) * 2 <= tall(&t) * 3;
+        match rows.iter_mut().rev().take(8).find(fits) {
+            Some(row) => row.push(t),
+            None => rows.push(vec![t]),
+        }
+    }
+    let mut out = Vec::new();
+    for mut row in rows {
+        row.sort_by_key(|t| t.area.0);
+        // A browser names many pieces twice, at the same place.
+        row.dedup_by(|b, a| a.name == b.name && (a.area.0 - b.area.0).abs() <= 2 && (a.area.2 - b.area.2).abs() <= 2);
+        let mut run: Vec<Target> = Vec::new();
+        for t in row {
+            let near = run.last().is_none_or(|last| {
+                let gap = t.area.0 - last.area.2;
+                let tall = t.area.3 - t.area.1;
+                gap * 10 <= tall * 8 && gap * 4 >= -tall
+            });
+            if !near {
+                out.append(&mut one_line(std::mem::take(&mut run)));
+            }
+            run.push(t);
+        }
+        out.append(&mut one_line(run));
+    }
+    out
+}
+
+fn one_line(run: Vec<Target>) -> Vec<Target> {
+    let signs: usize = run.iter().map(|t| t.name.chars().count()).sum();
+    if run.len() < 4 || signs > run.len() * 9 {
+        return run;
+    }
+    let mut line = run[0].clone();
+    for t in &run[1..] {
+        if (t.area.0 - line.area.2) * 100 > (t.area.3 - t.area.1) * 14 {
+            line.name.push(' ');
+        }
+        line.name.push_str(&t.name);
+        line.area = (line.area.0, line.area.1.min(t.area.1), line.area.2.max(t.area.2), line.area.3.max(t.area.3));
+    }
+    (line.x, line.y) = ((line.area.0 + line.area.2) / 2, (line.area.1 + line.area.3) / 2);
+    line.name = clean(&line.name, 400);
+    vec![line]
 }
 
 /// Reading order, each thing once, and never more than fits.
@@ -801,13 +888,34 @@ mod tests {
             usable.push(at("button", "Add to cart", left, top + 80, 120, 36));
         }
         usable.push(at("button", "Checkout", 20, 700, 120, 36));
-        belongs(&mut usable, &text);
+        belongs(&mut usable, &text, 24);
         assert_eq!(usable.iter().map(|t| t.value.as_str()).collect::<Vec<_>>(), ["for “Aria, $39”", "for “Quiet, $189”", "for “Hush, $129”", ""]);
         // Rows of a table.
         let text = [at("text", "report", 20, 100, 90, 20), at("text", "invoice", 20, 140, 90, 20)];
         let mut usable = vec![at("button", "Open", 200, 98, 60, 24), at("button", "Open", 200, 138, 60, 24)];
-        belongs(&mut usable, &text);
+        belongs(&mut usable, &text, 24);
         assert_eq!((usable[0].value.as_str(), usable[1].value.as_str()), ("for “report”", "for “invoice”"));
+        // Cards of which the page says no more than their words.
+        let mut text = vec![at("text", "Verbal Memory", 20, 100, 120, 20), at("text", "Test yourself", 20, 130, 90, 20), at("text", "Aim Trainer", 20, 200, 120, 20), at("text", "Test yourself", 20, 230, 90, 20)];
+        let all = text.clone();
+        belongs(&mut text, &all, 12);
+        assert_eq!(text.iter().map(|t| t.value.as_str()).collect::<Vec<_>>(), ["", "for “Verbal Memory”", "", "for “Aim Trainer”"]);
+    }
+
+    #[test]
+    fn loose_letters_become_words_again() {
+        let piece = |name: &str, l: i32, t: i32, w: i32| Target { x: l + w / 2, y: t + 12, area: (l, t, l + w, t + 24), name: name.into(), role: "text", ..Target::default() };
+        let mut text = Vec::new();
+        for (n, sign) in "happy little".chars().enumerate().filter(|(_, c)| *c != ' ') {
+            text.extend([piece(&sign.to_string(), 100 + n as i32 * 12, 200, 12), piece(&sign.to_string(), 100 + n as i32 * 12, 200, 12)]);
+        }
+        // Words, each in its own part, in the next line. Then things that only stand side by side.
+        for (n, word) in ["brown", "foxes", "jump", "over"].iter().enumerate() {
+            text.push(piece(word, 100 + n as i32 * 68, 236, 60));
+        }
+        text.extend([piece("Price", 100, 400, 50), piece("$39", 160, 400, 30), piece("Home", 100, 500, 50), piece("News", 300, 500, 50), piece("Shop", 500, 500, 50), piece("Help", 700, 500, 50)]);
+        let names: Vec<String> = ordered(joined(text), 80).into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["happy little", "brown foxes jump over", "Price", "$39", "Home", "News", "Shop", "Help"]);
     }
 
     #[test]
@@ -827,6 +935,8 @@ mod tests {
         assert_eq!(compare("", "12/1/2026", "December 1, 2026"), Arrived::Unknown);
         assert_eq!(compare("", "hello", ""), Arrived::Unknown);
         assert_eq!(compare("", ":)", "x"), Arrived::Unknown);
+        assert_eq!(compare("", "the quick brown fox", "fox"), Arrived::Unknown);
+        assert_eq!(compare("", "the quick brown fox", "ck brown fox"), Arrived::Part("ck brown fox".into()));
     }
 
     #[test]
@@ -890,6 +1000,7 @@ mod tests {
         let list = ordered(vec![at(90, 10, "Edit", "menu"), at(10, 12, "File", "menu"), at(12, 13, "File", "text"), at(5, 80, "", "button"), at(5, 90, "", "field")], 9);
         assert_eq!(list.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["File", "Edit", ""]);
         assert_eq!(share(0, -1440, 0), 1000);
+        assert_eq!((sharp(768, 1280), sharp(768, 1920), sharp(768, 2560), sharp(1024, 2560)), (768, 1024, 1024, 1365));
         assert_eq!(share(-720, -1440, 0), 500);
         assert_eq!(clean("a\r\n b\tc", 9), "a b c");
         assert_eq!(clean("abcdef", 3), "abc…");

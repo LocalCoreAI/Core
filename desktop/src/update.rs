@@ -239,11 +239,15 @@ async fn look(source: &Source, current: Version) -> Result<Option<Offer>, String
 }
 
 pub async fn check() -> Result<Option<Offer>, String> {
+    if !cfg!(windows) {
+        return Err("Updates come with the source code on this system. Run git pull, then tools/run.sh.".into());
+    }
     look(&source(), Version::current()).await
 }
 
-fn profile() -> Option<PathBuf> {
+pub(crate) fn profile() -> Option<PathBuf> {
     match std::env::var_os("CORE_DATA") {
+        // Always set by the service, on every system.
         Some(data) => Some(data.into()),
         None => Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Core")),
     }
@@ -528,8 +532,8 @@ mod tests {
                 format!("FILEVERSION {a},{b},{c},{}", current.build),
             ),
             (
-                include_str!("../../backend/mcp.py"),
-                format!("version=\"{CURRENT}\""),
+                include_str!("../../backend/__init__.py"),
+                format!("__version__ = \"{CURRENT}\""),
             ),
             (include_str!("../../CHANGELOG.md"), format!("## {CURRENT} ")),
         ] {

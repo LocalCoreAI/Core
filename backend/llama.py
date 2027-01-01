@@ -9,7 +9,7 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from .contracts import Capabilities, Model, PromptMessage, Settings
-from .providers import OpenAIProvider, ProviderError, ProviderEvent, ReplayItem, ToolReasoning, usage_metrics
+from .providers import OpenAIProvider, PolyStrataProvider, ProviderError, ProviderEvent, ReplayItem, ToolReasoning, usage_metrics
 from .tool_registry import ToolCall, ToolOutput, ToolSpec
 
 
@@ -19,8 +19,11 @@ FRESH = 30.0         # seconds an answer about a model is good for
 
 class LlamaProvider(OpenAIProvider):
     known = False      # whether this is llama.cpp, which takes a few fields more
+    ponders = False    # whether the model of llama.cpp can think
+    countless: set[str] = set()      # older llama.cpp servers that cannot count
     quiet: frozenset[str] = frozenset()      # models that Ollama can also run without thinking
     trusting = False   # Pilot tries a model also when nobody says that it can call tools
+    extras: dict[str, dict] = {}     # what a service wants back with a call
     asked: dict[tuple[str, str], tuple[float, dict]] = {}
     silent: set[tuple[str, str]] = set()     # models whose server never tells the context
 
@@ -48,6 +51,8 @@ class LlamaProvider(OpenAIProvider):
             tools = able.get("supports_tools", able.get("supports_tool_calls"))
             if tools is None:
                 tools = "tools" in (props.get("chat_template") or "")
+            template = props.get("chat_template") or ""
+            self.ponders = "think" in template or "reasoning" in template
             one = {"context": settings.get("n_ctx") if isinstance(settings, dict) else None, "tools": bool(tools),
                    "images": (props.get("modalities") or {}).get("vision") is True}
             return {name: one for name in names}
@@ -80,7 +85,8 @@ class LlamaProvider(OpenAIProvider):
             if about.get("chat") is False:
                 continue        # it only makes embeddings
             context = about.get("context")
-            able = Capabilities(reasoning=("default", "instant", "low") if self.known else ("default", "instant") if model.id in self.quiet else ("default",),
+            extras = dict.fromkeys(("top_k", "min_p", "repetition_penalty", "presence_penalty", "frequency_penalty", "seed", "native_prompt_count"), self.known)
+            able = Capabilities(**extras, reasoning_budget=self.known and self.ponders, reasoning=("default", "instant", "low") if self.known else ("default", "instant") if model.id in self.quiet else ("default",),
                                 native_tools=self.trusting or bool(about.get("tools")), images=bool(about.get("images")))
             result.append(model.model_copy(update={"context": context if type(context) is int and context > 0 else model.context, "capabilities": able}))
         # Core begins with the first one: better one that is loaded already, and one that can use tools, than a large one that happens to be listed first.
@@ -100,8 +106,33 @@ class LlamaProvider(OpenAIProvider):
         self.silent.add((self.origin, model))
         return SMALLEST
 
+    def generation_parameters(self, settings: Settings) -> dict:
+        """llama.cpp also takes the finer controls. Other servers may refuse a field that they do not know."""
+        return {"max_tokens": settings.max_tokens, **PolyStrataProvider.sampling(settings)} if self.known else super().generation_parameters(settings)
+
+    @staticmethod
+    def described(tools) -> list[dict]:
+        return [{"type": "function", "function": {"name": tool.name, "description": tool.description, "parameters": tool.parameters}} for tool in tools]
+
+    async def count_prompt(self, messages, settings) -> int | None:
+        return await self.count_with_tools(messages, settings, ())
+
     async def count_with_tools(self, messages, settings, tools) -> int | None:
-        return None
+        """The exact size, from llama.cpp. Pictures are left out here, as Core counts them itself."""
+        if not self.known or self.origin in self.countless:
+            return None
+        body = {"model": settings.model, "messages": self.messages(messages, pictures=False),
+                "chat_template_kwargs": {"enable_thinking": settings.reasoning != "instant"}}
+        if tools:
+            body["tools"] = self.described(tools)
+        try:
+            found = await self._json("POST", self.base_url + "/chat/completions/input_tokens", body, optional=True)
+        except ProviderError:
+            return None
+        if not found:
+            self.countless.add(self.origin)
+        count = found.get("input_tokens")
+        return count if type(count) is int and count > 0 else None
 
     async def stream(self, messages: list[PromptMessage], settings: Settings) -> AsyncIterator[ProviderEvent]:
         """Without tools, but with pictures and thoughts under both of their names."""
@@ -109,7 +140,7 @@ class LlamaProvider(OpenAIProvider):
             async for event in events:
                 yield event
 
-    def messages(self, items: list[ReplayItem]) -> list[dict]:
+    def messages(self, items: list[ReplayItem], pictures: bool = True) -> list[dict]:
         """Thoughts, words and calls of one answer belong into one message."""
         out: list[dict] = []
         for item in items:
@@ -117,7 +148,7 @@ class LlamaProvider(OpenAIProvider):
                 out.append({"role": "tool", "tool_call_id": item.call_id, "content": item.output})
                 continue
             if isinstance(item, PromptMessage) and item.role != "assistant":
-                shown = [self.pictures[image.id] for image in item.images if image.id in self.pictures]
+                shown = [self.pictures[image.id] for image in item.images if pictures and image.id in self.pictures]
                 out.append({"role": item.role, "content": [*({"type": "image_url", "image_url": {"url": url}} for url in shown),
                                                            {"type": "text", "text": item.content}] if shown else item.content})
                 continue
@@ -144,8 +175,7 @@ class LlamaProvider(OpenAIProvider):
         if settings.model in self.quiet and settings.reasoning == "instant":
             body["reasoning_effort"] = "none"
         if tools:
-            body["tools"] = [{"type": "function", "function": {"name": tool.name, "description": tool.description, "parameters": tool.parameters}}
-                             for tool in tools]
+            body["tools"] = self.described(tools)
             body["tool_choice"] = "auto" if allow_calls else "none"
         thought, said, calls, finish = "", "", {}, None
         async for packet in self._events("/chat/completions", body):
@@ -167,6 +197,10 @@ class LlamaProvider(OpenAIProvider):
                     call["call_id"] = part.get("id") or call["call_id"]
                     call["name"] += function.get("name") or ""
                     call["arguments"] += function.get("arguments") or ""
+                    if isinstance(part.get("extra_content"), dict) and call["call_id"]:
+                        if len(self.extras) > 2000:
+                            self.extras.clear()
+                        self.extras[call["call_id"]] = part["extra_content"]
                 finish = choice.get("finish_reason") or finish
         if not finish:
             raise ProviderError("The model stopped before its answer was complete.", 502)

@@ -39,7 +39,7 @@ pub fn waiting(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
         return None;
     }
     let mut shown = row![].spacing(10);
-    for ImageRef { id, name } in &app.pictures {
+    for ImageRef { id, name, .. } in &app.pictures {
         let remove = container(
             button(
                 container(icon("\u{e711}", 8.).color(skin.ink))
@@ -191,6 +191,26 @@ pub fn sent<'a>(app: &'a CoreApp, turn: &'a Turn, skin: Skin) -> Option<Element<
             .into(),
     };
     Some(container(content).max_width(560).into())
+}
+
+/// Pictures and videos that Core made, with what a person does next.
+pub fn made<'a>(app: &'a CoreApp, turn: &'a Turn, skin: Skin) -> Option<Element<'a, Message>> {
+    use crate::studio::Act;
+    let picture = sent(app, turn, skin)?;
+    let one = turn.images.first()?;
+    let clip = one.clip.is_some();
+    Some(
+        column![
+            picture,
+            row![
+                clip.then(|| action("Play video", Some(Message::Studio(Act::Play(one.id))), skin, ButtonLook::Primary)),
+                action(if clip { "Save video" } else { "Save picture" }, Some(Message::Studio(Act::Save(one.id))), skin, ButtonLook::Line),
+            ]
+            .spacing(8)
+        ]
+        .spacing(10)
+        .into(),
+    )
 }
 
 /// What dropping a file here will do.

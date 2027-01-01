@@ -28,13 +28,13 @@ pub struct Session {
     pub settled: String,
     pub partial: String,
     pub level: f32,
-    handle: task::Handle,
+    pub handle: task::Handle,
 }
 
 #[derive(Default)]
 pub struct Speech {
     pub session: Option<Session>,
-    epoch: u64,
+    pub epoch: u64,
     pub status: Option<SpeechStatus>,
     /// The person pressed the microphone before the speech model was there.
     pub offered: bool,
@@ -221,7 +221,7 @@ impl CoreApp {
                 });
                 return task;
             }
-            Dictation::Later => self.speech.offered = false,
+            Dictation::Later => (self.speech.offered, self.studio.wants_talk) = (false, false),
             Dictation::Install => return step("install"),
             Dictation::Check => return step("check"),
             Dictation::Remove => return step("remove"),
@@ -244,6 +244,9 @@ impl CoreApp {
                 if arrived {
                     self.speech.offered = false;
                     self.flash("Dictation is ready. Press the microphone to start.");
+                } else if ready && std::mem::take(&mut self.studio.wants_talk) {
+                    self.speech.offered = false;
+                    return self.studio_step(crate::studio::Act::Talk);
                 } else if ready && self.speech.offered {
                     return self.dictation(Dictation::Toggle);
                 }
@@ -326,6 +329,7 @@ impl CoreApp {
             }
             SpeechEvent::Level { value } => session.level = value,
             SpeechEvent::Partial { text, .. } => session.partial = text,
+            SpeechEvent::Phrase { text } if self.studio.talk.is_some() => return self.said(text),
             SpeechEvent::Phrase { text } => {
                 session.partial.clear();
                 if !session.settled.is_empty() {
@@ -340,6 +344,10 @@ impl CoreApp {
                 note,
             } => {
                 self.speech.session = None;
+                if self.studio.talk.is_some() {
+                    // Listening reached its longest time.
+                    return self.end_talk();
+                }
                 if text.is_empty() {
                     self.flash("No speech was heard. Check the microphone in Settings.");
                 } else if !changes.is_empty() {
@@ -366,6 +374,7 @@ impl CoreApp {
                 let settled = std::mem::take(&mut session.settled);
                 self.speech.session = None;
                 self.add_to_draft(&settled);
+                let _ = self.end_talk();
                 self.error = Some(text);
                 return crate::app::focus_box();
             }

@@ -19,6 +19,11 @@ def test_only_default_endpoint_can_receive_private_key(tmp_path):
     assert dest==manager.engine.url and key==manager.engine.key
 
 
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    monkeypatch.setattr(managed.graphics,"taken",lambda: 0)
+
+
 def test_failed_switch_rolls_back_and_crash_retries_once(tmp_path,monkeypatch):
     class Child:
         def __init__(self):
@@ -60,13 +65,13 @@ def test_failed_switch_rolls_back_and_crash_retries_once(tmp_path,monkeypatch):
 
 def test_the_engine_starts_from_a_faster_copy():
     from backend.engine_profiles import tuned
-    def args(tokens, *more):
-        return {"args": ["--max-context", str(tokens), "--vram-reserve-mib", "1024", "--kv", "q8_0", *more], "env": {"STRATA_WDDM_MARGIN_MIB": "1024"}, "backend": "hip"}
+    def args(tokens, *more, reserve="1024"):
+        return {"args": ["--max-context", str(tokens), "--vram-reserve-mib", reserve, "--kv", "q8_0", *more], "env": {"STRATA_WDDM_MARGIN_MIB": "1024"}, "backend": "hip"}
     slow = args(262144, "--kv-block-cache")
     from backend.engine_profiles import KEEPING
-    assert tuned(slow) == args(262144, *KEEPING, "--vram-pool") and tuned(tuned(slow)) == tuned(slow) and "--kv-block-cache" in slow["args"]
+    assert tuned(slow) == args(262144, *KEEPING, "--vram-pool", reserve="1024") and tuned(tuned(slow)) == tuned(slow) and "--kv-block-cache" in slow["args"]
     # Values someone chose for the memory of chats stay, and nothing of a chat goes to a file.
-    own = args(262144, "--conversation-cache-mib", "0", "--vram-pool")
+    own = args(262144, "--conversation-cache-mib", "0", "--vram-pool", reserve="512")
     assert tuned(own) == own and not any("dir" in arg or "disk" in arg for arg in KEEPING)
     # Very large sizes, settings made by hand and other profiles stay as they are.
     for profile in (args(409600, "--kv-block-cache"), args(131072, "--kv-block-cache", "1024"), args(131072, "--kv-block-cache", "--kv-block-stage-above", "0"), args(32768, "--kv-whole"), args(65536) | {"backend": "cuda"}, {}, {"args": None}):
@@ -125,7 +130,7 @@ def test_missing_shard_fails_before_launch(tmp_path):
     manager.engine=managed.Engine(tmp_path,name,tmp_path)
     asyncio.run(manager.monitor())
     assert manager.engine.process is None and manager.state=="failed"
-    assert "shard" in manager.detail
+    assert "missing" in manager.detail and str(shard) in manager.detail
 
 
 def test_large_contexts_are_added_once_and_keep_existing_files(tmp_path):
@@ -210,6 +215,188 @@ def test_a_second_engine_waits_for_the_first(tmp_path, monkeypatch):
     async def launch():
         seen.append((list(running),manager.detail))
         raise RuntimeError
-    manager.engine=SimpleNamespace(profile=tmp_path/name,launch=launch)
+    manager.engine=SimpleNamespace(own=False,profile=tmp_path/name,launch=launch)
     asyncio.run(manager.watch())
     assert seen==[([],"Loading local model… Your chats are available.")]
+
+
+def test_a_core_opened_by_an_installer_says_how_to_reach_the_model(tmp_path, monkeypatch):
+    name=config_filename(8192)
+    (tmp_path/name).write_text(json.dumps({"args":["--model",str(tmp_path/"linked/demo.gguf")],"exe":__file__}))
+    manager=managed.Manager(tmp_path,tmp_path,int)
+    manager.engine=managed.Engine(tmp_path,name,tmp_path)
+    monkeypatch.setattr(managed.system,"linkless",lambda: True)
+    asyncio.run(manager.monitor())
+    assert manager.state=="failed" and "Start menu" in manager.detail
+
+
+class Child:
+    def __init__(self):
+        self.end=asyncio.Event()
+    async def wait(self):
+        await self.end.wait()
+
+
+def renewing(tmp_path,monkeypatch,check,sizes=((9000,12000),(12000,14000)),fail=()):
+    """A manager with a pretend engine and card. `sizes`: what the engine and all programs hold after each start, in MiB."""
+    starts=[]
+
+    async def launch(engine):
+        starts.append((engine.port,engine.key))
+        if len(starts) in fail:
+            raise RuntimeError()
+        engine.process,engine.spare=Child(),2048
+        return {"max_context":8192}
+
+    async def stop(engine):
+        if engine.process:
+            engine.process.end.set()
+            await asyncio.sleep(0)
+            engine.process=None
+
+    async def settled():
+        pass
+
+    def usage(self):
+        own,taken=sizes[min(len(starts),len(sizes))-1]
+        return managed.graphics.Use(16304,taken,own)
+
+    async def run():
+        monkeypatch.setattr(managed.Engine,"launch",launch)
+        monkeypatch.setattr(managed.Engine,"stop",stop)
+        monkeypatch.setattr(managed,"settled",settled)
+        monkeypatch.setattr(managed.Manager,"usage",usage)
+        manager=managed.Manager(tmp_path,tmp_path,int)
+        (tmp_path/config_filename(8192)).write_text(json.dumps({"args":["--model",__file__],"exe":__file__}))
+        manager.begin(managed.Engine(tmp_path,config_filename(8192),tmp_path))
+        await asyncio.sleep(.02)
+        assert manager.state=="ready"
+        try:
+            await check(manager,starts)
+        finally:
+            await manager.close()
+    asyncio.run(run())
+
+
+def test_freed_vram_is_taken_between_two_requests_of_a_task(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        async with manager.turn(True):
+            for _ in range(managed.LASTING-1):
+                await manager.measure()
+            assert not manager.wanted() and manager.room==0, "it has to last"
+            await manager.measure()
+            assert manager.room==16304-12000-2048 and not manager.wanted(), "never while the engine writes"
+            async with manager.turn(True):
+                pass
+            assert len(starts)==1
+        async with manager.turn(False):
+            assert len(starts)==1, "a question about its state is no reason"
+        manager.hold=lambda: True
+        async with manager.turn(True):
+            assert len(starts)==1, "Pilot is not held up"
+        manager.hold=lambda: False
+        turns=[manager.turn(True) for _ in range(3)]
+        await asyncio.gather(*(turn.__aenter__() for turn in turns))
+        assert len(starts)==2 and starts[0]==starts[1], "one new start, at the same address with the same key"
+        assert manager.state=="ready" and manager.active==3
+        for turn in turns:
+            await turn.__aexit__(None,None,None)
+        for _ in range(managed.LASTING):
+            await manager.measure()
+        assert manager.room==256 and not manager.wanted()
+        manager.engine.process.end.set()
+        await asyncio.sleep(.02)
+        assert len(starts)==3 and manager.state=="ready", "a crash is still noticed"
+    renewing(tmp_path,monkeypatch,check)
+
+
+def test_a_new_start_without_a_gain_is_not_repeated(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        for _ in range(3):
+            for _ in range(managed.LASTING):
+                await manager.measure()
+            async with manager.turn(True):
+                pass
+        assert len(starts)==2 and manager.rest > managed.monotonic()+3000
+    renewing(tmp_path,monkeypatch,check,sizes=((9000,12000),(9000,12000)))
+
+
+def test_a_failed_new_start_falls_back_to_the_usual_one(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        for _ in range(managed.LASTING):
+            await manager.measure()
+        async with manager.turn(True):
+            assert len(starts)==3 and manager.state=="ready"
+    renewing(tmp_path,monkeypatch,check,fail=(2,))
+
+
+def test_only_an_engine_with_a_fixed_pool_starts_again(tmp_path):
+    engine=managed.Engine(tmp_path,"x",tmp_path)
+    args=["--vram-reserve-mib","1024","--vram-pool"]
+    assert engine.leaves({"backend":"hip","args":args,"env":{"STRATA_WDDM_MARGIN_MIB":"1024"}})==2048
+    assert engine.leaves({"backend":"hip","args":args[:2]}) is None and engine.leaves({"backend":"cuda","args":args}) is None
+
+
+def test_requests_pass_through_the_turn(tmp_path):
+    import httpx
+    from contextlib import asynccontextmanager
+    from backend.providers import make_provider
+    seen=[]
+
+    @asynccontextmanager
+    async def turn(writes):
+        seen.append(writes)
+        yield
+        seen.append("done")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200,json={"data":[]}) if r.method=="GET" else httpx.Response(200,text="data: [DONE]\n\n",headers={"content-type":"text/event-stream"}))) as client:
+            provider=make_provider(client,ProviderConfig())
+            provider.turn=turn
+            await provider._json("GET",provider.origin+"/health")
+            assert [e async for e in provider._events("/responses",{})]==[]
+    asyncio.run(run())
+    assert seen==[False,"done",True,"done"]
+
+
+def test_a_full_card_makes_the_engine_give_vram_back(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        for _ in range(managed.LASTING-1):
+            await manager.measure()
+        assert not manager.tight, "it has to last"
+        await manager.measure()
+        assert manager.tight and manager.room==0
+        async with manager.turn(True):
+            assert len(starts)==2
+        assert managed.monotonic() < manager.rest <= managed.monotonic()+managed.REST, "it helped, so the next change may follow soon"
+        for _ in range(managed.LASTING):
+            await manager.measure()
+        assert not manager.tight and not manager.wanted()
+    renewing(tmp_path,monkeypatch,check,sizes=((12000,16200),(8000,14600)))
+
+
+def test_the_two_margins_together_leave_two_gigabytes():
+    from backend.engine_profiles import tuned
+
+    def reserve(value,margin):
+        args=tuned({"backend":"hip","args":["--max-context","262144","--vram-reserve-mib",value],"env":{"STRATA_WDDM_MARGIN_MIB":margin}})["args"]
+        return args[args.index("--vram-reserve-mib")+1]
+    assert reserve("1024","1024")=="1024", "less made Windows move the engine to system memory"
+    assert reserve("1024","1536")=="512" and reserve("768","768")=="768"
+    assert reserve("2048","1024")=="2048" and reserve("300","1024")=="300", "chosen by hand"
+    assert tuned({"backend":"hip","args":["--max-context","8192"]})["args"][-1]=="--vram-pool"
+
+
+def test_an_engine_that_windows_moved_to_system_memory_starts_again(tmp_path,monkeypatch):
+    async def check(manager,starts):
+        usage=managed.graphics.Use(16304,14600,9000,2100)
+        monkeypatch.setattr(managed.Manager,"usage",lambda self: usage)
+        for _ in range(managed.LASTING-1):
+            await manager.measure()
+        assert not manager.tight, "it has to last"
+        await manager.measure()
+        assert manager.tight and manager.wanted()
+        usage=managed.graphics.Use(16304,14600,9000,700)
+        await manager.measure()
+        assert not manager.tight, "a few hundred MiB are always there"
+    renewing(tmp_path,monkeypatch,check)

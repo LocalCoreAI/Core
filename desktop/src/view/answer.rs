@@ -10,6 +10,10 @@ use crate::app::Message;
 /// Iced draws code on black in every theme. This follows the page.
 pub fn settings(size: f32, theme: Theme, skin: Skin) -> markdown::Settings {
     let mut settings = markdown::Settings::with_text_size(size, theme);
+    // Headings order a reply. They should not shout.
+    let step = |by: f32| iced::Pixels(size * by);
+    (settings.h1_size, settings.h2_size, settings.h3_size) = (step(1.5), step(1.25), step(1.1));
+    (settings.h4_size, settings.h5_size, settings.h6_size) = (step(1.), step(1.), step(1.));
     settings.style.inline_code_color = skin.ink;
     settings.style.inline_code_highlight.background = skin.hover.into();
     settings

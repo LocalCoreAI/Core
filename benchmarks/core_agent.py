@@ -32,12 +32,14 @@ LIMIT = 1500
 def all_tasks() -> list:
     """The small tasks and the larger projects."""
     try:
+        from benchmarks.core_builds import BUILDS
         from benchmarks.core_projects import PROJECTS
         from benchmarks.core_tasks import TASKS
     except ImportError:
+        from core_builds import BUILDS
         from core_projects import PROJECTS
         from core_tasks import TASKS
-    return TASKS + PROJECTS
+    return TASKS + PROJECTS + BUILDS
 
 
 def place(files: dict, root: Path):
@@ -153,12 +155,12 @@ async def single(task, url: str, settings: dict, keep: str = "") -> dict:
 
 async def own_engine(args) -> int:
     """Starts an engine the way Core does, measures, and always stops it again."""
-    from backend.managed import Engine
+    from backend.managed import Engine, home
     if "strata-poly" in subprocess.run(["tasklist"], capture_output=True, text=True, errors="replace").stdout:
         print("Another engine is running. Two of them share the graphics card and spoil every time. Stop it first.")
         return 3
     with tempfile.TemporaryDirectory(prefix="core-bench-engine-", ignore_cleanup_errors=True) as folder:
-        engine = Engine(args.terminal, args.engine, folder, args.engine_python)
+        engine = Engine(args.terminal or home(), args.engine, folder, args.engine_python)
         try:
             health = await engine.launch()
             print(f"Engine ready: {health.get('model')}, context {health.get('max_context')}", flush=True)
@@ -285,7 +287,7 @@ if __name__ == "__main__":
     runner.add_argument("--out", required=True)
     runner.add_argument("--keep", help="folder for the finished projects and full logs")
     runner.add_argument("--engine", help="file name of an installed engine profile to start")
-    runner.add_argument("--terminal", default=str(Path.home() / "AI Harness/PolyStrata/terminal"))
+    runner.add_argument("--terminal", help="the newest installed PolyStrata if left out")
     runner.add_argument("--engine-python", default=sys.executable, help="a Python with the packages of the engine, such as runtime/python.exe of an installed Core")
     runner.set_defaults(key="")
     commands.add_parser("report").add_argument("file")

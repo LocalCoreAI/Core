@@ -271,6 +271,17 @@ impl Bridge {
         .await
     }
 
+    /// What Core knows about its model file. Null gets llama.cpp, an object changes the choice.
+    pub async fn model_file(&self, change: Option<serde_json::Value>) -> Result<crate::model_file::ModelFile, Error> {
+        let request = match change {
+            None => self.http.get(self.endpoint("/api/engine/file")),
+            Some(serde_json::Value::Null) => self.http.post(self.endpoint("/api/engine/program")),
+            Some(body) => self.http.put(self.endpoint("/api/engine/file")).json(&body),
+        };
+        // Changing over first closes the engine that runs now.
+        self.json_with_timeout(request, Duration::from_secs(45)).await
+    }
+
     pub async fn search_history(
         &self,
         text: String,
@@ -341,6 +352,15 @@ impl Bridge {
                 .json(&serde_json::json!({"kind":kind,"base_url":base_url})),
         )
         .await
+    }
+
+    /// A request whose answer is read as the wanted type.
+    pub async fn call<T: serde::de::DeserializeOwned>(&self, method: reqwest::Method, path: &str, body: Option<serde_json::Value>) -> Result<T, Error> {
+        let mut request = self.http.request(method, self.endpoint(path));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        self.json_with_timeout(request, Duration::from_secs(45)).await
     }
 
     pub async fn pilot(&self, since: i64) -> Result<crate::flight::Snapshot, Error> {
@@ -555,6 +575,11 @@ impl Bridge {
         .await
     }
 
+    /// A request whose answer is empty.
+    pub async fn order(&self, path: &str) -> Result<(), Error> {
+        self.checked(self.http.post(self.endpoint(path))).await.map(|_| ())
+    }
+
     pub async fn speech_order(&self, order: &str) -> Result<(), Error> {
         self.checked(
             self.http
@@ -748,6 +773,41 @@ impl Bridge {
             Duration::from_secs(300),
         )
         .await
+    }
+
+    /// Words for the task that runs now.
+    pub async fn say(&self, reply: Uuid, words: &str) -> Result<(), Error> {
+        self.checked(self.http.post(self.endpoint(&format!("/api/generations/{reply}/say"))).json(&serde_json::json!({ "content": words })).timeout(Duration::from_secs(8))).await?;
+        Ok(())
+    }
+
+    pub async fn programs(&self, id: Uuid) -> Result<Vec<crate::work::Program>, Error> {
+        self.json(self.http.get(self.endpoint(&format!("/api/conversations/{id}/programs")))).await
+    }
+
+    pub async fn stop_program(&self, id: Uuid, number: u32) -> Result<Vec<crate::work::Program>, Error> {
+        self.json(self.http.post(self.endpoint(&format!("/api/conversations/{id}/programs/{number}/stop")))).await
+    }
+
+    pub async fn git(&self, id: Uuid) -> Result<crate::work::Git, Error> {
+        self.json_with_timeout(self.http.get(self.endpoint(&format!("/api/conversations/{id}/git"))), Duration::from_secs(60)).await
+    }
+
+    pub async fn git_diff(&self, id: Uuid, path: &str) -> Result<crate::work::Shown, Error> {
+        self.json_with_timeout(self.http.post(self.endpoint(&format!("/api/conversations/{id}/git/diff"))).json(&serde_json::json!({ "path": path })), Duration::from_secs(60)).await
+    }
+
+    /// Hooks of the project run with it and may take a while.
+    pub async fn git_commit(&self, id: Uuid, message: &str, paths: &[String]) -> Result<crate::work::Made, Error> {
+        self.json_with_timeout(
+            self.http.post(self.endpoint(&format!("/api/conversations/{id}/git/commit"))).json(&serde_json::json!({ "message": message, "paths": paths })),
+            Duration::from_secs(200),
+        )
+        .await
+    }
+
+    pub async fn git_switch(&self, id: Uuid, name: &str, new: bool) -> Result<crate::work::Git, Error> {
+        self.json_with_timeout(self.http.post(self.endpoint(&format!("/api/conversations/{id}/git/switch"))).json(&serde_json::json!({ "name": name, "new": new })), Duration::from_secs(90)).await
     }
 
     pub async fn undo(&self, id: Uuid, reply: Uuid) -> Result<Undone, Error> {
@@ -962,6 +1022,7 @@ mod tests {
                 let whole = bridge.source_text(chat, file.id).await.unwrap();
                 assert_eq!(whole.chars().count(), sources[0].size);
                 let request = Generate {
+                    spoken: false,
                     files: vec![file.id],
                     ask_execution: true,
                     allow_execution: false,
@@ -1037,6 +1098,7 @@ mod tests {
                 let snapshot = bridge.open().await.unwrap();
                 assert!(snapshot.provider.models[0].capabilities.native_tools);
                 let request = Generate {
+                    spoken: false,
                     files: Vec::new(),
                     ask_execution: true,
                     allow_execution: false,
@@ -1114,6 +1176,7 @@ mod tests {
                 let back = bridge.image(image.id).await.unwrap();
                 assert!(back.len() == size && crate::pictures::thumb(&back).is_some());
                 let request = Generate {
+                    spoken: false,
                     files: Vec::new(),
                     ask_execution: true,
                     allow_execution: false,

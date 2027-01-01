@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import secrets
-from . import artifacts, core_agent, core_tools, files, images, knowledge, lab, memory, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision
+from . import artifacts, bring, cloud as cloud_module, starter as starter_module, connectors, create, learn, plugins, core_agent, core_git, core_tools, files, images, knowledge, lab, memory, own_engine, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision, voice as voice_module
 from .scheduler import BackgroundQueue
 from collections.abc import Callable
 from datetime import datetime
@@ -19,12 +19,13 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .contracts import (
-    AppError, ContextChange, ContextChanged, Conversation, CoreChange, FoundServer, NewConversation, ConversationDetail, ConversationTitle,
-    Generate, GenerationEvent, HistorySearch, Message, NetworkChange, PromptMessage, ProviderConfig, ProviderStatus, Settings, ToolAvailability, UsageDay, UsageWindow,
+    AppError, ContextChange, ContextChanged, Conversation, CoreChange, FoundServer, GitBranch, GitCommit, GitFile, NewConversation, ConversationDetail, ConversationTitle,
+    Generate, GenerationEvent, HistorySearch, Message, NetworkChange, PromptMessage, ProviderConfig, ProviderStatus, Said, Settings, ToolAvailability, UsageDay, UsageWindow,
 )
 from .engine_profiles import SUPPORTED_PROFILES as PROFILES
 from .harness import Harness, prepare
 from .llama import LlamaProvider
+from .vault import Vault
 from .providers import InferenceProvider, PolyStrataProvider, make_provider
 from .store import Store
 from .tool_registry import ToolRegistry
@@ -46,6 +47,7 @@ def create_app(
     store = Store(database or Path(os.environ.get("WORKBENCH_DB", ROOT / ".data/workbench.sqlite3")))
     default_provider = ProviderConfig(base_url=os.environ.get("WORKBENCH_PROVIDER_URL", ProviderConfig().base_url))
     key = os.environ.get("WORKBENCH_PROVIDER_API_KEY", "")
+    registry = ToolRegistry(registry.tools.values())        # connectors and plugins add to the one of this app only
     harness = Harness(store, registry=registry)
 
     workspace = lab.Lab(store, harness)
@@ -56,9 +58,11 @@ def create_app(
 
     parts = resources.Resources()
     speech = parts.add(speech_module.Speech(store))
+    speaker = parts.add(voice_module.Voice(store))
 
     async def tidy():
         """Helpers that nobody uses give their memory back."""
+        await asyncio.to_thread(app.state.studio.tidy)
         while True:
             await asyncio.sleep(20)
             with suppress(OSError):
@@ -79,13 +83,20 @@ def create_app(
                 await manager.start(store)
             queue.start(run_title, (lambda row: tasks.run(row, store, harness, provider_for)) if tasks.enabled() else None)
             sweeper = asyncio.create_task(tidy())
-            app.state.early = asyncio.create_task(when_loaded()) if manager else None
+            app.state.early = None
+            shelf.refresh()
+            await hub.start()
+            loaded()
             try:
                 yield
             finally:
                 sweeper.cancel()
                 if app.state.early:
                     app.state.early.cancel()
+                await learner.close()
+                await hub.close()
+                await clouds.account.cancel()
+                await app.state.puller.close()
                 await pilot.close()
                 await parts.close()
                 await workspace.stop()
@@ -95,8 +106,10 @@ def create_app(
                     job.stop()
                     if job.task:
                         await job.task
+                await harness.programs.close()
 
                 if manager:
+                    await app.state.getter.close()
                     await manager.close()
 
     app = FastAPI(title="Core", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -133,13 +146,24 @@ def create_app(
         field = ".".join(str(part) for part in error.errors()[0]["loc"] if part != "body")
         return JSONResponse({"detail": f"Check the value for {field or 'the request'}."}, status_code=422)
 
+    clouds = cloud_module.Cloud(Vault(store.path.parent))
+
+    hub = app.state.hub = connectors.Hub(store, registry, Vault(store.path.parent), lambda: app.state.inference)
+    shelf = app.state.shelf = plugins.Shelf(store, registry, hub)
+    registry.services = hub.offered
+    studio = app.state.studio = create.Studio(store, lambda: app.state.inference, Vault(store.path.parent))
+    registry.tools["create_image"] = create.tool(studio)
+
     def provider_for(config: ProviderConfig) -> InferenceProvider:
+        if config.remote:
+            return clouds.provider(app.state.inference, config)
         if manager and (owned := manager.route(app.state.inference,config,factory)):
             return owned
         # The optional key belongs only to the operator-configured endpoint.
         return factory(app.state.inference, config, key if config.base_url == default_provider.base_url else "")
 
     def editable():
+        learner.drop()
         if harness.busy:
             raise AppError("Wait for the current generation or model change before making this change.", 409)
 
@@ -162,16 +186,29 @@ def create_app(
                     status.engine_context, status.context_choices = await provider.context_options()
             except AppError:
                 pass
+        elif runs_file(provider):
+            status.engine_context, status.context_choices = manager.allocation, await asyncio.to_thread(manager.choices)
+            status.detail = manager.notice or status.detail
         return status
+
+    def runs_file(provider) -> bool:
+        """The engine is llama.cpp with a model file, started by Core."""
+        return bool(manager and manager.state == "ready" and manager.engine.own and provider.base_url == manager.engine.url)
+
+    def keeps(provider) -> bool:
+        """The engine keeps what it has read, so a request that goes on from there starts at once."""
+        return isinstance(provider, PolyStrataProvider) or getattr(provider, "known", False)
 
     async def read_early():
         """Lets the engine read what every new chat begins with, once the model is loaded. The first message then starts as fast as later ones."""
         with suppress(AppError, OSError, httpx.HTTPError):
             provider = provider_for(store.provider())
-            if harness.busy or pilot.running or not isinstance(provider, PolyStrataProvider):
+            if harness.busy or pilot.running:
                 return
             saved = store.settings()
             models = await provider.list_models()
+            if not keeps(provider):
+                return
             model = next((m for m in models if m.id == saved.model), None if saved.model else next(iter(models), None))
             if model is None:
                 return
@@ -195,10 +232,16 @@ def create_app(
 
     app.state.read_early = read_early
 
+    def loaded():
+        """Once more after another engine or model was chosen."""
+        if app.state.early:
+            app.state.early.cancel()
+        app.state.early = asyncio.create_task(when_loaded()) if manager else None
+
     async def title_inside(conversation_id: str, provider: InferenceProvider, model: str) -> str | None:
         """Asks at the end of the chat itself. A request of its own would push the chat out of the engine's memory, and the next reply would read everything again."""
         sent, harness.sent = harness.sent, None
-        if not isinstance(provider, PolyStrataProvider) or not sent or sent[0] != conversation_id or sent[2].model != model:
+        if not keeps(provider) or not sent or sent[0] != conversation_id or sent[2].model != model:
             return None
         _, said, settings, tools = sent
         provider.pictures = await asyncio.to_thread(images.load, store, [image.id for item in said for image in getattr(item, "images", ())])
@@ -250,9 +293,13 @@ def create_app(
     async def run_title(chat):
         return await summarize_title(chat, provider_for(store.provider()))
 
+    learner = app.state.learner = learn.Learner(store, harness, provider_for, keeps)
+    queue.others.append(learner.give_way)
     pilot = pilot_module.Pilot(store, harness, provider_for)
     speech.names = pilot.apps.spoken
     app.state.pilot = pilot
+    if manager:
+        manager.hold, manager.renewed = lambda: pilot.running, loaded
     pilot_module.routes(app, pilot, queue)
     artifacts.routes(app,store)
     knowledge.routes(app, store, storable)
@@ -263,8 +310,17 @@ def create_app(
     images.routes(app, store)
     files.routes(app, store, speech)
     speech_module.routes(app, speech, parts)
+    app.state.voice = speaker
+    voice_module.routes(app, speaker)
+    bring.routes(app, store, editable)
     memory.routes(app, store)
+    cloud_module.routes(app, clouds, editable)
+    connectors.routes(app, hub, editable)
+    plugins.routes(app, shelf, editable)
+    create.routes(app, studio, editable)
+    starter_module.routes(app)
     vision.routes(app, manager, editable)
+    own_engine.routes(app, manager, store, editable, loaded)
 
     @app.get("/api/work")
     async def work():
@@ -312,9 +368,11 @@ def create_app(
         editable()
         if manager:
             await manager.close()
+        clouds.leaving(store.provider(), config)
         store.configure_provider(config)
         if manager:
             await manager.start(store)
+            loaded()
         return config
 
     @app.get("/api/provider/find")
@@ -349,7 +407,8 @@ def create_app(
     async def engine_context(update: ContextChange) -> ContextChanged:
         editable()
         provider = provider_for(store.provider())
-        if not isinstance(provider, PolyStrataProvider):
+        own = runs_file(provider)
+        if not own and not isinstance(provider, PolyStrataProvider):
             raise AppError("This provider manages its context window outside Core.", 422)
         harness.maintenance = True
         try:
@@ -358,7 +417,7 @@ def create_app(
                 provider=provider_for(store.provider())
             else:
                 await provider.switch_context(update.tokens)
-            settings = store.save_engine_context(update.tokens, set(PROFILES.values()))
+            settings = store.fit_context(manager.allocation) if own else store.save_engine_context(update.tokens, set(PROFILES.values()))
             return ContextChanged(provider=await get_provider_status(provider), settings=settings)
         finally:
             harness.maintenance = False
@@ -457,6 +516,7 @@ def create_app(
     async def delete_conversation(conversation_id: UUID):
         editable()
         store.delete(str(conversation_id))
+        await harness.programs.forget(str(conversation_id))
 
     @app.post("/api/conversations/{conversation_id}/generate")
     async def generate(conversation_id: UUID, action: Generate, request: Request):
@@ -474,6 +534,10 @@ def create_app(
                       request.headers.get("x-barnum-tool-events") in ("1", "2"))
 
         async def events():
+            aloud = voice_module.Reader(speaker) if action.spoken else None
+            if aloud:
+                speaker.muted = False
+                await speaker.stop()
             try:
                 started = GenerationEvent(
                     type="generation_started", generation_id=job.assistant.id,
@@ -486,6 +550,8 @@ def create_app(
                     except TimeoutError:
                         yield ": keep-alive\n\n"
                         continue
+                    if aloud:
+                        await aloud.event(event)
                     if event.type == "answer_reset" and request.headers.get("x-barnum-tool-events") != "2":
                         continue
                     if event.type in ("tool_update", "verification_update") and not live_tools:
@@ -501,6 +567,8 @@ def create_app(
                         else:
                             if getattr(provider, "summarize_title", None) and (source := store.title_source(str(conversation_id))):
                                 queue.enqueue(str(conversation_id), source[0])
+                    if event.type == "generation_finished" and saved.memory == "auto":
+                        learner.note(str(conversation_id), harness.sent if harness.sent and harness.sent[0] == str(conversation_id) else None)
                     yield f"data: {event.model_dump_json(exclude_none=True)}\n\n"
                     if event.type in ("generation_finished", "generation_cancelled", "generation_error"):
                         return
@@ -533,6 +601,55 @@ def create_app(
             raise AppError("This generation is no longer active.", 404)
         job.stop()
         return {"status": "cancelling"}
+
+    @app.post("/api/generations/{generation_id}/say", status_code=202)
+    async def say(generation_id: UUID, words: Said):
+        """A message for Core while it works."""
+        job = harness.job
+        if job is None or job.assistant.id != str(generation_id) or not job.hears or job.cancel_requested:
+            raise AppError("Core has just finished. Send it as a new message.", 409)
+        if len(job.said) >= 8:
+            raise AppError("Core has not read your last messages yet.", 429)
+        job.said.append(words.content.strip())
+        return {"accepted": True}
+
+    def core_folder(conversation_id) -> Path:
+        chat = store.conversation(str(conversation_id))
+        if chat.kind != "core" or not chat.folder:
+            raise AppError("This chat has no folder.", 404)
+        return core_tools.working_folder(chat.folder)
+
+    @app.get("/api/conversations/{conversation_id}/programs")
+    async def programs(conversation_id: UUID):
+        found = harness.programs.chats.get(str(conversation_id))
+        return found.listed(core_tools.without_keys) if found else []
+
+    @app.post("/api/conversations/{conversation_id}/programs/{number}/stop")
+    async def stop_program(conversation_id: UUID, number: int):
+        await harness.programs.get(str(conversation_id), number).stop()
+        return harness.programs.of(str(conversation_id)).listed(core_tools.without_keys)
+
+    @app.get("/api/conversations/{conversation_id}/git")
+    async def git_state(conversation_id: UUID):
+        folder = core_folder(conversation_id)
+        found = await core_git.later(core_git.status, folder)
+        return found | {"branches": await core_git.later(core_git.branches, folder) if found["repository"] else []}
+
+    @app.post("/api/conversations/{conversation_id}/git/diff")
+    async def git_diff(conversation_id: UUID, wanted: GitFile):
+        return await core_git.later(core_git.difference, core_folder(conversation_id), wanted.path)
+
+    @app.post("/api/conversations/{conversation_id}/git/commit")
+    async def git_commit(conversation_id: UUID, wanted: GitCommit):
+        editable()
+        return await core_git.later(core_git.commit, core_folder(conversation_id), wanted.message, wanted.paths)
+
+    @app.post("/api/conversations/{conversation_id}/git/switch")
+    async def git_switch(conversation_id: UUID, wanted: GitBranch):
+        editable()
+        folder = core_folder(conversation_id)
+        found = await core_git.later(core_git.switch, folder, wanted.name, wanted.new)
+        return found | {"branches": await core_git.later(core_git.branches, folder)}
 
     static = ROOT / "frontend/dist"
     if (static / "index.html").is_file():

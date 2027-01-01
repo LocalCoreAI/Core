@@ -82,6 +82,13 @@ impl Rig {
             {"id":uuid::Uuid::from_u128(1),"title":"Old plan","archived":true,"updated_at":"2026-12-20T10:00:00Z"},
             {"id":uuid::Uuid::from_u128(2),"title":"Router notes, with a title that is far too long for a narrow window","archived":true,"kind":"core","folder":"C:\\work\\api"}
         ])).unwrap();
+        app.extras.connectors = serde_json::from_value(serde_json::json!([{"id":"n","name":"Notes","enabled":true,"ask":"changes","where":"npx notes","remote":false,
+            "state":"ready","detail":"","tools":["read_note","write_note"]}])).ok();
+        app.extras.plugins = serde_json::from_value(serde_json::json!([{"id":"p","name":"Reports","about":"Writes reports","version":"1","enabled":true,
+            "skills":[{"name":"report","about":"Writes one","path":"C:\\x"}],"connectors":[]}])).unwrap();
+        app.studio.makers = serde_json::from_value(serde_json::json!({"makers":[{"id":"comfy:z","name":"Z-Image in ComfyUI","kind":"image"}],
+            "image":"comfy:z","video":"","workflows":["A workflow with a rather long name for a narrow window"]})).ok();
+        app.studio.voice = serde_json::from_value(serde_json::json!({"voices":[{"id":"z","name":"Zira - English (United States)"}],"voice":"z","rate":1,"detail":""})).ok();
         app.inspector_open = true;
         app.inspector_settings = true;
         app.settings_section = section;

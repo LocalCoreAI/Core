@@ -1,6 +1,7 @@
 """Installed Windows Qwen4 profiles used by the launcher and the context control."""
 import argparse
 import json
+from contextlib import suppress
 from pathlib import Path
 
 from .store import Store
@@ -18,6 +19,10 @@ SUPPORTED_PROFILES = {n: PROFILES.get(n, f"{MODEL}-{n//1024}k") for n in PRESETS
 RESERVE_MIB = 768
 # Free VRAM the engine leaves for Windows. 512 spills into system RAM without being faster; 1536 leaves speed unused.
 LARGE_MARGIN_MIB = 1024
+# With the pool, the engine keeps two margins: STRATA_WDDM_MARGIN_MIB for what other programs take, and its own reserve. This is the sum.
+# It looks like idle memory, but 1536 filled the card so far that Windows moved 2 GB of the engine to system RAM: 47 tokens per second and not
+# 100, measured on a 16 GB card with more of the model on it than before.
+FREE_MIB = 2048
 
 
 def config_filename(tokens: int) -> str:
@@ -68,6 +73,12 @@ def tuned(profile: dict) -> dict:
     if not any(arg.startswith(("--conversation-cache", "--shared-prefix", "--prompt-cache", "--radix", "--no-radix")) for arg in extra):
         changed += KEEPING
     changed.append("--vram-pool")
+    with suppress(ValueError, IndexError, TypeError, AttributeError):
+        place = changed.index("--vram-reserve-mib") + 1
+        margin = int((profile.get("env") or {}).get("STRATA_WDDM_MARGIN_MIB", LARGE_MARGIN_MIB))
+        # Only the values that Core and the setup write. Another one was chosen by hand.
+        if int(changed[place]) in (RESERVE_MIB, LARGE_MARGIN_MIB):
+            changed[place] = str(min(int(changed[place]), max(512, FREE_MIB - margin)))
     return profile if changed == args else {**profile, "args": changed}
 
 

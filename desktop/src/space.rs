@@ -255,7 +255,8 @@ impl CoreApp {
                         if let Some(row) = self.conversations.iter_mut().find(|row| row.id == chat.id) {
                             *row = chat;
                         }
-                        return focus_box();
+                        self.clear_work();
+                        return Task::batch([focus_box(), self.look_at_work()]);
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -361,7 +362,22 @@ fn reveal(path: &str) {
     }
 }
 #[cfg(not(windows))]
-fn reveal(_: &str) {}
+fn reveal(path: &str) {
+    let path = Path::new(path);
+    if !path.is_absolute() || !path.exists() {
+        return;
+    }
+    let mut show = if cfg!(target_os = "macos") {
+        let mut open = std::process::Command::new("open");
+        open.arg("-R").arg(path);
+        open
+    } else {
+        let mut open = std::process::Command::new("xdg-open");
+        open.arg(path.parent().unwrap_or(path));
+        open
+    };
+    let _ = show.spawn();
+}
 
 #[cfg(test)]
 mod tests {

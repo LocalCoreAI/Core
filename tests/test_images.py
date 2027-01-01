@@ -160,6 +160,10 @@ def test_the_engine_gets_a_reader_only_when_every_part_is_there(tmp_path, monkey
     (engine.parent / "rocm/bin/hipblas.dll").write_bytes(b"x")
     found = vision.section(card)
     assert found["gpu"] is True and found["exe"] == str(fast) and found["cpu_exe"] == str(reader) and vision.section({**card, "backend": "cuda"})["gpu"] is False
+    monkeypatch.setattr(vision, "graphics", lambda: 8.)
+    assert vision.section(card)["elastic"] is True, "on a small card it takes graphics memory only while there are pictures"
+    monkeypatch.setattr(vision, "graphics", lambda: 15.9)
+    assert "elastic" not in vision.section(card), "a large card has room for both"
     assert vision.section({**profile, "vision": {}, "arch": "other"}) is None
     assert vision.section({**profile, "vision": {"exe": "own"}}) is None, "a profile's own reader is left alone"
 

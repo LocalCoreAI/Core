@@ -41,8 +41,48 @@ fn meter<'a>(level: f32, skin: Skin) -> Element<'a, Message> {
 }
 
 /// The line above the draft while someone dictates, or while dictation is being set up.
+fn talking(app: &CoreApp, talk: crate::studio::Talk, skin: Skin) -> Element<'_, Message> {
+    use crate::studio::{Act, Talk};
+    let still = app.reduced();
+    let session = app.speech.session.as_ref();
+    let hears = talk == Talk::Listening && session.is_some_and(|s| s.phase == Phase::Listening);
+    let sign: Element<_> = match session {
+        Some(session) if hears => meter(session.level, skin),
+        _ => Working { skin, still }.into(),
+    };
+    let label = match talk {
+        Talk::Listening if hears => "I'm listening",
+        Talk::Listening => "Starting…",
+        Talk::Answering if app.busy() => "Thinking and answering",
+        Talk::Answering => "Speaking",
+    };
+    let words = session.map(|s| s.partial.as_str()).filter(|w| !w.is_empty()).unwrap_or(match talk {
+        Talk::Listening => "Say something. Core answers when you pause.",
+        Talk::Answering => "The microphone is off until Core has finished.",
+    });
+    let button = |label, act, tone| Press::new(text(label).size(14), Some(Message::Studio(act)), tone, skin, still).padding(8., 14.);
+    column![
+        row![
+            sign,
+            text(label).size(15).font(super::semibold()),
+            Space::new().width(Fill),
+            (talk == Talk::Answering).then(|| button("Interrupt", Act::Interrupt, Tone::Soft)),
+            button("End", Act::EndTalk, Tone::Strong),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        text(words).size(16).color(if session.is_some_and(|s| !s.partial.is_empty()) { skin.ink } else { skin.muted }),
+    ]
+    .spacing(10)
+    .padding([6, 8])
+    .into()
+}
+
 pub fn dictating(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
     let still = app.reduced();
+    if let Some(talk) = app.studio.talk {
+        return Some(talking(app, talk, skin));
+    }
     if let Some(session) = &app.speech.session {
         let state: Element<_> = match session.phase {
             Phase::Listening => meter(session.level, skin),

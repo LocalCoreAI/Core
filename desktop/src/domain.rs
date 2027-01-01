@@ -52,7 +52,7 @@ pub struct Export {
     pub directory: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Endpoint {
     pub kind: String,
     pub base_url: String,
@@ -205,6 +205,9 @@ pub struct ProgressNote {
     /// How many tools had run when this was said.
     #[serde(default)]
     pub tools: usize,
+    /// The user said this, not Core.
+    #[serde(default)]
+    pub user: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -244,7 +247,7 @@ impl MemoryMode {
         (
             Self::Auto,
             "Automatic",
-            "Core saves lasting facts and preferences you mention, and tells you when it does.",
+            "Core picks out lasting facts and preferences you mention, also a little after a chat. They are all listed here.",
         ),
         (
             Self::Ask,
@@ -434,6 +437,9 @@ pub struct TestCount {
 pub struct ImageRef {
     pub id: Uuid,
     pub name: String,
+    /// Set when this is the first frame of a video that Core made.
+    #[serde(default)]
+    pub clip: Option<String>,
 }
 
 /// Whether the local model can read pictures, and the download that adds it.
@@ -953,6 +959,8 @@ pub struct Generate {
     pub ask_execution: bool,
     pub allow_execution: bool,
     pub include_sources: bool,
+    /// The person hears the reply.
+    pub spoken: bool,
     #[serde(flatten)]
     pub action: GenerateAction,
     #[serde(skip_serializing_if = "Vec::is_empty")]

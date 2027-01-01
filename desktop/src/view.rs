@@ -9,6 +9,7 @@ use iced::{
     },
 };
 
+mod work;
 mod answer;
 mod assist;
 mod context;
@@ -34,7 +35,8 @@ use crate::{
     sources::site,
 };
 
-const CHAT_WIDTH: f32 = 850.;
+/// A column that is easy to read. The message box has the same edges.
+const CHAT_WIDTH: f32 = 768.;
 const INSPECTOR_DOCK_WIDTH: f32 = 1130.0;
 const BODY: f32 = 17.;
 const LABEL: f32 = 14.;
@@ -221,9 +223,47 @@ fn semibold() -> Font {
     }
 }
 
+/// The icons come with Windows and may not be passed on. Elsewhere signs from ordinary fonts take their place.
+fn sign(code: &'static str) -> &'static str {
+    match code {
+        "\u{e700}" => "☰",
+        "\u{e70d}" => "⌄",
+        "\u{e70e}" => "⌃",
+        "\u{e70f}" => "✎",
+        "\u{e710}" => "+",
+        "\u{e711}" | "\u{e8bb}" | "\u{e74c}" => "✕",
+        "\u{e712}" => "⋯",
+        "\u{e713}" | "\u{e90f}" | "\u{e9e9}" | "\u{e9f5}" => "⚙",
+        "\u{e714}" => "▶",
+        "\u{e718}" => "★",
+        "\u{e71a}" => "■",
+        "\u{e720}" => "●",
+        "\u{e721}" => "⌕",
+        "\u{e72a}" => "→",
+        "\u{e72b}" => "←",
+        "\u{e72c}" => "↻",
+        "\u{e738}" | "\u{e921}" => "–",
+        "\u{e73e}" => "✓",
+        "\u{e740}" => "⤢",
+        "\u{e74a}" => "↑",
+        "\u{e74d}" => "⌫",
+        "\u{e756}" => "»",
+        "\u{e767}" | "\u{e7f6}" => "♪",
+        "\u{e76c}" => "›",
+        "\u{e783}" => "⚠",
+        "\u{e7a7}" => "↶",
+        "\u{e898}" => "⇪",
+        "\u{e8c8}" => "⧉",
+        "\u{e922}" | "\u{e923}" => "□",
+        "\u{e946}" => "ⓘ",
+        _ => "◦",
+    }
+}
+
 fn icon<'a>(code: &'static str, size: f32) -> iced::widget::Text<'a> {
+    let (code, font) = if cfg!(windows) { (code, Font::with_name("Segoe Fluent Icons")) } else { (sign(code), Font::DEFAULT) };
     text(code)
-        .font(Font::with_name("Segoe Fluent Icons"))
+        .font(font)
         .size(size)
         .line_height(iced::widget::text::LineHeight::Relative(1.0))
 }
@@ -612,7 +652,7 @@ fn project_permission(k: &str) -> &str {
         "documents" => "Sources",
         "sandbox_python" => "Python",
         "specialist" => "Specialist",
-        "mcp" => "MCP",
+        "mcp" => "Connectors",
         "web_search" => "Search",
         "web_read" => "Read pages",
         _ => k,
@@ -830,6 +870,13 @@ fn working_line(app: &CoreApp) -> String {
 
 /// The note about a reply that runs, or that ended out of sight.
 fn working_note(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
+    if app.busy() && !app.away() && !app.asks() && !app.stopping() {
+        // The chat on screen shows the rest.
+        let line = row![dots(app, skin), text("Working").size(14).width(Fill), action("Stop", Some(Message::Stop), skin, ButtonLook::Quiet)]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        return Some(hint(container(line).padding([2, 4]).padding(iced::Padding { top: 2., right: 2., bottom: 2., left: 12. }), "You can read other chats meanwhile. New messages wait until this is done"));
+    }
     let go = |chat: Option<uuid::Uuid>| action("Go there", chat.filter(|_| app.can_browse()).map(Message::Open), skin, ButtonLook::Primary);
     let (line, buttons) = if app.busy() {
         (
@@ -1219,7 +1266,7 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                         subtitle(
                             app.inference.as_ref().map_or_else(
                                 || "Connection details unavailable".to_owned(),
-                                |e| format!("{} · {}", e.kind, e.base_url)
+                                |e| if app.runs_file() { "llama.cpp, run by Core".into() } else { format!("{} · {}", e.kind, e.base_url) }
                             ),
                             skin
                         ),
@@ -1237,7 +1284,7 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                 .snap_within_viewport(true)
                 .style(move |_| panel(skin, skin.surface, 14.)),
             )
-            .push((app.width > 930.).then(|| {
+            .push((app.width > 930. && !(app.leaves().is_some() && app.model().is_some())).then(|| {
                 subtitle(
                     if app.checking {
                         "Connecting…"
@@ -1253,6 +1300,10 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
                     skin,
                 )
             }))
+            .push(app.leaves().map(|name| hint(
+                action(format!("Using {name}"), Some(Message::Preferences("Models")), skin, ButtonLook::Quiet),
+                "Chats, attached files and tool results go to this service over the internet",
+            )))
             .push(Space::new().width(Fill));
         if app.inspector_open {
             header = header.push(control(
@@ -1408,6 +1459,8 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     }
     if app.inspector_open && app.width < INSPECTOR_DOCK_WIDTH {
         body.push(inspector(app, skin)).into()
+    } else if app.in_core() && app.desk_work.page {
+        body.push(work::page(app, skin)).into()
     } else if app.transcript.is_empty() {
         body.push(welcome(app, skin)).into()
     } else {
@@ -1464,11 +1517,40 @@ fn update_banner(app: &CoreApp, skin: Skin) -> Option<Element<'_, Message>> {
 }
 
 /// What someone sees who has just installed Core and has no model connected.
+use crate::model_file::{Part, Step};
+
+/// A model that fits this PC. Ollama fetches it, and only after a click.
+fn starter(app: &CoreApp, live: bool, skin: Skin) -> Option<Element<'_, Message>> {
+    use crate::cloud::Act;
+    let starter = app.desk.starter.as_ref()?;
+    let best = starter.offers.first()?;
+    let ollama = app.servers.as_ref().is_some_and(|all| all.iter().any(|s| s.name == "Ollama"));
+    let mut part = column![
+        text(format!("Fits this PC: {}", best.name)).size(15).font(semibold()),
+        subtitle(format!("You have {}. This model answers questions, reads images and can use tools.", starter.machine()), skin),
+    ]
+    .spacing(8);
+    part = part.push(if !starter.active.is_empty() {
+        row![text(starter.progress()).size(14).width(Fill), action("Stop", Some(Message::Cloud(Act::StopPull)), skin, ButtonLook::Quiet)].align_y(Alignment::Center)
+    } else if ollama {
+        starter.offers.iter().enumerate().fold(row![].spacing(8), |list, (i, offer)| {
+            let look = if i == 0 { ButtonLook::Primary } else { ButtonLook::Line };
+            list.push(action(format!("Get {} · {} GB", offer.name, offer.size), live.then(|| Message::Cloud(Act::Pull(offer.tag.clone()))), skin, look))
+        })
+    } else {
+        row![subtitle("First get Ollama below and start it. Core then offers the download here.", skin)]
+    });
+    if !starter.detail.is_empty() {
+        part = part.push(text(starter.detail.as_str()).size(14).color(skin.bad));
+    }
+    Some(container(part).width(Fill).padding([12, 14]).style(move |_| panel(skin, skin.hover, 10.)).into())
+}
+
 fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     let live = app.settings_editable();
     let mut card = column![
         text("Connect a model").size(22).font(semibold()),
-        text("Core does not come with a model. It uses one from a program on this PC, such as Ollama or LM Studio.")
+        text("Core does not come with a model. Run one on this PC, which is free and private, or use a service on the internet.")
             .size(14.5)
             .color(skin.muted),
     ]
@@ -1496,7 +1578,12 @@ fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .style(move |_| panel(skin, skin.hover, 10.0)),
         );
     }
-    if servers.is_empty() {
+    let started = app.model_file.as_ref().is_some_and(|file| file.needs_program());
+    let empty = servers.iter().all(|s| s.models == 0);
+    if empty && !started {
+        card = card.push(starter(app, live, skin));
+    }
+    if servers.is_empty() && !started {
         card = card.push(
             text(if app.servers.is_none() {
                 "Looking for one…"
@@ -1506,11 +1593,54 @@ fn first_model(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
             .size(14.5),
         );
     }
+    if let Some(file) = app.model_file.as_ref().filter(|file| file.needs_program()) {
+        let next: Element<'_, Message> = if file.downloading {
+            text(file.progress()).size(14).into()
+        } else {
+            row![
+                action("Get llama.cpp", live.then_some(Message::ModelFile(Step::Get)), skin, ButtonLook::Primary),
+                action("I have it", live.then_some(Message::ModelFile(Step::Choose(Part::Program))), skin, ButtonLook::Quiet),
+            ]
+            .spacing(8)
+            .into()
+        };
+        card = card.push(
+            container(
+                column![
+                    text(file.about()).size(15).font(semibold()),
+                    subtitle("One part is missing: llama.cpp, the free program that runs the file. About 31 MB, from its page on GitHub.", skin),
+                    next
+                ]
+                .spacing(8),
+            )
+            .width(Fill)
+            .padding([12, 14])
+            .style(move |_| panel(skin, skin.hover, 10.0)),
+        );
+    }
+    if let Some(plan) = app.desk.cloud.as_ref().map(|c| &c.chatgpt) {
+        use crate::cloud::Act;
+        let waiting = plan.state == "waiting";
+        card = card.push(
+            row![
+                action(if waiting { "Waiting for your browser…" } else { "Continue with ChatGPT" }, (live && !waiting).then_some(Message::Cloud(Act::SignIn)), skin, ButtonLook::Line),
+                action("Use an API key", live.then_some(Message::Preferences("Models")), skin, ButtonLook::Quiet),
+                subtitle("These send your chats over the internet.", skin),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+        );
+        if !plan.detail.is_empty() {
+            card = card.push(text(plan.detail.as_str()).size(14).color(skin.bad));
+        }
+    }
     let link = |label: &'static str, url: &str| action(label, Some(Message::OpenLink(url.to_owned())), skin, ButtonLook::Line);
     card = card.push(
         row![
-            servers.is_empty().then(|| link("Get Ollama", "https://ollama.com/download/windows")),
-            servers.is_empty().then(|| link("Get LM Studio", "https://lmstudio.ai/download")),
+            (servers.is_empty() && !started).then(|| link("Get Ollama", "https://ollama.com/download/windows")),
+            (servers.is_empty() && !started).then(|| link("Get LM Studio", "https://lmstudio.ai/download")),
+            action("Choose a model file", live.then_some(Message::ModelFile(Step::Choose(Part::Model))), skin, ButtonLook::Line),
             link("Setup guide", "https://github.com/LocalCoreAI/Core/blob/main/docs/SETUP.md#connect-a-model"),
             action("Enter an address", live.then_some(Message::EditEndpoint), skin, ButtonLook::Quiet),
         ]
@@ -1750,7 +1880,7 @@ fn turn<'a>(
     }
     if !answer.content.is_empty() {
         content = content.push(render_text(app, entry, false, skin));
-    } else if answer.status == Status::Complete && answer.finish_reason.as_deref() != Some("length")
+    } else if answer.status == Status::Complete && answer.images.is_empty() && answer.finish_reason.as_deref() != Some("length")
     {
         content = content.push(subtitle("The model returned no visible answer.", skin));
     }
@@ -1791,6 +1921,9 @@ fn turn<'a>(
         content = content.push(approval_card(app, answer, skin));
         return content.into();
     }
+    if let Some(made) = pictures::made(app, answer, skin) {
+        content = content.push(made);
+    }
     if let Some(body) = details::body(app, entry, skin) {
         content = content.push(body);
     }
@@ -1807,6 +1940,12 @@ fn turn<'a>(
                 "\u{e8b3}",
                 "Select text",
                 Some(Message::Select(answer.id, false)),
+                skin,
+            ))
+            .push(control(
+                "\u{e767}",
+                "Read aloud",
+                app.studio.talk.is_none().then(|| Message::Studio(crate::studio::Act::Say(answer.content.clone()))),
                 skin,
             ));
     }
@@ -2423,9 +2562,15 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
         })
         .placeholder(if app.edit.is_some() {
             "Edit your message…"
+        } else if app.studio.making == Some(crate::studio::Making::Image) {
+            "Describe the picture"
+        } else if app.studio.making == Some(crate::studio::Making::Video) {
+            "Describe the video"
         } else {
             if app.in_core() {
-                if show_hint {
+                if app.busy_here() {
+                    "Add something while Core works"
+                } else if show_hint {
                     "Ask for a follow-up"
                 } else {
                     "Describe a task"
@@ -2459,7 +2604,9 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     if let Some(line) = assist::dictating(app, skin) {
         content = content.push(line);
     }
-    content = content.push(editor);
+    if app.studio.talk.is_none() {
+        content = content.push(editor);
+    }
 
     let round = |code: &'static str, label: &'static str, message: Option<Message>| {
         hint(
@@ -2507,8 +2654,22 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
         )
         .id(pop.anchor())
     };
+    if let Some(making) = app.studio.making.filter(|_| !app.in_core()) {
+        bar = bar.push(hint(
+            Press::new(
+                row![text(making.label()).size(14), icon("\u{e711}", 8.).color(skin.muted)].spacing(8).align_y(Alignment::Center),
+                Some(Message::Studio(crate::studio::Act::Make(None))),
+                Tone::Soft,
+                skin,
+                still,
+            )
+            .padding(8., 12.),
+            "Back to a normal message",
+        ));
+    }
     if app.settings.is_some() && app.in_core() {
         bar = bar.push(core::folder_chip(app, room, skin));
+        bar = bar.push(work::chip(app, room, skin));
         bar = bar.push((room > 470.).then(|| hint(picker(None, app.access().to_string().into(), Pop::Access), app.access().about())));
     } else if !app.projects.is_empty() || app.project.is_some() {
         let name = match &app.project {
@@ -2532,7 +2693,10 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             "How hard the model thinks",
         ));
     }
-    if !app.busy() {
+    if !app.busy() && app.studio.talk.is_none() {
+        if !app.in_core() && !app.listening() && app.edit.is_none() && app.studio.making.is_none() && room > 340. {
+            bar = bar.push(round("\u{e7f6}", "Talk with Core", (app.can_dictate() && app.may_generate()).then_some(Message::Studio(crate::studio::Act::Talk))));
+        }
         bar = bar.push(if app.listening() {
             round("\u{e73e}", "Finish dictation", Some(Message::Dictate))
         } else {
@@ -2543,8 +2707,13 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             )
         });
     }
+    let adds = app.may_add();
+    if adds {
+        // Both are needed while Core works and something is typed.
+        bar = bar.push(round("\u{e71a}", "Stop  ·  Esc", Some(Message::Stop)));
+    }
     // Stop belongs to the reply on screen. For another chat it is in the note about that chat.
-    let (glyph, label, message): (Element<Message>, _, _) = if app.busy() && !app.away() {
+    let (glyph, label, message): (Element<Message>, _, _) = if app.busy() && !app.away() && !adds {
         let tint = if app.stopping() {
             skin.muted
         } else {
@@ -2562,12 +2731,14 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             icon("\u{e74a}", 16.).into(),
             if app.away() {
                 "You can send this when the other reply is done"
+            } else if adds {
+                "Tell Core now  ·  Enter"
             } else if app.edit.is_some() {
                 "Resend  ·  Enter"
             } else {
                 "Send  ·  Enter"
             },
-            (ready && app.may_generate()).then_some(Message::Send),
+            (adds || ready && app.may_generate()).then_some(Message::Send),
         )
     };
     let submit = Press::new(
@@ -2579,7 +2750,9 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     )
     .padding(0., 0.)
     .radius(18.);
-    let form = container(content.push(bar.push(hint(submit, label))))
+    // A spoken conversation has its own buttons.
+    let bar = app.studio.talk.is_none().then(|| bar.push(hint(submit, label)));
+    let form = container(content.push(bar))
         .width(Fill)
         .clip(true)
         .padding([12, 12])
@@ -2600,6 +2773,8 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
         (notice, skin.ink)
     } else if app.stopping() && !app.away() {
         ("Stopping…", skin.muted)
+    } else if adds {
+        ("Core reads this after its current step and goes on.", skin.muted)
     } else if app.busy() && ready {
         (if app.away() { "You can send this when the reply in the other chat is done." } else { "You can send this when the reply finishes." }, skin.muted)
     } else {
@@ -2616,6 +2791,8 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     container(
         column![
             (!app.busy_here() && !app.sidebar_open()).then(|| working_note(app, skin)).flatten(),
+            app.in_core().then(|| work::programs(app, skin)).flatten(),
+            app.in_core().then(|| core::plan(app, skin)).flatten(),
             form,
             (app.notice.is_some() || (show_hint && app.height > 610.))
                 .then(|| container(text(line).size(13).color(tint)).center_x(Fill))

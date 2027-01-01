@@ -7,6 +7,8 @@ mod eyes;
 mod flash;
 mod hands;
 mod reader;
+mod reflex;
+mod shown;
 mod watch;
 
 use serde::Deserialize;
@@ -20,6 +22,7 @@ use windows::Win32::{
     Foundation::{HWND, RECT},
     System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
     UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+    UI::WindowsAndMessaging::GetForegroundWindow,
 };
 
 pub type Failure = String;
@@ -45,7 +48,12 @@ enum Request {
         right: bool,
         #[serde(default = "one")]
         count: u32,
+        /// Keeps what was there before, so that `Shown` can tell what the click brought up.
+        #[serde(default)]
+        keep: bool,
     },
+    /// What appeared at the place of the last click, and where the same was seen before.
+    Shown,
     Drag { from: Spot, to: Spot },
     Scroll {
         #[serde(flatten)]
@@ -56,7 +64,7 @@ enum Request {
         down: i32,
     },
     /// `id` is the text box that was clicked for it.
-    Type { text: String, #[serde(default)] id: Option<usize>, #[serde(default)] replace: bool, #[serde(default)] soft: bool },
+    Type { text: String, #[serde(default)] id: Option<usize>, #[serde(default)] replace: bool, #[serde(default)] soft: bool, #[serde(default)] play: bool },
     Press { keys: Vec<String> },
     /// All that is written in a text box.
     Read(Spot),
@@ -71,6 +79,14 @@ enum Request {
     Settle { most: u64 },
     /// Waits until nothing in the window moves for a while, and tells what lit up until then.
     Watch { most: u64 },
+    /// Clicks a place at the moment when its color changes.
+    Strike { #[serde(flatten)] spot: Spot, most: u64 },
+    /// Clicks a target, and again wherever it is after each click.
+    Chase { #[serde(flatten)] spot: Spot, count: u32 },
+    /// Things on the page that Windows has no name for, with their exact places.
+    Drawn,
+    /// The thing right beside a place where nothing is, for a place that was read off a picture.
+    Beside(Spot),
     /// Moves the pointer without a click: to a place, or so many thousandths of the window from where it is.
     Move { #[serde(flatten)] spot: Spot, #[serde(default)] across: f64, #[serde(default)] down: f64 },
     Rest,
@@ -116,6 +132,7 @@ pub struct Scene {
     pub targets: Vec<reader::Target>,
     /// Where the last click went. A small icon that turns yellow is easy to miss in a whole window.
     pub clicked: Option<(i32, i32)>,
+    pub cards: shown::Cards,
 }
 
 impl Scene {
@@ -194,6 +211,7 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
         Request::Start { own } => {
             scene.own = own;
             scene.window = 0;
+            scene.cards = shown::Cards::default();
             watch::begin();
             eyes::begin();
             Ok(json!({"ok": true}))
@@ -202,6 +220,7 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             watch::rest();
             eyes::rest();
             scene.seen = None;
+            scene.cards = shown::Cards::default();
             hands::release();
             Ok(json!({"ok": true}))
         }
@@ -224,15 +243,29 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             };
             Ok(json!({"name": found.name, "role": found.role, "password": found.password, "app": reader::app_at(x, y), "x": x, "y": y}))
         }
-        Request::Click { spot, right, count } => {
+        Request::Click { spot, right, count, keep } => {
             let (x, y, _) = scene.place(spot)?;
             hands::clear_way(scene, x, y)?;
             // What lit up before belongs to the step before.
             eyes::flashes(scene.view, |r| r.clear());
+            if keep {
+                scene.cards.before(eyes::picture(HWND(scene.window as _))?.cut(scene.view), (x, y));
+            }
             hands::click(x, y, right, count.clamp(1, 3))?;
             eyes::flashes(scene.view, |r| r.clicked(Instant::now()));
             scene.clicked = Some((x, y));
             Ok(json!({"ok": true}))
+        }
+        Request::Shown => {
+            eyes::settle(Duration::from_millis(1300));
+            let now = eyes::picture(HWND(scene.window as _))?.cut(scene.view);
+            let Some(card) = scene.cards.after(&now) else { return Ok(json!({"changed": false})) };
+            // Rounded up, because the way back rounds down.
+            let share = |at: i32, from: i32, to: i32| ((i64::from(at - from) * 1000 + i64::from(to - from) - 1) / i64::from((to - from).max(1))) as i32;
+            let v = scene.view;
+            let like: Vec<_> = card.like.iter().map(|(x, y)| json!([share(*x, v.left, v.right), share(*y, v.top, v.bottom)])).collect();
+            let name = reader.as_ref().map(|r| r.words_in(&now, card.area, card.at)).unwrap_or_default();
+            Ok(json!({"changed": true, "blank": card.blank, "like": like, "name": name, "jumped": card.jumped.map(|(x, y)| [share(x, v.left, v.right), share(y, v.top, v.bottom)])}))
         }
         Request::Move { spot, across, down } => {
             let v = scene.view;
@@ -267,14 +300,14 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             hands::scroll(x, y, across.clamp(-20, 20), down.clamp(-20, 20))?;
             Ok(json!({"ok": true}))
         }
-        Request::Type { text, id, replace, soft } => {
+        Request::Type { text, id, replace, soft, play } => {
             hands::front(scene)?;
             let reader = reader.as_ref().ok_or("Look first.")?;
             let target = id.and_then(|i| scene.targets.get(i.checked_sub(1)?)).cloned();
             // After a click it takes a moment until the keyboard is there, and longer when a game keeps the PC busy. Letters that come
             // too early are lost, and those are the first ones.
             let (mut ready, mut wrong) = (0, None);
-            for turn in 0..if hidden() { 1 } else { 30 } {
+            for turn in 0..if hidden() { 1 } else if play { 6 } else { 30 } {
                 let there = reader.keyboard();
                 ready = if there.as_ref().is_some_and(|t| reader::writes_into(t, target.as_ref())) { ready + 1 } else { 0 };
                 wrong = there;
@@ -292,6 +325,11 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             }
             if let Some(there) = wrong.filter(|t| !hidden() && reader::PRESSED.contains(&t.role)) {
                 return Err(format!("Nothing was typed. The keyboard is on the {} “{}”, not in a text box. Give the number of the text box as target.", there.role, there.name));
+            }
+            // A typing game takes every word away as soon as it is written. Reading the box back and writing again would ruin it.
+            if play {
+                hands::write(scene, &text, 12, false)?;
+                return Ok(json!({"ok": true, "checked": false}));
             }
             let all = ["ctrl+a".to_string()];
             if replace && !(hidden() && target.as_ref().is_some_and(|t| reader.empty(t.x, t.y))) {
@@ -370,6 +408,78 @@ fn handle(request: Request, scene: &mut Scene, reader: &mut Option<reader::Reade
             eyes::stare(scene.view, Duration::from_millis(most.min(30_000)))?;
             Ok(json!({"ok": true, "flashes": reader::lit(scene)}))
         }
+        Request::Strike { spot, most } => {
+            let (x, y, _) = scene.place(spot)?;
+            hands::clear_way(scene, x, y)?;
+            // The hand waits there already. A page may show that the mouse is over it, so that comes before the first picture.
+            if !hidden() {
+                hands::glide(x, y)?;
+            }
+            watch::pause(120)?;
+            let (view, window, end) = (scene.view, HWND(scene.window as _), Instant::now() + Duration::from_millis(most.min(30_000)));
+            let seen = reflex::turned((x, y), || Ok(eyes::picture(window)?.cut(view)), || watch::pause(4).map(|_| Instant::now() < end))?;
+            if seen.is_none() {
+                return Ok(json!({"ok": true, "clicked": false}));
+            }
+            hands::click(x, y, false, 1)?;
+            Ok(json!({"ok": true, "clicked": true}))
+        }
+        Request::Chase { spot, count } => {
+            let (x, y, _) = scene.place(spot)?;
+            hands::clear_way(scene, x, y)?;
+            let (view, window) = (scene.view, HWND(scene.window as _));
+            let (mut at, mut hits) = ((x, y), 0);
+            while hits < count.min(200) {
+                let was = eyes::picture(window)?.cut(view);
+                // Only this window. A message of another program may have come over it.
+                if !hidden() && unsafe { GetForegroundWindow() } != window {
+                    break;
+                }
+                hands::click(at.0, at.1, false, 1)?;
+                hits += 1;
+                let end = Instant::now() + Duration::from_millis(1200);
+                let next = loop {
+                    watch::pause(20)?;
+                    let now = eyes::picture(window)?.cut(view);
+                    if let Some(next) = reflex::moved_to(&was, &now, at) {
+                        break Some(next);
+                    }
+                    if Instant::now() > end {
+                        break None;
+                    }
+                };
+                let Some(next) = next else {
+                    // A click that changed nothing at its place hit nothing.
+                    let now = eyes::picture(window)?.cut(view);
+                    if hits == 1 && !reflex::changes(&was, &now).iter().any(|r| (r.left - 6..=r.right + 6).contains(&at.0) && (r.top - 6..=r.bottom + 6).contains(&at.1)) {
+                        hits = 0;
+                    }
+                    break;
+                };
+                at = next;
+            }
+            Ok(json!({"ok": true, "hits": hits}))
+        }
+        Request::Beside(spot) => {
+            let (x, y, target) = scene.place(spot)?;
+            let inside = |t: &reader::Target| (t.area.0..t.area.2).contains(&x) && (t.area.1..t.area.3).contains(&y) && !matches!(t.role, "text" | "");
+            if target.is_some() || scene.targets.iter().any(inside) {
+                return Ok(json!({}));
+            }
+            let v = scene.view;
+            // Rounded up, because the way back rounds down.
+            let share = |at: i32, from: i32, to: i32| ((i64::from(at - from) * 1000 + i64::from(to - from) - 1) / i64::from((to - from).max(1))) as i32;
+            let now = eyes::picture(HWND(scene.window as _))?.cut(v);
+            Ok(reflex::beside(&now, (x, y)).map_or(json!({}), |(x, y)| json!({"x": share(x, v.left, v.right), "y": share(y, v.top, v.bottom)})))
+        }
+        Request::Drawn => {
+            let v = scene.view;
+            let now = eyes::picture(HWND(scene.window as _))?.cut(v);
+            let known: Vec<_> = scene.targets.iter().map(|t| (t.x, t.y)).collect();
+            let share = |at: i32, from: i32, to: i32| (i64::from(at - from) * 1000 / i64::from((to - from).max(1))) as i32;
+            let places: Vec<_> = reflex::drawn(&now, &known).iter().take(6).map(|r| json!([share((r.left + r.right) / 2, v.left, v.right), share((r.top + r.bottom) / 2, v.top, v.bottom)])).collect();
+            Ok(json!({"places": places}))
+        }
         Request::Settle { most } => {
             let quiet = eyes::settle(Duration::from_millis(most.min(15_000)));
             Ok(json!({"ok": true, "quiet": quiet, "fps": eyes::rate()}))
@@ -407,6 +517,12 @@ mod tests {
             r#"{"n":7,"do":"press","keys":["ctrl+s"]}"#,
             r#"{"n":8,"do":"aim","id":2}"#,
             r#"{"n":9,"do":"rest"}"#,
+            r#"{"n":10,"do":"shown"}"#,
+            r#"{"n":15,"do":"beside","x":0.5,"y":0.5}"#,
+            r#"{"n":13,"do":"strike","x":0.5,"y":0.5,"most":9000}"#,
+            r#"{"n":14,"do":"chase","x":0.5,"y":0.5,"count":30}"#,
+            r#"{"n":11,"do":"click","id":4,"keep":true}"#,
+            r#"{"n":12,"do":"type","text":"a b","play":true}"#,
         ] {
             serde_json::from_value::<Request>(serde_json::from_str(line).unwrap()).unwrap_or_else(|e| panic!("{line}: {e}"));
         }
