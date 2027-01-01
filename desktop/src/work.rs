@@ -162,6 +162,7 @@ impl CoreApp {
         let words = self.composer.text().trim().to_owned();
         self.desk_work.sending = true;
         self.composer = text_editor::Content::new();
+        self.persist_prompt();
         Task::perform(
             async move { (bridge.say(reply, &words).await.map_err(|e| e.to_string()), words) },
             |(result, words)| Message::Work(Act::Said(result, words)),

@@ -4373,7 +4373,8 @@ impl CoreApp {
 
     pub(crate) fn load(&mut self, id: Uuid) -> Task<Message> {
         if self.away() && self.working_chat() == Some(id) {
-            return self.come_back();
+            let back = self.come_back();
+            return Task::batch([back, self.look_at_work()]);
         }
         let Some(bridge) = self.bridge.clone() else {
             return Task::none();

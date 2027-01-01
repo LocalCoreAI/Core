@@ -5,9 +5,10 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import pytest
 
-from backend import core_git, core_rules
+from backend import core_agent, core_git, core_rules
 from backend.contracts import AppError
 from test_agent import call, completed
 from test_core_agent import Chat, app, outputs, script, use, windows
@@ -132,6 +133,29 @@ def test_a_request_with_many_rules_is_compared_once(tmp_path, place):
         assert Chat(api, place).say("Write tool.py that prints 1")["content"] == "Done."
 
 
+def test_a_wordy_plan_is_shortened_not_refused(tmp_path, place):
+    _, respond = script(completed(use("update_plan", 1, steps=[{"text": "x" * 400, "status": "doing"}], facts=["y" * 900] * 15)), completed(answer="Ok."), completed(use("update_plan", 2, steps=[{"text": "x", "status": "done"}])),
+                        completed(answer="Ok."))
+    with app(tmp_path, respond) as api:
+        run = Chat(api, place).say("Plan it")["tool_runs"][0]
+        value = json.loads(run["output"])
+        assert run["ok"], run
+        assert len(value["steps"][0]["text"]) == 160 and [len(fact) for fact in value["facts"]] == [300] * 12
+
+
+def test_thinking_before_the_first_code_shares_one_pool(tmp_path, place):
+    """Qwen used the larger allowance up in every single step when each of them got it."""
+    def thinks(body):
+        done = completed(use("list_files", len(asked), path="."))
+        thought = json.dumps({"type": "response.reasoning_text.delta", "delta": " ".join(f"idea{n}" for n in range(4000))})
+        return httpx.Response(200, headers=done.headers, text=f"data: {thought}\n\n" + done.text)
+    asked, respond = script(thinks, thinks, completed(use("write_file", 9, path="tool.py", text="print(1)\n")), completed(answer="Done."), completed(answer="Done."), completed(answer="Done."))
+    with app(tmp_path, respond) as api:
+        Chat(api, place).say(RULES)
+    first, second, third = (body.get("reasoning_budget_tokens") for body in asked[:3])
+    assert first >= 4 * third and first > second and third in core_agent.THINKING.values(), (first, second, third)
+
+
 def git(folder, *args):
     return subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", *args], cwd=folder, capture_output=True, text=True, check=True).stdout
 
@@ -218,3 +242,22 @@ def test_git_through_the_service(tmp_path, repository):
         assert api.get(chat.url + "/git").json()["files"] == []
         thread = api.post("/api/conversations", json={}).json()["id"]
         assert api.get(f"/api/conversations/{thread}/git").status_code == 404
+
+
+def test_looking_at_a_project_starts_none_of_its_filters(tmp_path):
+    folder = tmp_path / "strange"
+    folder.mkdir()
+    git(folder, "init", "-q")
+    (folder / ".gitattributes").write_text("*.txt filter=a=b\n")
+    (folder / "one.txt").write_text("one\n")
+    git(folder, "add", ".")
+    git(folder, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "start")
+    with (folder / ".git/config").open("a") as config:
+        config.write('[filter "a=b"]\n\tclean = "echo ran >> proof; cat"\n\trequired = true\n')
+    def look():
+        (folder / "one.txt").write_text("two\n")
+        return core_git.status(folder), core_git.difference(folder, "one.txt")
+    found, shown = look()
+    assert [file["path"] for file in found["files"]] == ["one.txt"] and "+two" in shown["diff"] and not (folder / "proof").exists()
+    git(folder, "diff")
+    assert (folder / "proof").exists(), "the filter of this test would not have run anyway"

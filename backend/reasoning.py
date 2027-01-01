@@ -11,7 +11,9 @@ class LoopGuard:
 
     Checking a result twice is normal and stays far below the limit. Going round in circles does not."""
 
-    def __init__(self):
+    def __init__(self, drafting=False):
+        """A long plan drafts the same code more than once. There only a much longer stretch with hardly anything new is a loop."""
+        self.window, self.stalled = (1500, .9) if drafting else (WINDOW, STALLED)
         self.text = ""
         self.words: list[str] = []
         self.seen: set[tuple[str, ...]] = set()
@@ -29,8 +31,8 @@ class LoopGuard:
                 run = tuple(self.words[-RUN:])
                 self.repeated.append(run in self.seen)
                 self.seen.add(run)
-        recent = self.repeated[-WINDOW:]
-        return len(self.repeated) >= WINDOW * 2 and sum(recent) >= STALLED * len(recent)
+        recent = self.repeated[-self.window:]
+        return len(self.repeated) >= self.window * 2 and sum(recent) >= self.stalled * len(recent)
 
 
 FILLER = re.compile(r"(\S{1,3}?)(?:\s?\1){59,}\s*$")

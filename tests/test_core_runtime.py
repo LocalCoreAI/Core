@@ -88,7 +88,7 @@ def test_the_points_of_the_reader_get_a_limited_number_of_steps(tmp_path, place)
     asked, respond = script(*author(), completed(answer="Built."), completed(answer=NOTES), *looks, completed(answer="Zero is still open."))
     with app(tmp_path, respond, context=65536) as api:
         message = Chat(api, place).say(REQUEST)
-    told = [n for n, body in enumerate(asked) if "enough time for the points" in str(body["input"][-1].get("content"))]
+    told = [n for n, body in enumerate(asked) if "enough time for this check" in str(body["input"][-1].get("content"))]
     assert message["content"] == "Zero is still open." and told == [14] and len(asked) < 22, (told, len(asked), message["content"])
 
 

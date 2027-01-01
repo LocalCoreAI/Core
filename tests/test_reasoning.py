@@ -282,3 +282,14 @@ def test_a_long_answer_before_the_repetition_is_kept(tmp_path):
 def test_roots_are_not_read_as_plain_fractions(line):
     """A real chat showed three warnings that were all wrong, because the root sign was skipped."""
     assert not checks.review(line, "", [], "").findings
+
+
+def test_a_plan_may_draft_the_same_code_twice_but_not_go_in_circles():
+    draft = " ".join(f"value{n} = step({n})" for n in range(200)) + " "
+    other = " ".join(f"thought{n} about rule {n * 7}" for n in range(900)) + " "
+    circle = " ".join(f"case{n} is still open" for n in range(120)) + " "
+    assert reasoning.LoopGuard().feed(draft + other + draft)
+    guard = reasoning.LoopGuard(drafting=True)
+    assert not any(guard.feed(text) for text in (draft, other, draft))
+    guard = reasoning.LoopGuard(drafting=True)
+    assert any(guard.feed(circle) for _ in range(14))

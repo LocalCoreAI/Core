@@ -21,7 +21,7 @@ from time import monotonic, time
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
 from . import system
 from . import core_browser
@@ -1049,14 +1049,19 @@ async def run_shell(args, context):
 
 # Plan --------------------------------------------------------------------------------------------------------------
 
+def shortened(limit: int):
+    """A plan that is a little too wordy is no reason to send all of it again."""
+    return lambda value: value if not isinstance(value, str) or len(value) <= limit else value[:limit - 1] + "…"
+
+
 class Step(Contract):
-    text: Annotated[str, Field(min_length=1, max_length=160)]
+    text: Annotated[str, BeforeValidator(shortened(160)), Field(min_length=1, max_length=160)]
     status: Literal["todo", "doing", "done"]
 
 
 class PlanArguments(Contract):
     steps: Annotated[list[Step], Field(min_length=1, max_length=12)]
-    facts: Annotated[list[Annotated[str, Field(min_length=1, max_length=300)]], Field(
+    facts: Annotated[list[Annotated[str, BeforeValidator(shortened(300)), Field(min_length=1, max_length=300)]], BeforeValidator(lambda value: value[:12] if isinstance(value, list) else value), Field(
         max_length=12, description="New facts from research that the work must respect, each with its source")] = []
 
 
@@ -1122,7 +1127,7 @@ VIEW = Tool(
 PLAN = Tool(
     "update_plan", "Plan", "Show the user your plan for work with three or more steps, and note what research found. Send the whole list again when a step changes.",
     PlanArguments, PlanResult, update_plan, permission=PERMISSION, side_effects=True, activity="Planning",
-    limits=ToolLimits(timeout=2, result_bytes=12000), feedback=lambda value: value.note or "Plan shown to the user.")
+    limits=ToolLimits(timeout=2, argument_bytes=20_000, result_bytes=12_000), feedback=lambda value: value.note or "Plan shown to the user.")
 
 def tools_for(access: str) -> tuple[Tool, ...]:
     """A read-only chat is not even told about the rest."""

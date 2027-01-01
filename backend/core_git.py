@@ -1,7 +1,7 @@
 """The Git state of a Core chat's folder for the user: what changed, and a commit when they press the button.
 
 The model has its own way to Git, through commands that the user allows. Nothing here runs by itself. Settings of an unknown project must
-not start programs when somebody only looks at it, so watchers, hooks, pagers, and outside diff programs are off for looking. A commit runs
+not start programs when somebody only looks at it, so watchers, hooks, pagers, filters and outside diff programs are off for looking. A commit runs
 the project's hooks as it would in a terminal, because the user asked for it."""
 import asyncio
 import os
@@ -19,7 +19,7 @@ DIFF = 200_000
 SAFE = ("-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "core.quotePath=false")
 
 
-def run(folder: Path, *args, looking=True, seconds=15, input=None) -> subprocess.CompletedProcess:
+def run(folder: Path, *args, looking=True, seconds=15, input=None, settings=None) -> subprocess.CompletedProcess:
     git = shutil.which("git")
     if not git:
         raise AppError("Git is not installed on this PC.", 404)
@@ -28,11 +28,23 @@ def run(folder: Path, *args, looking=True, seconds=15, input=None) -> subprocess
     try:
         return subprocess.run([git, *quiet, *args], cwd=folder, capture_output=True, timeout=seconds, creationflags=system.QUIET,
                               **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}),
-                              env=kept | {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": "true"} | ({"GIT_OPTIONAL_LOCKS": "0"} if looking else {}))
+                              env=kept | {"GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "GIT_EDITOR": "true"} | ({"GIT_OPTIONAL_LOCKS": "0"} if looking else {}) | (settings or {}))
     except subprocess.TimeoutExpired:
         raise AppError("Git did not answer in time.", 504) from None
     except OSError:
         raise AppError("Git could not start in this folder.", 409) from None
+
+
+def unfiltered(folder: Path) -> dict:
+    """Switches off the filters that the project's own settings define: Git would start them to compare a file. Those of the user stay, such as
+    Git LFS. They go through the environment, because a name with "=" in it would slip through an option."""
+    done = run(folder, "config", "--show-scope", "--name-only", "-z", "--get-regexp", r"^filter\..*\.(clean|smudge|process|required)$")
+    parts = done.stdout.decode("utf-8", "surrogateescape").split("\0")
+    names = [name for scope, name in zip(parts[::2], parts[1::2]) if scope in ("local", "worktree")]
+    settings = {"GIT_CONFIG_COUNT": str(len(names))} if names else {}
+    for n, name in enumerate(names):
+        settings |= {f"GIT_CONFIG_KEY_{n}": name, f"GIT_CONFIG_VALUE_{n}": "false" if name.endswith(".required") else ""}
+    return settings
 
 
 def said(done) -> str:
@@ -49,7 +61,8 @@ def private(name: str) -> bool:
 
 def status(folder: Path) -> dict:
     """Everything that is not committed below the folder."""
-    done = run(folder, "status", "--porcelain=v2", "--branch", "--untracked-files=all", "--no-renames", "-z", "--", ".")
+    safe = unfiltered(folder)
+    done = run(folder, "status", "--porcelain=v2", "--branch", "--untracked-files=all", "--no-renames", "--ignore-submodules=dirty", "-z", "--", ".", settings=safe)
     if done.returncode:
         if b"not a git repository" in done.stderr:
             return {"repository": False, "branch": "", "files": [], "more": 0, "ahead": 0, "behind": 0}
@@ -72,7 +85,7 @@ def status(folder: Path) -> dict:
             files.append((part[2:], "new"))
     top = Path(run(folder, "rev-parse", "--show-toplevel").stdout.decode("utf-8", "replace").strip() or folder)
     counts = {}
-    numbers = run(folder, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "HEAD", "--", ".")
+    numbers = run(folder, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "HEAD", "--", ".", settings=safe)
     for line in numbers.stdout.decode("utf-8", "replace").split("\0") if numbers.returncode == 0 else ():
         if match := re.match(r"(\d+|-)\t(\d+|-)\t(.+)", line, re.S):
             counts[match[3]] = tuple(0 if n == "-" else int(n) for n in match.groups()[:2])
@@ -100,7 +113,7 @@ def known(folder: Path, paths) -> tuple[Path, list[str]]:
 def difference(folder: Path, path: str) -> dict:
     top, _ = known(folder, [path])
     literal = f":(top,literal){path}"
-    done = run(folder, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--", literal)
+    done = run(folder, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=dirty", "HEAD", "--", literal, settings=unfiltered(folder))
     text = done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
     if not text:
         # Files that Git does not know yet, or a repository without a commit.

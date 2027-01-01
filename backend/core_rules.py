@@ -14,16 +14,18 @@ WORKING = re.compile(r"\b(?:write|build|create|make|add|implement|develop|progra
 # What a text says about the order and the tools of the work is no rule for the result.
 ABOUT_WORK = re.compile(r"^(?:use only the standard library|add tests|write tests|follow the style|tell me|list what you|thanks?|please)\b", re.I)
 
-PLANNING = """(Core: this request sets about {count} rules. Before you write code, think them through once: what each one means for a value, a mode or an exit
-that another rule is about, and what has to be true in every combination. Then write the code so that one place enforces each rule.)"""
+PLANNING = """(Core: this request sets about {count} rules. Take your time once, now, before the first code. Mistakes are cheap here and expensive later.
+Design the whole program in your head: for each rule what it means for a value, a mode or an exit that another rule is about, which inputs a simple solution
+gets wrong, and which one place in the code enforces it. Work out the difficult parts in detail. After that, write the code and think briefly again.)"""
 
-CHECK = """Before you finish, compare the work with the request, rule by rule. These are its rules, word for word:
+CHECK = """Before you finish, try to break what you built. These are the rules of the request, word for word:
 {rules}
 
-1. Write one short line for each rule: its number, and the name of the test that would fail if the code broke it, or NONE. A rule about several functions, modes or kinds of values needs all of them: a test of one case does not prove the others. Do not trust your memory of the code, look at what the rule really says.
-2. In one step, add a test to the project's own tests for every NONE and for every place where two rules meet that no test covers, such as an option together with an error, a replacement or an exclusion. Use values that the rule itself names. Take the expected result from the words of the rule, not from the code. Run them.
-3. Fix the cause of what fails, in every function that the rule is about, and run all tests again.
-Then write the final reply about the whole work. The user sees neither this list nor the reply you just wrote."""
+Your own tests only hold what you already thought of, so do not list or repeat them.
+1. Read the code you wrote once more from the file, not from memory, and hold it against these rules. Look at each branch: which rules are about it, and does it obey all of them, also in every mode, after an error and together with the other options? Fix what is wrong.
+2. Then write one short script, trial.py, with the ten cases that are most likely to fail and that no test has yet: allowed by the words of a rule, but easy to get wrong, such as an unusual spelling, nesting or order, a value of a neighbouring kind, two rules at once. Where two ways must give the same result, run both on equal input and compare all of it. Take each expected result from the words of the rule, never from the code. Put each case in its own function with its own data, catch what it raises, and print only the cases that differ.
+3. For each difference read the rule again and decide who is right. Fix the cause everywhere and add that case to the project's tests. Run the script and all tests once more, then delete trial.py.
+Then write the final reply about the whole work. The user sees neither these rules nor the reply you just wrote."""
 
 
 def sentences(text: str) -> list[str]:

@@ -46,8 +46,12 @@ UNSEEN = ("The user sees neither this note nor the reply you just wrote. End wit
 FOLLOW_UP = 10     # model steps to settle what the second reading raised, before Core asks for an end
 # Half of this for "high" led to many more, smaller steps and took longer. The first step, which plans the work, gets twice as much.
 THINKING = {"low": 512, "default": 1024, "high": 2048, "xhigh": 6144}
-# A request with many rules is thought through before the first code, and once more when the work is compared with them.
-PLANNING, COMPARING = 6, 3
+# A request with many rules is thought through before the first code, and once more when the finished work is tried against them.
+# That first thought has to come to its end: cut off in the middle, it cost more in repairs than it saved.
+PLANNING, LONGEST, COMPARING = 12, 24_576, 4
+# Stands next to the request and not in the instructions above, where it also shortened the plan of large work.
+BRIEF = "(Core: think briefly. Settle a point once, then act.)"
+LOOKING = frozenset(("read_file", "search_text", "find_files", "list_files", "update_plan"))
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
 
 AUDIT = re.compile(r"\b(?:audit|review|inspect|assess|critique|find (?:the |any |all )?(?:bugs|problems|issues|mistakes)|(?:any|what|which) (?:bugs|problems|issues))\b", re.I)
@@ -76,8 +80,6 @@ How to work:
 - Ask the user only when the answer changes what you do. Never delete, overwrite or publish anything the user did not ask for. Never stop programs by name: that hits Core and what the user has open.
 - If the user declines a step, do not try the same thing another way. Continue without it or ask.
 - Old tool results may be cleared. Read the file again when you need it.
-
-Think briefly. Settle a point once, then act.
 
 When you are done, reply for someone who skims: first one or two sentences with the outcome, then only what matters, such as changed files, how it was checked and what is left. Use a table, a small tree or arrows in a ```text block when clearer than sentences. Use ## headings only for several parts. Say plainly what was not tested or did not work.
 
@@ -226,6 +228,8 @@ async def start(harness, chat, action, settings, provider, config, disconnected)
     rules = await asyncio.to_thread(core_rules.rules, current.content, folder) if action.mode != "continue" and chat.access != "read" else []
     if len(rules) >= core_rules.MANY:
         text += "\n\n" + core_rules.PLANNING.format(count=len(rules))
+    else:
+        text += "\n\n" + BRIEF
     if running := harness.programs.of(chat.id).running():
         text += "\n\n(Core: still running in the background: " + "; ".join(f"program {program.number}: {program.command[:160]}" for program in running) + ")"
     if JUDGING and AUDIT.search(current.content):
@@ -306,7 +310,10 @@ class Turn:
         self.review: core_review.Review | None = None
         self.rules = list(rules) if len(rules) >= core_rules.MANY else []
         self.looked = None     # the last picture of a page, which the user gets to see as well
-        self.compared = False  # the work was held against each of them
+        self.unsettled = False # trying the work against the rules broke off
+        self.planned = 0       # tokens of thinking before the first code
+        self.weighed = 0       # and in the check at the end
+        self.compared = False  # the work was tried against each of them
         self.reading, self.stage = False, "working"
         self.reminded = self.researched = False
         self.finished = ""     # a reply that only waits for the plan to be brought up to date
@@ -357,6 +364,8 @@ class Turn:
                 detail = f"A second reading raised {count} point{'s' * (count != 1)}"
             elif review.finished and state in ("ran", "own_tests"):
                 state, detail = "reviewed", "A second reading found no defect"
+        elif self.compared and self.message.status == "complete" and not self.unsettled:
+            detail = f"Tried against the {len(self.rules)} rules of your request"
         if ledger.facts.unchecked and ledger.code:
             limits.append("Changed after the last check: " + ", ".join(Path(path).name for path in ledger.facts.unchecked[-6:]))
         doing = next((step["text"] for step in plan if step["status"] == "doing"), "")
@@ -450,12 +459,12 @@ class Turn:
         limit = min(self.settings.max_tokens, room, most or room)
         if self.settings.reasoning == "instant" or not self.model.capabilities.reasoning_budget:
             thinking = None
-        chosen = self.settings.model_copy(update={"max_tokens": limit, "reasoning_budget_tokens": min(thinking, limit // 2) if thinking else None})
+        chosen = self.settings.model_copy(update={"max_tokens": limit, "reasoning_budget_tokens": min(thinking, limit * 3 // 4) if thinking else None})
         message = self.message
         record = InferenceRound(provider_parameters=self.provider.generation_parameters(chosen))
         message.inference_rounds.append(record)
         self.metric("inference_rounds", len(message.inference_rounds))
-        guard, terminal, text, thought, calling = LoopGuard(), None, "", "", False
+        guard, terminal, text, thought, calling = LoopGuard(drafting=(thinking or 0) > 6144), None, "", "", False
         if message.reasoning:
             message.reasoning += "\n\n"
             self.emit("reasoning_delta", text="\n\n")
@@ -671,7 +680,7 @@ class Turn:
                 return core_review.ANSWER.format(points=self.review.points)
         if self.rules and not self.compared and self.review is None and self.checking and may_run and ledger.code:
             self.compared, self.reminded, self.stage, self.standing = True, False, "checking", draft
-            self.note("The program is written. Now I compare it with each rule of your request.")
+            self.note("The program is written. Now I try to break it, rule by rule.")
             self.publish()
             return core_rules.CHECK.format(rules=core_rules.listed(self.rules))
         self.stage = "working"
@@ -726,22 +735,24 @@ class Turn:
         kept = ""
         for step in range(ROUNDS):
             self.followed += self.stage == "fixing"
-            last = step + 1 == ROUNDS or self.followed > FOLLOW_UP + 6
-            if self.followed == FOLLOW_UP + 1:
+            most = FOLLOW_UP if self.review else FOLLOW_UP + 6
+            last = step + 1 == ROUNDS or self.followed > most + 6
+            if self.followed == most + 1:
                 self.followed += 1
                 self.tell("", "That is enough time for this check. Take out test code that does not work, run the project's own tests "
                               "once more, then write the final reply. Name what you could not settle.")
             self.hear()
             extra, self.harder = 2 if self.harder or step == 0 else 1, False
             if self.rules and not self.ledger.code:
-                extra = PLANNING
+                # One pool for all steps before the first code. Qwen used it up in every single step when each got as much.
+                extra = max(extra, (min(PLANNING * thinking, LONGEST) - self.planned) / thinking)
             elif self.stage == "checking":
-                extra = COMPARING
+                extra = max(extra, COMPARING - self.weighed / thinking)
             if last:
                 self.tell("", "You have reached the step limit for one request. Reply now without tools: what is done, what is not, and the next step.")
             try:
                 terminal, text, thought, calling = await self.ask(
-                    max(256, thinking // (1 + stalls)) if stalls else thinking * (1 if self.settings.reasoning_budget_tokens else extra),
+                    max(256, thinking // (1 + stalls)) if stalls else int(thinking * (1 if self.settings.reasoning_budget_tokens else extra)),
                     calls=not last)
             except AppError as error:
                 if trouble >= 2 or not getattr(error, "unseen", False) or error.status not in (502, 503):
@@ -753,10 +764,15 @@ class Turn:
                     self.reset_answer(kept)
                     self.tell("", "Your last tool call was not valid. Send it again with complete JSON arguments.")
                 continue
-            if self.stage == "checking":
-                self.stage = "fixing"
+            if self.rules and not self.ledger.code:
+                self.planned += len(thought) // 4
             reason = terminal.finish_reason
             calls = [item for item in terminal.replay if isinstance(item, ToolCall)]
+            if self.stage == "checking":
+                # Reading the code again is not the check yet. The thinking comes after it.
+                self.weighed += len(thought) // 4
+                if not calls or any(call.name not in LOOKING for call in calls):
+                    self.stage = "fixing"
             if calls:
                 trouble = 0
                 self.note(kept + text)
@@ -863,6 +879,7 @@ class Turn:
                         self.review.trouble = f"The points of the second reading are not settled: {error}"
                     answer = self.standing + "\n\n**Not settled:** " + ("a second reading raised points that Core could not finish." if self.review else
                                                                        "Core could not finish comparing the work with each rule of your request.") + " Files may have changed since this reply was written."
+                    self.unsettled = True
                     message.finish_reason = "stop"
             job.hears = False
             request = self.working.facts.requests[-1] if self.working.facts.requests else ""
