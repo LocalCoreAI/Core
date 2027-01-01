@@ -1,6 +1,7 @@
 """Pilot with a scripted model and a pretend screen. The real eyes and hands are tested in Rust and on a hidden desktop."""
 import asyncio
 import json
+import sys
 import re
 import time
 
@@ -1409,7 +1410,9 @@ def test_what_the_user_starts_with_an_assistant_needs_no_second_yes(tmp_path):
     assert judge("type", send, {"name": "Message #general", "role": "field"}, {**screen, "app": "discord.exe"}, "risky", "Go to ChatGPT and do what it wants").kind == "ask"
     files, bar = {"app": "explorer.exe", "title": "Home", "text": []}, {"name": "Address Bar", "role": "field"}
     (tmp_path / "run.exe").write_bytes(b"")
-    for text, kind in (("This PC", "go"), (str(tmp_path), "go"), (str(tmp_path / "run.exe"), "ask"), ("calc", "ask"), ("https://example.com/x.exe", "ask")):
+    # Pilot works on Windows, so only its paths are known as folders.
+    real = ((str(tmp_path), "go"), (str(tmp_path / "run.exe"), "ask")) if sys.platform == "win32" else ()
+    for text, kind in (("This PC", "go"), *real, ("calc", "ask"), ("https://example.com/x.exe", "ask")):
         assert judge("type", {"text": text, "enter": True}, bar, files, "risky", "Open the folder").kind == kind, text
 
 
