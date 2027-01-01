@@ -1,5 +1,6 @@
 """Core's own loop: look, act, check, and tell the user what is going on. Chats without file access never come here."""
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -21,8 +22,8 @@ from .contracts import (
 from . import core_review, core_rules
 from .core_context import Working, budget_for, paired, shrink, tokens
 from .core_evidence import Ledger, kind_of
-from .core_tools import CHANGERS, PERMISSION, READERS, Space, remembered, tidy_backups, tools_for, tree, undo, walked, working_folder
-from .images import load as load_images
+from .core_tools import CHANGERS, PERMISSION, PICTURE, READERS, Space, remembered, tidy_backups, tools_for, tree, undo, walked, working_folder
+from .images import load as load_images, save as save_image
 from .knowledge import load as load_sources
 from .identity import enforced, said_before, set_days, stamped
 from .record import streams, true_output
@@ -245,6 +246,7 @@ async def start(harness, chat, action, settings, provider, config, disconnected)
         requested_max_tokens=settings.max_tokens, effective_max_tokens=settings.max_tokens, effective_reasoning=settings.reasoning,
         policy=PolicyReport(reasoning=settings.reasoning, verbosity=settings.verbosity, verification="auto", tool_mode="model_selected",
                             offered_tools=[tool.name for tool in offered], speed_components=[], unavailable_tools=missing))
+    without_pictures(working.items)     # left over when Core closed in the middle of a reply
     if pictures := [image.id for item in working.items for image in getattr(item, "images", ())]:
         provider.pictures = await asyncio.to_thread(load_images, harness.store, pictures)
     if await disconnected():
@@ -271,6 +273,13 @@ def unfinished(facts) -> str:
         facts.defects and "Suspected by the second reading and not settled yet: " + "; ".join(facts.defects))))
 
 
+def without_pictures(items: list, keep=0):
+    """Takes out pictures of pages. They belong to one reply and are not saved."""
+    at = [n for n, item in enumerate(items) if isinstance(item, PromptMessage) and any(image.name == PICTURE for image in item.images)]
+    for n in at[:len(at) - keep]:
+        items[n] = PromptMessage(role="user", content="(Core: a picture of the page was here. Look again if you need it.)")
+
+
 class Turn:
     """One request, from the first look to the final reply."""
 
@@ -282,7 +291,8 @@ class Turn:
         self.budget = budget_for(self.settings, window)
         self.started = self.saved = monotonic()
         self.context = ToolContext(self.settings, request=job.visible_messages[-2].content)
-        self.context.state.update(space=space, approve=self.approve, web=WebTurn(), chat=job.conversation_id, message=self.message.id, programs=harness.programs.of(job.conversation_id))
+        self.context.state.update(space=space, approve=self.approve, web=WebTurn(), chat=job.conversation_id, message=self.message.id, programs=harness.programs.of(job.conversation_id),
+                                  sees=model.capabilities.images and hasattr(provider, "pictures"))
         self.approving = asyncio.Lock()
         self.used = 0
         # What was asked since anything changed. Asking again would give the same result.
@@ -295,6 +305,7 @@ class Turn:
         self.checking = checking and space.access != "read"
         self.review: core_review.Review | None = None
         self.rules = list(rules) if len(rules) >= core_rules.MANY else []
+        self.looked = None     # the last picture of a page, which the user gets to see as well
         self.compared = False  # the work was held against each of them
         self.reading, self.stage = False, "working"
         self.reminded = self.researched = False
@@ -606,6 +617,17 @@ class Turn:
             self.working.items.append(PromptMessage(role="assistant", content=said))
         self.working.items.append(PromptMessage(role="user", content=text))
 
+    def show(self, pictures):
+        """Pictures of pages follow the results. Only the newest stay, because each costs as much as a long file."""
+        for image, data in pictures:
+            self.looked = (image, data)
+            if not self.context.state["sees"]:
+                continue
+            self.provider.pictures = {**self.provider.pictures, image.id: "data:image/png;base64," + base64.b64encode(data).decode()}
+            self.working.items.append(PromptMessage(role="user", content="(Core: this is how the page looks now. Check it against what the user wants.)", images=(image,)))
+        if pictures:
+            without_pictures(self.working.items, keep=2)
+
     def hear(self) -> bool:
         """What the user said since the last step joins the request."""
         words, self.job.said = self.job.said, []
@@ -756,6 +778,7 @@ class Turn:
                     self.working.items = paired(self.working.items)
                     raise
                 self.working.items[begin + len(accepted):] = outputs
+                self.show(self.context.state.pop("pictures", ()))
                 self.keep()
                 if self.finished:
                     # Only the plan was behind. When that is all the model corrects, the reply it wrote stands and is not written again.
@@ -894,6 +917,10 @@ class Turn:
                 self.metric("completion_ms", round(elapsed + message.metrics["preparation_ms"].value, 1))
                 if self.used:
                     self.metric("context_utilization", round(100 * self.used / self.window, 2), "derived")
+                without_pictures(self.working.items)
+                if self.looked:
+                    save_image(store, *self.looked)
+                    message.images = (self.looked[0],)
                 self.working.items = paired(self.working.items)
                 if message.status != "complete":
                     said = message.content.strip()

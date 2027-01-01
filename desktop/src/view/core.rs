@@ -446,6 +446,9 @@ pub fn reply<'a>(app: &'a CoreApp, entry: &'a Presented, latest: bool, skin: Ski
     if !turn.content.is_empty() {
         page = page.push(render_text(app, entry, false, skin));
     }
+    if let Some(picture) = super::pictures::sent(app, turn, skin) {
+        page = page.push(column![subtitle("The page as Core last saw it", skin), picture].spacing(8));
+    }
     page = page.push(files(app, turn, work, skin));
     if turn.status == Status::Complete {
         page = page.push(proof(turn, skin));
@@ -505,6 +508,7 @@ fn question(run: &ToolRun) -> (&'static str, &'static str) {
         "edit_file" => ("Make this change?", "Always allow this file"),
         "web_search" => ("Search the web for this?", ""),
         "read_page" => ("Open this page?", ""),
+        "view_page" => ("Open this page of a server on your PC and try it out?", "Always allow in this chat"),
         "read_file" | "list_files" | "find_files" | "search_text" => ("Read this? It can hold passwords or keys.", "Always allow this"),
         _ => ("Use this connected service?", "Always allow this tool"),
     }

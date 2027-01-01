@@ -53,6 +53,11 @@ def references(store, ids) -> tuple[ImageRef, ...]:
     return tuple(found[str(i)] for i in ids)
 
 
+def save(store, image: ImageRef, data: bytes, mime="image/png"):
+    with store.connection() as db:
+        db.execute("INSERT INTO images VALUES (?,?,?,?,?,?,datetime('now'))", (image.id, image.name, mime, image.width, image.height, data))
+
+
 def sweep(db):
     """Remove pictures no message uses. A day of grace covers drafts that are not sent yet."""
     db.execute("""DELETE FROM images WHERE created < datetime('now','-1 day') AND id NOT IN (

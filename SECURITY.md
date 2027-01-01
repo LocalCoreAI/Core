@@ -24,6 +24,8 @@ The Core space works on your real files. Thread never changes them.
 - **Second reading.** Core reads its own changes again when your request mentions security or asks for a double check. The reader gets the request and the changed files as text and has no tools, so it cannot read, change or run anything.
 - **Keys in output.** Core covers known key formats and the values of environment variables named like secrets before command output is saved or sent to the model. Other secrets are not recognized.
 - **Backups.** Before Core changes a file, it keeps a copy in `core-backups` in the profile for 30 days, as plaintext. Undo uses it. Before a command that may write, Core copies the files in the chat's folder into the same place, up to 200 MB, and deletes the copies of unchanged files when the reply ends or, after a crash, with the next Core request. Files that usually hold secrets are not copied for this. What a command does outside the folder or in generated folders is not covered.
+- **Looking at pages.** Core can open HTML files of the chat's folder and servers on your PC in an invisible browser with an empty profile. It never uses your tabs, passwords or sign-ins, and a page opened this way cannot reach the internet or your network. Servers need your permission once per chat, unless the chat has full access.
+- **Programs in the background** need the same permission as any command. Core does not copy files that they change later, so Undo cannot bring those back.
 
 Text in files, command output and web pages is untrusted and can try to steer the model. Use Full access only for folders and tasks where you accept that.
 

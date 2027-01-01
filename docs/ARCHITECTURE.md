@@ -16,6 +16,11 @@ A Core request runs in these stages. None of them is a fixed extra round of the 
 The working context, with the facts Core recorded, is saved after every step, so an interrupted request can go on.
 
 - `core_tools.py` has the file and command tools, the access rules, backups and undo.
+- `core_rules.py` counts the rules of a request and of the documents it names. From 16 on, Core thinks longer before the first code and then compares the work with each rule once.
+- `core_programs.py` keeps programs running between steps and replies, in a Windows job that ends with Core. Undo does not cover files that they change.
+- `core_browser.py` opens pages for `view_page` in a Chromium browser of this PC, without a window and with an empty profile. Requests are filtered, and names and addresses other than this PC lead nowhere. The model gets a picture if it can see, and the last one is shown under the reply.
+- `core_git.py` is the Git page. Only the user calls it. Looking never starts hooks or outside diff programs, a commit runs the hooks of the project.
+- Words that the user sends during a reply (`/api/generations/{id}/say`) join the request between two steps (`Turn.hear`).
 - `core_files.py` compares the folder before and after a command. It copies files first unless the command only reads, and hands the originals of changed files to undo. Looking and copying have time limits, so files in a very large folder can end up listed without a copy.
 - `core_agent.py` runs one task: think, call tools, ask for approval, continue. It reports each step as a tool run, and `steps.rs` turns those into the timeline.
 - `core_context.py` keeps the request under a token limit. It first clears old tool results, then asks the model for a summary. Your requests, changed files and commands are kept as an exact list by plain code. The state is saved in the `core_context` table, and the chat on screen stays complete.

@@ -8,6 +8,14 @@ Most of what is new here was tested with stand-ins, not with every real service,
 
 **Use ChatGPT or another service.** Sign in with ChatGPT to use your plan, or save an API key for OpenAI, Claude, Gemini and others. Nothing goes to a service until you choose one. Keys are encrypted for your Windows account.
 
+**Git in the app.** The branch under the message box opens a page with everything that changed since the last commit. Look at each file, choose what belongs together, write a message and commit. You can also switch or make a branch. Files that may hold passwords or keys stay out unless you choose them. Core does not push.
+
+**Say something while Core works.** Your message reaches it after the current step, and the work goes on with it.
+
+**Core looks at the pages it builds.** It opens them in an invisible browser, reads errors, clicks and types to try them out, and shows you the last picture under its reply. This needs Edge, Chrome, Brave or Vivaldi.
+
+**Programs in the background.** Core can start a server, go on working and read its output. You see what runs above the message box and can stop it there. Everything ends with the chat or when Core closes.
+
 **Connectors, plugins and skills.** Add MCP servers by address, command or JSON, and decide for each when it asks. Install plugins from a folder or ZIP, or write your own skills.
 
 **Pictures and video.** Create them in Thread through ComfyUI, Stable Diffusion WebUI or OpenAI. Other models work with your own ComfyUI workflow.
@@ -26,6 +34,7 @@ Most of what is new here was tested with stand-ins, not with every real service,
 
 ### Changed
 
+- **PolyStrata:** Core starts poly.19 as well as poly.18, and takes the newer one when both are installed.
 - **New chat layout:** your messages are bubbles, replies use the full width, and the steps of Core are short lines that open when you want more.
 - **License:** Core is now under the GNU AGPL 3.0 with credit required. Changed versions must stay open source. Alpha 10 and older stay under MIT.
 

@@ -24,7 +24,8 @@ from uuid import uuid4
 from pydantic import Field
 
 from . import system
-from .contracts import AppError, Contract
+from . import core_browser
+from .contracts import AppError, Contract, ImageRef
 from .core_context import WRITTEN
 from .core_evidence import as_planned, problem_in
 from .core_programs import MOST, Programs
@@ -906,6 +907,108 @@ async def use_program(args, context):
     return look(program)
 
 
+# Looking at a page ------------------------------------------------------------------------------------------------
+
+class PageStep(Contract):
+    do: Annotated[Literal["click", "type", "press"], Field(description="press is for one key, such as Enter")]
+    on: Annotated[str, Field(max_length=300, description="The words on a control, its label, or a CSS selector. For press, the key")]
+    text: Annotated[str, Field(max_length=2000, description="What to type")] = ""
+
+
+class PageArguments(Contract):
+    address: Annotated[str, Field(min_length=1, max_length=1000, description="An HTML file in the folder, or a page of a server on this PC such as http://localhost:5173")]
+    steps: Annotated[list[PageStep], Field(max_length=12, description="What to do on the page before the picture is taken")] = []
+    width: Annotated[int, Field(ge=320, le=1920, description="Width of the window. 390 is a phone")] = 1280
+
+
+class PageView(Contract):
+    address: str
+    title: str = ""
+    text: str = ""
+    notes: list[str] = []
+    problem: str = ""
+    size: str = ""
+
+
+def seen_page(value: PageView) -> str:
+    parts = [f"{value.address}  ·  {value.title or 'no title'}  ·  {value.size}"]
+    if value.problem:
+        parts.append("It stopped here: " + value.problem)
+    parts.append("Errors and warnings:\n" + "\n".join(f"- {note}" for note in value.notes) if value.notes else "No errors on the page.")
+    parts.append("Words on the page (data):\n" + (value.text or "none"))
+    return "\n".join(parts)
+
+
+def openable(args, context):
+    space, address = space_of(context), args.address.strip()
+    if re.match(r"(?i)https?://", address):
+        if core_browser.urlsplit(address).hostname not in core_browser.LOCAL:
+            raise ToolFailure("invalid_path", "This only opens files in the folder and servers on this PC. Use read_page for the web.")
+        return args.model_copy(update={"address": address})
+    if address.lower().startswith("file:"):
+        address = re.sub(r"(?i)^file:/*", "" if system.WINDOWS else "/", core_browser.unquote(address))
+    path = locate(address, space)
+    if not space.inside(path) or secret(path, space):
+        raise ToolFailure("invalid_path", "Only pages inside the folder can be opened.")
+    if not path.is_file():
+        raise ToolFailure("missing", "There is no file at that path.")
+    return args.model_copy(update={"address": str(path)})
+
+
+def asks_to_open(args, context) -> bool:
+    """A file shows itself. A server on this PC can belong to anything, and a click there can do something."""
+    space = space_of(context)
+    return args.address.startswith("http") and space.access != "full" and ("tool", "view_page") not in space.allowed
+
+
+async def view_page(args, context):
+    space, program = space_of(context), core_browser.found()
+    if program is None:
+        raise ToolFailure("missing", "There is no browser on this PC that Core can use. Edge, Chrome or Brave would do.")
+    web = args.address.startswith("http")
+    address = args.address if web else Path(args.address).as_uri()
+
+    def allowed(wanted: str) -> bool:
+        if wanted.startswith("file:"):
+            return not web and core_browser.on_this_pc(wanted, space.folder) and not secret(core_browser.file_of(wanted), space)
+        # A file that only shows itself has no business with the servers of this PC.
+        return core_browser.on_this_pc(wanted, space.folder) and (web or not wanted.startswith(("http", "ws")))
+    height = 844 if args.width < 600 else 800
+    try:
+        async with core_browser.Browser(program, allowed) as browser:
+            await browser.go(address, args.width, height)
+            problem = ""
+            for number, step in enumerate(args.steps, 1):
+                try:
+                    if step.do == "click":
+                        await browser.click(step.on)
+                    elif step.do == "type":
+                        await browser.type(step.on, step.text)
+                    else:
+                        await browser.press(step.on)
+                except core_browser.BrowserTrouble as error:
+                    problem = f"step {number} ({step.do} {step.on}): {error}"
+                    break
+            text = await browser.run("document.body ? document.body.innerText : ''") or ""
+            title = await browser.run("document.title") or ""
+            full = await browser.run("document.documentElement.scrollHeight + ' high, ' + document.documentElement.scrollWidth + ' wide'")
+            context.state.setdefault("pictures", []).append((ImageRef(id=str(uuid4()), name=PICTURE, width=args.width, height=height), await browser.picture()))
+            return PageView(address=args.address, title=str(title)[:200], text=without_keys(share_text(str(text))), notes=[without_keys(note) for note in browser.notes],
+                            problem=problem, size=f"window {args.width} x {height}, page {full}")
+    except core_browser.BrowserTrouble as error:
+        raise ToolFailure("page_failed", str(error)) from None
+    except (TimeoutError, OSError):
+        raise ToolFailure("page_failed", "The page did not answer in time.") from None
+
+
+PICTURE = "Page view"
+
+
+def share_text(text: str) -> str:
+    text = re.sub(r"\n\s*\n+", "\n", text).strip()
+    return text if len(text) <= core_browser.WORDS else text[:core_browser.WORDS] + "\n[shortened]"
+
+
 async def run_shell(args, context):
     # Two streams, each kept in its own order. What is shown while it runs is both as they arrive.
     started, output, errors, both = monotonic(), Tail(), Tail(), Tail()
@@ -1012,6 +1115,10 @@ PROGRAM = Tool(
     "background_program", "Background program", "Read the new output of a program that you started in the background, or stop it.",
     ProgramArguments, RunResult, use_program, permission=PERMISSION, side_effects=True, activity="Looking at a running program",
     limits=ToolLimits(timeout=75, result_bytes=200_000), feedback=told, success=lambda value: value.expected)
+VIEW = Tool(
+    "view_page", "Look at page", "Open a page you built in an invisible browser. You get a picture, its words and its errors. It can click, type and press keys first, so use it to try out what you made.",
+    PageArguments, PageView, view_page, permission=PERMISSION, side_effects=True, activity="Looking at a page",
+    limits=ToolLimits(timeout=100, result_bytes=60_000), feedback=seen_page, resolve=openable, needs_approval=asks_to_open, success=lambda value: not value.problem)
 PLAN = Tool(
     "update_plan", "Plan", "Show the user your plan for work with three or more steps, and note what research found. Send the whole list again when a step changes.",
     PlanArguments, PlanResult, update_plan, permission=PERMISSION, side_effects=True, activity="Planning",
@@ -1019,12 +1126,13 @@ PLAN = Tool(
 
 def tools_for(access: str) -> tuple[Tool, ...]:
     """A read-only chat is not even told about the rest."""
-    return tuple(tool for tool in CORE_TOOLS if access != "read" or tool.name not in ("write_file", "edit_file", "run_command", "background_program"))
+    browser = core_browser.found() is not None
+    return tuple(tool for tool in CORE_TOOLS if (browser or tool is not VIEW) and (access != "read" or tool.name not in ("write_file", "edit_file", "run_command", "background_program", "view_page")))
 
 
 READERS = ("list_files", "find_files", "search_text", "read_file")
 CHANGERS = ("write_file", "edit_file")
-CORE_TOOLS = (LIST, FIND, SEARCH_FILES, READ_FILE, WRITE, EDIT, RUN, PROGRAM, PLAN, *WEB)
+CORE_TOOLS = (LIST, FIND, SEARCH_FILES, READ_FILE, WRITE, EDIT, RUN, PROGRAM, VIEW, PLAN, *WEB)
 
 
 # Undo --------------------------------------------------------------------------------------------------------------

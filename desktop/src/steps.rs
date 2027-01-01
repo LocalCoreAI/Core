@@ -181,6 +181,7 @@ impl Step {
             "background_program" if field(inputs, "action") == "stop" => (Kind::Run, ["Stopping", "", "Stopped", "Could not stop"]),
             "background_program" => (Kind::Run, ["Watching", "", "Looked at the output of", "Could not look at"]),
             "run_command" => (Kind::Run, ["Running", "Wants to run", "Ran", "Could not run"]),
+            "view_page" => (Kind::Web, ["Looking at", "Wants to look at", "Looked at", "Could not look at"]),
             "web_search" => (Kind::Web, ["Searching the web", "Wants to search the web", "Searched the web", "Web search failed"]),
             "read_page" => (Kind::Web, ["Opening", "Wants to open", "Opened", "Could not open"]),
             "compact" => (Kind::Tidy, ["Tidying up the context", "", "Tidied up the context", "Could not tidy up"]),
@@ -195,6 +196,7 @@ impl Step {
         };
         let mut target = match run.name.as_str() {
             "run_command" => headline(field(inputs, "command")),
+            "view_page" => field(inputs, "address").to_owned(),
             "background_program" => format!("program {}", inputs["number"]),
             "search_text" => field(inputs, "text").to_owned(),
             "find_files" => field(inputs, "pattern").to_owned(),
@@ -221,6 +223,20 @@ impl Step {
             if body.is_empty() { Detail::None } else { Detail::Text(body.to_owned()) }
         };
         match run.name.as_str() {
+            "view_page" if output["text"].is_string() => {
+                let notes: Vec<_> = output["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let clicks = inputs["steps"].as_array().map_or(0, Vec::len);
+                let mut facts = Vec::new();
+                if clicks > 0 {
+                    facts.push(if clicks == 1 { "1 action".to_owned() } else { format!("{clicks} actions") });
+                }
+                if !notes.is_empty() {
+                    facts.push(if notes.len() == 1 { "1 message".to_owned() } else { format!("{} messages", notes.len()) });
+                }
+                stat = facts.join("  ·  ");
+                let parts = [field(&output, "problem").to_owned(), notes.join("\n"), field(&output, "text").to_owned()];
+                detail = Detail::Text(parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n"));
+            }
             "run_command" | "background_program" if output["program"].is_number() => {
                 detail = text("output");
                 if output["running"].as_bool() == Some(false)

@@ -46,6 +46,9 @@ Press **Ctrl+3** or the Pilot button to start. Qwen 4 with PolyStrata is recomme
 - **Show every step.** A timeline lists the files it read, the lines it changed and each command with its output.
 - **Ask first.** Choose Read only, Ask first, Edit files or Full access. By default, Core edits files in the folder and asks before it runs a command.
 - **Undo.** Each reply lists its changed files. Undo puts them back, including most files changed by a command. [What Undo leaves out](SECURITY.md)
+- **Listen while it works.** Add to the task at any time. Servers keep running in the background, and you can stop them.
+- **Look at web pages.** Core opens the page it builds in an invisible browser, clicks through it and shows you a picture.
+- **Commit.** See what changed in Git, choose files and commit them, or switch the branch.
 - **Say what was tested.** A line under the reply tells you if tests passed, if the code only ran, or if nothing was checked. Ask for a double check and Core reads its changes a second time.
 
 Commands run with your Windows account and are not isolated. Read them before you allow them. The Core space needs a model that can use tools and a context of at least 8,192 tokens. It is built and tested with Qwen 4 in PolyStrata, and small models make more mistakes.
