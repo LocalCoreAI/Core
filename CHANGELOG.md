@@ -8,7 +8,7 @@ Most of what is new here was tested with stand-ins, not with every real service,
 
 **Use ChatGPT or another service.** Sign in with ChatGPT to use your plan, or save an API key for OpenAI, Claude, Gemini and others. Nothing goes to a service until you choose one. Keys are encrypted for your Windows account.
 
-**Better at large tasks.** When a request has many rules, Core lets the model think the whole program through before the first line of code. When it is done, it reads the code against your rules and tries the cases that are most likely to fail. Small tasks work as before.
+**Better at large tasks.** When a request has many rules, Core lets the model think the whole program through before the first line of code. For the best result on a large build choose the effort “Extra high”. It takes about one and a half times as long. Small tasks work as before.
 
 **Git in the app.** The branch under the message box opens a page with everything that changed since the last commit. Look at each file, choose what belongs together, write a message and commit. You can also switch or make a branch. Files that may hold passwords or keys stay out unless you choose them. Core does not push.
 

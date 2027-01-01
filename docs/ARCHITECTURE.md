@@ -16,7 +16,7 @@ A Core request runs in these stages. None of them is a fixed extra round of the 
 The working context, with the facts Core recorded, is saved after every step, so an interrupted request can go on.
 
 - `core_tools.py` has the file and command tools, the access rules, backups and undo.
-- `core_rules.py` counts the rules of a request and of the documents it names. From 16 on, Core lets the model think the whole program through before the first code, up to 24,576 tokens that all steps until then share, and does not take a second draft of the same code for a loop. Once the work is done it reads the code against each rule and tries cases that are likely to fail.
+- `core_rules.py` counts the rules of a request and of the documents it names. From 16 on, Core lets the model think the whole program through before the first code, up to 24,576 tokens that all steps until then share, and does not take a second draft of the same code for a loop. Later steps of such work may think longer as well.
 - `core_programs.py` keeps programs running between steps and replies, in a Windows job that ends with Core. Undo does not cover files that they change.
 - `core_browser.py` opens pages for `view_page` in a Chromium browser of this PC, without a window and with an empty profile. Requests are filtered, and names and addresses other than this PC lead nowhere. The model gets a picture if it can see, and the last one is shown under the reply.
 - `core_git.py` is the Git page. Only the user calls it. Looking never starts hooks or outside diff programs, a commit runs the hooks of the project.

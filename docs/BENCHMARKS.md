@@ -27,6 +27,22 @@ The first version of the Core space against the runtime that keeps a record of i
 - The second reading once ran on all larger work. Graded right before and right after it in the same 32 runs, it repaired five checks and broke two (480 and then 483 of 512), for 39% more tokens and about 50 seconds per run. It now runs only on request.
 - An earlier version passed every check in 14 of 18 runs, and nearly the same code passed 8 of 18 later. Differences of that size are noise here.
 
+### Large builds, January 1, 2027
+
+Seven tasks that set 17 to 28 rules each, such as a folder backup, a job queue or a template engine. Since this version Core thinks such work through before the first code. Qwen 4 (`qwen4-35b-a3b-ud-iq4_xs-256k`) on PolyStrata poly.19, Radeon with 16 GB.
+
+| | Hidden checks passed | Time for the seven | Generated tokens |
+| --- | ---: | ---: | ---: |
+| Before, effort High | 143 of 153 | 33 min | 134,000 |
+| Now, effort High | 143 of 153 | 49 min | 214,000 |
+| Now, effort Extra high | 149 of 153 | 74 min | 353,000 |
+
+- This is one run of each task, so it shows little by itself. Over all runs of that day at High, including versions in between, 94% of 580 checks passed, and 91% of 345 before. That is a small gain for about half as much time again.
+- The clear gain is at Extra high. The version before was not measured at that effort, so part of it may come from the effort alone.
+- Three of the tasks were used for tuning. The other four were not, but two of them were looked at when something went wrong.
+- Small tasks did not change: 102 of 107 checks, and 101 on average before.
+- Trying the finished program against every rule once more was measured and left out. With the long plan it repaired 4 of 19 remaining mistakes in 20 runs, and none of 4 at Extra high, for about 40% more time.
+
 ## Answers before and after the harness overhaul
 
 27 tasks, three repeats each, on the same model, engine, settings and PC. Only Core changed. The questions and the automatic grading (`benchmarks/assistant_cases.py`) were fixed before the first change. A run passes only if every check passes.

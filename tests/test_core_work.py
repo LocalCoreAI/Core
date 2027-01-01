@@ -118,19 +118,23 @@ def test_words_during_the_reply_are_not_lost(tmp_path, place):
 RULES = "Build a tool in tool.py.\n" + "\n".join(f"- Option {n} must print the number {n} and nothing else." for n in range(20))
 
 
-def test_a_request_with_many_rules_is_compared_once(tmp_path, place):
+def test_only_a_request_with_many_rules_gets_a_long_plan_and_it_is_not_lost(tmp_path, place):
     assert len(core_rules.rules(RULES, place)) >= core_rules.MANY > len(core_rules.rules("Fix the typo in server.py. Keep the rest.", place))
+    def only_thinks(body):
+        done = completed()
+        thought = json.dumps({"type": "response.reasoning_text.delta", "delta": " ".join(f"idea{n}" for n in range(2000))})
+        return httpx.Response(200, headers=done.headers, text=f"data: {thought}\n\n" + done.text)
     write = completed(use("write_file", 1, path="tool.py", text="print(1)\n"))
     test = completed(use("run_command", 2, command=f"{PYTHON} tool.py"))
-    asked, respond = script(write, test, completed(answer="Done."), test, completed(answer="Done and compared."))
+    asked, respond = script(only_thinks, write, test, completed(answer="Done."))
     with app(tmp_path, respond) as api:
-        reply = Chat(api, place).say(RULES)
-        assert reply["status"] == "complete" and reply["content"] == "Done and compared."
-        assert "Option 7 must print the number 7" in json.dumps(asked[3]["input"][-1])
-        assert len(asked) == 5
+        assert Chat(api, place).say(RULES)["content"] == "Done."
+    told = json.dumps(asked[1]["input"][-1])
+    assert "idea1999" in told and "call the tool now" in told and len(asked) == 4
     asked, respond = script(write, test, completed(answer="Done."))
     with app(tmp_path/"small", respond) as api:
         assert Chat(api, place).say("Write tool.py that prints 1")["content"] == "Done."
+    assert asked[0]["reasoning_budget_tokens"] < 4096
 
 
 def test_a_wordy_plan_is_shortened_not_refused(tmp_path, place):

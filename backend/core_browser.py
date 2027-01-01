@@ -170,7 +170,7 @@ class Browser:
 
     def note(self, text: str):
         text = " ".join(str(text).split())[:400]
-        if text and text not in self.notes and len(self.notes) < 30:
+        if text and not text.endswith("/favicon.ico") and text not in self.notes and len(self.notes) < 30:
             self.notes.append(text)
 
     async def listen(self):
