@@ -14,6 +14,7 @@ from .record import settled, streams
 from .spans import right_steps
 from .persona import CALCULATING, THINKING, WEB_GUIDANCE, WEB_OFF, closing, compose, core_prompt, included, today_line
 from .budget import estimate_tokens, allocate_reasoning, fit_prompt
+from .core_programs import Shelf
 from .contracts import (
     AnswerCheck, AppError, ContextReport, Generate, GenerationEvent, InferenceRound, Message, Metric, Metrics, Model,
     PolicyReport, ProgressNote, PromptMessage, ProviderConfig, Settings, VerificationReport,
@@ -347,6 +348,9 @@ class Job:
     ask_execution: bool = False
     # The latest approval also covers the same request later in this chat.
     remember: bool = False
+    # What the user says while Core works. It is heard between two steps, until the reply is written.
+    said: list = field(default_factory=list)
+    hears: bool = False
 
     def stop(self):
         if not self.cancel_requested:
@@ -365,6 +369,7 @@ class Harness:
         self.maintenance = False
         # Requests that the user allowed for a whole Core chat, until Core closes.
         self.allowed: dict[str, set] = {}
+        self.programs = Shelf()
         # Maintenance that only names a chat.
         self.naming = False
         # What the model was sent last and what it answered: (chat, messages, settings, tools). It still has all of this in memory.

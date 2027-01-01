@@ -775,6 +775,41 @@ impl Bridge {
         .await
     }
 
+    /// Words for the task that runs now.
+    pub async fn say(&self, reply: Uuid, words: &str) -> Result<(), Error> {
+        self.checked(self.http.post(self.endpoint(&format!("/api/generations/{reply}/say"))).json(&serde_json::json!({ "content": words })).timeout(Duration::from_secs(8))).await?;
+        Ok(())
+    }
+
+    pub async fn programs(&self, id: Uuid) -> Result<Vec<crate::work::Program>, Error> {
+        self.json(self.http.get(self.endpoint(&format!("/api/conversations/{id}/programs")))).await
+    }
+
+    pub async fn stop_program(&self, id: Uuid, number: u32) -> Result<Vec<crate::work::Program>, Error> {
+        self.json(self.http.post(self.endpoint(&format!("/api/conversations/{id}/programs/{number}/stop")))).await
+    }
+
+    pub async fn git(&self, id: Uuid) -> Result<crate::work::Git, Error> {
+        self.json_with_timeout(self.http.get(self.endpoint(&format!("/api/conversations/{id}/git"))), Duration::from_secs(60)).await
+    }
+
+    pub async fn git_diff(&self, id: Uuid, path: &str) -> Result<crate::work::Shown, Error> {
+        self.json_with_timeout(self.http.post(self.endpoint(&format!("/api/conversations/{id}/git/diff"))).json(&serde_json::json!({ "path": path })), Duration::from_secs(60)).await
+    }
+
+    /// Hooks of the project run with it and may take a while.
+    pub async fn git_commit(&self, id: Uuid, message: &str, paths: &[String]) -> Result<crate::work::Made, Error> {
+        self.json_with_timeout(
+            self.http.post(self.endpoint(&format!("/api/conversations/{id}/git/commit"))).json(&serde_json::json!({ "message": message, "paths": paths })),
+            Duration::from_secs(200),
+        )
+        .await
+    }
+
+    pub async fn git_switch(&self, id: Uuid, name: &str, new: bool) -> Result<crate::work::Git, Error> {
+        self.json_with_timeout(self.http.post(self.endpoint(&format!("/api/conversations/{id}/git/switch"))).json(&serde_json::json!({ "name": name, "new": new })), Duration::from_secs(90)).await
+    }
+
     pub async fn undo(&self, id: Uuid, reply: Uuid) -> Result<Undone, Error> {
         self.json(
             self.http

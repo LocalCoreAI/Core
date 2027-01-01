@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import secrets
-from . import artifacts, bring, cloud as cloud_module, starter as starter_module, connectors, create, learn, plugins, core_agent, core_tools, files, images, knowledge, lab, memory, own_engine, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision, voice as voice_module
+from . import artifacts, bring, cloud as cloud_module, starter as starter_module, connectors, create, learn, plugins, core_agent, core_git, core_tools, files, images, knowledge, lab, memory, own_engine, pilot as pilot_module, resources, speech as speech_module, tasks, transfer, vision, voice as voice_module
 from .scheduler import BackgroundQueue
 from collections.abc import Callable
 from datetime import datetime
@@ -19,8 +19,8 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .contracts import (
-    AppError, ContextChange, ContextChanged, Conversation, CoreChange, FoundServer, NewConversation, ConversationDetail, ConversationTitle,
-    Generate, GenerationEvent, HistorySearch, Message, NetworkChange, PromptMessage, ProviderConfig, ProviderStatus, Settings, ToolAvailability, UsageDay, UsageWindow,
+    AppError, ContextChange, ContextChanged, Conversation, CoreChange, FoundServer, GitBranch, GitCommit, GitFile, NewConversation, ConversationDetail, ConversationTitle,
+    Generate, GenerationEvent, HistorySearch, Message, NetworkChange, PromptMessage, ProviderConfig, ProviderStatus, Said, Settings, ToolAvailability, UsageDay, UsageWindow,
 )
 from .engine_profiles import SUPPORTED_PROFILES as PROFILES
 from .harness import Harness, prepare
@@ -106,6 +106,7 @@ def create_app(
                     job.stop()
                     if job.task:
                         await job.task
+                await harness.programs.close()
 
                 if manager:
                     await app.state.getter.close()
@@ -515,6 +516,7 @@ def create_app(
     async def delete_conversation(conversation_id: UUID):
         editable()
         store.delete(str(conversation_id))
+        await harness.programs.forget(str(conversation_id))
 
     @app.post("/api/conversations/{conversation_id}/generate")
     async def generate(conversation_id: UUID, action: Generate, request: Request):
@@ -599,6 +601,55 @@ def create_app(
             raise AppError("This generation is no longer active.", 404)
         job.stop()
         return {"status": "cancelling"}
+
+    @app.post("/api/generations/{generation_id}/say", status_code=202)
+    async def say(generation_id: UUID, words: Said):
+        """A message for Core while it works."""
+        job = harness.job
+        if job is None or job.assistant.id != str(generation_id) or not job.hears or job.cancel_requested:
+            raise AppError("Core has just finished. Send it as a new message.", 409)
+        if len(job.said) >= 8:
+            raise AppError("Core has not read your last messages yet.", 429)
+        job.said.append(words.content.strip())
+        return {"accepted": True}
+
+    def core_folder(conversation_id) -> Path:
+        chat = store.conversation(str(conversation_id))
+        if chat.kind != "core" or not chat.folder:
+            raise AppError("This chat has no folder.", 404)
+        return core_tools.working_folder(chat.folder)
+
+    @app.get("/api/conversations/{conversation_id}/programs")
+    async def programs(conversation_id: UUID):
+        found = harness.programs.chats.get(str(conversation_id))
+        return found.listed(core_tools.without_keys) if found else []
+
+    @app.post("/api/conversations/{conversation_id}/programs/{number}/stop")
+    async def stop_program(conversation_id: UUID, number: int):
+        await harness.programs.get(str(conversation_id), number).stop()
+        return harness.programs.of(str(conversation_id)).listed(core_tools.without_keys)
+
+    @app.get("/api/conversations/{conversation_id}/git")
+    async def git_state(conversation_id: UUID):
+        folder = core_folder(conversation_id)
+        found = await core_git.later(core_git.status, folder)
+        return found | {"branches": await core_git.later(core_git.branches, folder) if found["repository"] else []}
+
+    @app.post("/api/conversations/{conversation_id}/git/diff")
+    async def git_diff(conversation_id: UUID, wanted: GitFile):
+        return await core_git.later(core_git.difference, core_folder(conversation_id), wanted.path)
+
+    @app.post("/api/conversations/{conversation_id}/git/commit")
+    async def git_commit(conversation_id: UUID, wanted: GitCommit):
+        editable()
+        return await core_git.later(core_git.commit, core_folder(conversation_id), wanted.message, wanted.paths)
+
+    @app.post("/api/conversations/{conversation_id}/git/switch")
+    async def git_switch(conversation_id: UUID, wanted: GitBranch):
+        editable()
+        folder = core_folder(conversation_id)
+        found = await core_git.later(core_git.switch, folder, wanted.name, wanted.new)
+        return found | {"branches": await core_git.later(core_git.branches, folder)}
 
     static = ROOT / "frontend/dist"
     if (static / "index.html").is_file():

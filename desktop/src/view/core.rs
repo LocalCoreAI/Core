@@ -61,7 +61,7 @@ fn inset<'a>(body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(body).padding(iced::Padding::ZERO.left(INSET)).width(Fill).into()
 }
 
-fn lines<'a>(body: &'a [(char, String)], skin: Skin) -> Element<'a, Message> {
+pub fn lines<'a>(body: &'a [(char, String)], skin: Skin) -> Element<'a, Message> {
     let mut sheet = column![].width(Fill);
     for (mark, line) in body.iter().take(400) {
         let (ink, back) = match mark {
@@ -86,7 +86,7 @@ fn lines<'a>(body: &'a [(char, String)], skin: Skin) -> Element<'a, Message> {
     sheet.into()
 }
 
-fn sheet<'a>(body: impl Into<Element<'a, Message>>, height: f32, skin: Skin) -> Element<'a, Message> {
+pub fn sheet<'a>(body: impl Into<Element<'a, Message>>, height: f32, skin: Skin) -> Element<'a, Message> {
     container(scrollable(container(body).width(Fill).padding([8, 0])).width(Fill))
         .max_height(height)
         .width(Fill)
@@ -264,6 +264,15 @@ fn said<'a>(words: &'a str, skin: Skin) -> Element<'a, Message> {
         .into()
 }
 
+/// What the user added in the middle of the work, where it was said.
+fn heard<'a>(words: &'a str, skin: Skin) -> Element<'a, Message> {
+    let bubble = container(text(words).size(16).line_height(text::LineHeight::Relative(1.5)).wrapping(text::Wrapping::WordOrGlyph).color(skin.ink))
+        .max_width(550)
+        .padding([10, 17])
+        .style(move |_| flat(skin.surface, 21.));
+    container(bubble).align_right(Fill).padding([8, 0]).into()
+}
+
 fn timeline<'a>(app: &'a CoreApp, turn: &'a Turn, work: &'a Work, skin: Skin) -> iced::widget::Column<'a, Message> {
     let mut list = column![].spacing(6).width(Fill);
     // A very long job shows its newest steps. The rest stays in the log.
@@ -274,6 +283,7 @@ fn timeline<'a>(app: &'a CoreApp, turn: &'a Turn, work: &'a Work, skin: Skin) ->
     for line in &work.lines[start..] {
         list = list.push(match line {
             Line::Note(note) => said(note, skin),
+            Line::Heard(words) => heard(words, skin),
             Line::Step(step) => step_line(app, turn.id, step, skin),
             Line::Group(group) => group_line(app, turn.id, group, skin),
         });
@@ -467,8 +477,8 @@ fn status<'a>(app: &'a CoreApp, turn: &'a Turn, work: &'a Work, skin: Skin) -> E
     let now = match work.lines.last() {
         Some(Line::Step(step)) if step.state == State::Waiting => "Waiting for your answer below",
         Some(Line::Step(step)) if step.state == State::Running => "Working",
-        _ if turn.work.as_ref().is_some_and(|w| w.stage == "checking") => "Reading the work a second time",
-        _ if turn.work.as_ref().is_some_and(|w| w.stage == "fixing") => "Testing what the second reading found",
+        _ if turn.work.as_ref().is_some_and(|w| w.stage == "checking") => "Checking the work against your request",
+        _ if turn.work.as_ref().is_some_and(|w| w.stage == "fixing") => "Settling what the check found",
         _ if !turn.content.is_empty() => "Writing",
         _ if turn.reasoning.is_empty() && work.lines.is_empty() => "Reading your request",
         _ => "Thinking",
@@ -524,6 +534,9 @@ fn proposal(run: &ToolRun) -> (Option<String>, Vec<(char, String)>) {
 pub fn approval<'a>(app: &'a CoreApp, turn: &'a Turn, run: &'a ToolRun, skin: Skin) -> Option<Element<'a, Message>> {
     let key = run.approval?;
     let (mut title, always) = question(run);
+    if run.name == "run_command" && run.inputs.as_ref().is_some_and(|i| i["background"].as_bool() == Some(true)) {
+        title = "Start this and keep it running?";
+    }
     if run.name == "run_command" && app.access() == Access::Full {
         title = "This command can do lasting damage or reach a private file. Run it?";
     }

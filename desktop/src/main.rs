@@ -24,6 +24,7 @@ mod steps;
 mod studio;
 mod update;
 mod view;
+mod work;
 
 use iced::{Font, Size, window};
 

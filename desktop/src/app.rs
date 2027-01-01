@@ -360,6 +360,7 @@ pub struct CoreApp {
     pub desk: crate::cloud::Desk,
     pub extras: crate::extras::Extras,
     pub studio: crate::studio::Studio,
+    pub desk_work: crate::work::State,
     pub composer: text_editor::Content,
     pub verification_tests: text_editor::Content,
     pub tool_catalog: Vec<AvailableTool>,
@@ -521,6 +522,7 @@ pub enum Message {
     Cloud(crate::cloud::Act),
     Extras(crate::extras::Act),
     Studio(crate::studio::Act),
+    Work(crate::work::Act),
     UseServer(String, String),
     EditEndpoint,
     ToggleAdapter,
@@ -837,6 +839,7 @@ impl CoreApp {
             desk: Default::default(),
             extras: Default::default(),
             studio: Default::default(),
+            desk_work: Default::default(),
             composer: text_editor::Content::with_text(
                 preferences
                     .prompts
@@ -953,6 +956,12 @@ impl CoreApp {
             {
                 iced::time::every(Duration::from_millis(if self.busy() { 60 } else { 150 }))
                     .map(Message::Frame)
+            } else {
+                Subscription::none()
+            },
+            // A program can start in the middle of a reply, and end by itself at any time.
+            if self.in_core() && self.selected.is_some() && (self.desk_work.running() > 0 || self.busy_here()) {
+                iced::time::every(Duration::from_secs(3)).map(|_| Message::Work(crate::work::Act::Poll))
             } else {
                 Subscription::none()
             },
@@ -1367,6 +1376,11 @@ impl CoreApp {
     }
 
     /// The chat that is being answered.
+    /// The reply that is being written.
+    pub fn running_reply(&self) -> Option<Uuid> {
+        self.active.as_ref().and_then(|job| job.id)
+    }
+
     pub fn working_chat(&self) -> Option<Uuid> {
         self.active.as_ref().and_then(|job| job.chat)
     }
@@ -1847,6 +1861,7 @@ impl CoreApp {
         self.editing_memory = None;
         self.project_form = false;
         self.source_panel = false;
+        self.clear_work();
         self.greeting = greeting(self.greeting.0);
         self.selected = id;
         let draft = self
@@ -3192,6 +3207,7 @@ impl CoreApp {
             Message::Cloud(act) => return self.cloud_step(act),
             Message::Extras(act) => return self.extras_step(act),
             Message::Studio(act) => return self.studio_step(act),
+            Message::Work(act) => return self.work_act(act),
             Message::UseServer(kind, url)
                 if !self.busy() && !self.switching() && !self.saving =>
             {
@@ -3385,7 +3401,7 @@ impl CoreApp {
                         } else {
                             Task::batch([bottom(), focus_box()])
                         };
-                        return Task::batch([load, focus]);
+                        return Task::batch([load, focus, self.look_at_work()]);
                     }
                     Err(error) => self.error = Some(error),
                 }
@@ -3513,6 +3529,7 @@ impl CoreApp {
                 }
             }
             Message::FocusComposer => return focus_box(),
+            Message::Send if self.may_add() => return self.add_words(),
             Message::Send if self.busy() && self.has_message() => {
                 self.flash(if self.away() { "Core is still replying in another chat. Your message is kept here." } else { "Core is still replying. Your message is kept here." })
             }
@@ -3893,6 +3910,7 @@ impl CoreApp {
                 self.trial_detail = None;
             }
 
+            Message::Escape if self.desk_work.page && self.in_core() => self.desk_work.page = false,
             Message::Escape if self.source_panel => {
                 self.source_panel = false;
             }
@@ -4655,7 +4673,7 @@ impl CoreApp {
                         // The reader is in another chat. Nothing there moves.
                         return Task::batch([task, later]);
                     }
-                    return Task::batch([task, later, self.follow(), focus_box()]);
+                    return Task::batch([task, later, self.follow(), focus_box(), self.look_at_work()]);
                 }
             }
             Err(error) => self.abort_stream(Some(error)),
@@ -4915,6 +4933,9 @@ mod tests {
             ("privacy", 1100, 1600, 1.),
             ("core-settings-light", 1200, 1000, 1.),
             ("core-context", 1100, 760, 1.),
+            ("core-run-said", 1190, 1000, 1.),
+            ("core-changes", 1190, 860, 1.),
+            ("core-changes-light", 1000, 760, 1.),
             ("core-settings", 1200, 1000, 1.),
         ] {
             // CORE_SCENES=skim,home draws only scenes that start with one of these.
@@ -6082,14 +6103,14 @@ size: 0,
             runs.push(ok("run_command", 400, serde_json::json!({"command":"@'\nfrom shop.cart import total\nprint(total([], 0.1))\n'@ | python -","folder":folder}), serde_json::json!({"exit_code":0,"output":"0.0"})));
         }
         let mut turn = serde_json::json!({"id":Uuid::from_u128(2),"role":"assistant","status":"running","content":"","reasoning":"x",
-            "updates":[{"text":"I’ll look at how totals are calculated first.","tools":1},{"text":"The discount leaves out shipping. A test shows it, so I’m fixing that line.","tools":5}],
+            "updates":[{"text":"I’ll look at how totals are calculated first.","tools":1},{"text":"Only orders above 50 € have this problem.","tools":3,"user":scene.starts_with("core-run-said")},{"text":"The discount leaves out shipping. A test shows it, so I’m fixing that line.","tools":5}],
             "metrics":{"core_context_tokens":{"value":11840,"source":"estimate"},"core_context_budget":{"value":22937,"source":"app"},"total_ms":{"value":74000,"source":"app"}}});
         match scene {
             "core-check" => {
                 turn["updates"].as_array_mut().unwrap().push(serde_json::json!({"text":"The work is ready. Now a second reading, by someone who only knows your request and the result.","tools":6}));
                 turn["work"] = serde_json::json!({"stage":"checking","verification":"own_tests","tests":{"command":"pytest","passed":3,"failed":0,"ok":true}});
             }
-            "core-run" | "core-run-small" | "core-run-light" | "core-away-light" | "core-away-small" | "away-new" | "away-new-light" | "away-stopped" | "away-stopped-small" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"output\":\"collected 3 items\\n..\"}"})),
+            "core-run" | "core-run-said" | "core-run-small" | "core-run-light" | "core-away-light" | "core-away-small" | "away-new" | "away-new-light" | "away-stopped" | "away-stopped-small" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder},"output":"{\"output\":\"collected 3 items\\n..\"}"})),
             "core-ask" => runs.push(serde_json::json!({"name":"run_command","ok":false,"status":"running","approval":Uuid::nil(),"duration_ms":0,"inputs":{"command":"python -m pytest -q","folder":folder,"seconds":120},"output":""})),
             "core-ask-edit" => runs.push(serde_json::json!({"name":"edit_file","ok":false,"status":"running","approval":Uuid::nil(),"duration_ms":0,"inputs":{"path":file,"old":"def shipping(items):\n    return 5","new":"def shipping(items):\n    return 0 if len(items) > 3 else 5","all":false},"output":""})),
             _ => {
@@ -6112,6 +6133,21 @@ size: 0,
         }
         app.apply_history(serde_json::from_value(serde_json::json!({"id":Uuid::nil(),"title":"Totals are wrong with a discount","kind":"core","folder":folder,"access":"edit","messages":[
             {"id":Uuid::from_u128(1),"role":"user","status":"complete","content":"The total is too high when I use a discount code. Find out why and fix it."}, turn]})).unwrap());
+        if scene == "core-run-said" {
+            app.composer = text_editor::Content::with_text("And keep the old rounding.");
+            app.desk_work.programs = serde_json::from_value(serde_json::json!([{"number":1,"command":"python -m uvicorn shop.main:app --port 8010","running":true,"seconds":83,
+                "output":"INFO:     Started server process\nINFO:     Uvicorn running on http://127.0.0.1:8010\nINFO:     GET /cart 200 OK"}])).unwrap();
+            app.desk_work.open = true;
+        }
+        if scene.starts_with("core-changes") || scene.starts_with("core-done") {
+            let _ = app.work_act(crate::work::Act::Git(Uuid::nil(), Ok(serde_json::from_value(serde_json::json!({"repository":true,"branch":"fix-discount","ahead":2,"branches":["fix-discount","main"],"files":[
+                {"path":"shop/cart.py","state":"changed","added":2,"removed":1},{"path":"shop/old_cart.py","state":"deleted","removed":48},
+                {"path":"tests/test_cart.py","state":"new","added":31},{"path":".env","state":"new","added":3,"private":true}]})).unwrap())));
+            app.desk_work.page = scene.starts_with("core-changes");
+            app.desk_work.words = text_editor::Content::with_text("Apply the discount to shipping too");
+            let _ = app.work_act(crate::work::Act::Shown(Uuid::nil(), Ok(serde_json::from_value(serde_json::json!({"path":"shop/cart.py",
+                "diff":"--- a\n+++ b\n@@ -10,4 +10,5 @@\n def total(items, discount=0):\n-    return subtotal * (1 - discount) + shipping(items)\n+    # Shipping is part of the discount since version 2.\n+    return (subtotal + shipping(items)) * (1 - discount)"})).unwrap())));
+        }
         if scene == "core-open-light" {
             app.core.toggled.insert((Uuid::from_u128(2), 7));
         }

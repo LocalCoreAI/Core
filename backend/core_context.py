@@ -55,6 +55,13 @@ class Facts:
     def ask(self, text: str):
         self.requests = [*self.requests, text][-12:]
 
+    def add_to_request(self, text: str):
+        """Words that came while the work went on belong to the same request, so neither is lost when the context is tidied."""
+        if self.requests:
+            self.requests = [*self.requests[:-1], f"{self.requests[-1]}\n\nAdded while you worked:\n{text}"]
+        else:
+            self.ask(text)
+
     def add(self, run: ToolRun):
         inputs = run.inputs or {}
         value = {}
@@ -66,7 +73,7 @@ class Facts:
             count[0] += int(value.get("added", 0))
             count[1] += int(value.get("removed", 0))
         elif run.name == "run_command" and (run.ok or run.error_code == "unsuccessful_result"):
-            result = "timed out" if value.get("timed_out") else f"exit {value.get('exit_code')}"
+            result = f"program {value['program']} in the background" if value.get("program") is not None else "timed out" if value.get("timed_out") else f"exit {value.get('exit_code')}"
             for file in value.get("files") or []:
                 count = self.changed.setdefault(str(file.get("path")), [0, 0])
                 count[0] += int(file.get("added", 0))
@@ -140,7 +147,10 @@ class Working:
                 known.add(run)
                 working.facts.add(run)
             record = known.text()
-            said = "\n\n".join(filter(None, (message.content, record and "(Recorded by Core)\n" + record)))
+            added = "\n".join(f"- {note.text}" for note in message.updates if note.user)
+            if added and working.facts.requests:
+                working.facts.add_to_request(added)
+            said = "\n\n".join(filter(None, (added and "(The user added while this work went on)\n" + added, message.content, record and "(Recorded by Core)\n" + record)))
             if said:
                 working.items.append(PromptMessage(role="assistant", content=said))
         return working

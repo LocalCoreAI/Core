@@ -330,6 +330,7 @@ class ProgressNote(Contract):
     """A line the model wrote before using tools. `tools` is how many calls came before it."""
     text: str
     tools: int
+    user: bool = False      # the user said this while the work was going on
 
 
 class ToolRun(Contract):
@@ -462,6 +463,27 @@ class NewConversation(Contract):
     kind: Space = "thread"
     folder: Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)] | None = None
     access: Access = "edit"
+
+
+class Said(Contract):
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20_000)]
+
+
+GitPath = Annotated[str, StringConstraints(min_length=1, max_length=1000, pattern=r"^[^\x00]+$")]
+
+
+class GitFile(Contract):
+    path: GitPath
+
+
+class GitCommit(Contract):
+    message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=5000, pattern=r"^[^\x00]+$")]
+    paths: Annotated[list[GitPath], Field(min_length=1, max_length=300)]
+
+
+class GitBranch(Contract):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    new: bool = False
 
 
 class CoreChange(Contract):

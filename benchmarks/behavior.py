@@ -411,14 +411,14 @@ async def one(case: Case, url: str, key: str, settings: dict, without: bool) -> 
 
 
 async def run(args) -> int:
-    from backend.managed import Engine
+    from backend.managed import Engine, home
     if "strata-poly" in subprocess.run(["tasklist"], capture_output=True, text=True, errors="replace").stdout:
         print("Another engine is running. Close Core first.")
         return 3
     out, wanted = Path(args.out), set(args.cases.split(",")) if args.cases else None
     results = {"date": str(TODAY), "settings": args.settings, "root": args.root, "runs": []}
     with tempfile.TemporaryDirectory(prefix="core-behavior-engine-", ignore_cleanup_errors=True) as folder:
-        engine = Engine(args.terminal, args.engine, folder, args.engine_python)
+        engine = Engine(args.terminal or home(), args.engine, folder, args.engine_python)
         try:
             health = await engine.launch()
             results["model"] = health.get("model")
@@ -470,7 +470,7 @@ if __name__ == "__main__":
     runner = commands.add_parser("run")
     runner.add_argument("--root", default=str(HERE.parent))
     runner.add_argument("--engine", required=True)
-    runner.add_argument("--terminal", default=str(Path.home() / "Core/PolyStrata/terminal"))
+    runner.add_argument("--terminal", help="the newest installed PolyStrata if left out")
     runner.add_argument("--engine-python", default=sys.executable, help="a Python with the packages of the engine, such as runtime/python.exe of an installed Core")
     runner.add_argument("--cases")
     runner.add_argument("--quick", action="store_true", help="leave out the runs without the instruction")

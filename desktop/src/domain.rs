@@ -205,6 +205,9 @@ pub struct ProgressNote {
     /// How many tools had run when this was said.
     #[serde(default)]
     pub tools: usize,
+    /// The user said this, not Core.
+    #[serde(default)]
+    pub user: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

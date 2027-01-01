@@ -24,6 +24,16 @@ WORTH = 1536         # MiB more that are worth a new start of about ten seconds
 TIGHT = 384          # MiB free on the whole card. With less, Windows moves parts of the engine to system memory
 SPILLED = 1200       # MiB of the engine that lie in system memory. A few hundred always do. More halves its speed
 REST = 300.          # seconds before the next one
+# The releases that were tested with Core, the newest first: the server and the engine for Radeon RX 9000 cards on Windows. Core only starts these files.
+RELEASES = (
+    ("13fc55b6fe23fc2f9092ba8ebf3a7ac7b3a0f8425c1190ac826c4a3bf64e9162","6d00020a76d3721acf5f9443ef3f15a6693637e2eb1ced5f71849f58d703b80d"),   # 0.2.20-poly.19
+    ("2663953ddb6a8ea186cd79e4fb3c64d9fa4cb09dfe2d79f9cefc00e0c82851d1","7f338ab8fceff2ae838de04e86e24ea81f2c29c936b7b25c83cacd4edf5ca3c2"),   # 0.2.20-poly.18
+)
+
+
+def digest(path):
+    with Path(path).open("rb") as source:
+        return hashlib.file_digest(source,"sha256").hexdigest()
 
 
 def running() -> list[int]:
@@ -101,12 +111,8 @@ class Engine:
             raise RuntimeError("The managed engine already has an owner.")
         entry = self.terminal/"serve/server.py"
         binary = self.terminal/"engine-poly/strata-poly.exe"
-        def digest(path):
-            with path.open("rb") as source:
-                return hashlib.file_digest(source,"sha256").hexdigest()
-        if (await asyncio.to_thread(digest,entry)!="2663953ddb6a8ea186cd79e4fb3c64d9fa4cb09dfe2d79f9cefc00e0c82851d1" or
-            await asyncio.to_thread(digest,binary)!="7f338ab8fceff2ae838de04e86e24ea81f2c29c936b7b25c83cacd4edf5ca3c2"):
-            raise RuntimeError("PolyStrata installation changed.")
+        if (await asyncio.to_thread(digest,entry),await asyncio.to_thread(digest,binary)) not in RELEASES:
+            raise RuntimeError("Core does not know this version of PolyStrata yet. Update Core, or install PolyStrata 0.2.20-poly.19.")
         raw = self.profile.read_bytes()
         profile = json.loads(raw)
         if Path(profile["exe"]).resolve()!=binary or profile.get("before_load") or profile.get("mcp_servers"):
@@ -179,10 +185,19 @@ class Engine:
             self.process = None
 
 
-def home():
-    """Where PolyStrata is kept. The folder had another name before."""
-    places = [Path.home()/name/"PolyStrata/terminal" for name in ("Core", "AI Harness")]
-    return next((place for place in places if place.is_dir()), places[0])
+def home(folder=None):
+    """Where PolyStrata is kept. An update lies in a folder of its own next to the old one, so the newest release that Core knows is taken.
+    The folder around them had another name before."""
+    found = []
+    for place in [(folder or Path.home())/name for name in ("Core", "AI Harness")]:
+        with suppress(OSError):
+            found += sorted(path/"terminal" for path in place.glob("PolyStrata*") if (path/"terminal/serve/server.py").is_file())
+    servers = [server for server, _ in RELEASES]
+    def age(terminal):
+        with suppress(OSError, ValueError):
+            return servers.index(digest(terminal/"serve/server.py"))
+        return len(servers)
+    return min(found, key=age) if found else Path.home()/"Core/PolyStrata/terminal"
 
 
 class Manager:

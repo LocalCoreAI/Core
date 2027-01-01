@@ -9,6 +9,7 @@ use iced::{
     },
 };
 
+mod work;
 mod answer;
 mod assist;
 mod context;
@@ -1458,6 +1459,8 @@ fn main_pane(app: &CoreApp, skin: Skin) -> Element<'_, Message> {
     }
     if app.inspector_open && app.width < INSPECTOR_DOCK_WIDTH {
         body.push(inspector(app, skin)).into()
+    } else if app.in_core() && app.desk_work.page {
+        body.push(work::page(app, skin)).into()
     } else if app.transcript.is_empty() {
         body.push(welcome(app, skin)).into()
     } else {
@@ -2565,7 +2568,9 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             "Describe the video"
         } else {
             if app.in_core() {
-                if show_hint {
+                if app.busy_here() {
+                    "Add something while Core works"
+                } else if show_hint {
                     "Ask for a follow-up"
                 } else {
                     "Describe a task"
@@ -2664,6 +2669,7 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     }
     if app.settings.is_some() && app.in_core() {
         bar = bar.push(core::folder_chip(app, room, skin));
+        bar = bar.push(work::chip(app, room, skin));
         bar = bar.push((room > 470.).then(|| hint(picker(None, app.access().to_string().into(), Pop::Access), app.access().about())));
     } else if !app.projects.is_empty() || app.project.is_some() {
         let name = match &app.project {
@@ -2701,8 +2707,13 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             )
         });
     }
+    let adds = app.may_add();
+    if adds {
+        // Both are needed while Core works and something is typed.
+        bar = bar.push(round("\u{e71a}", "Stop  ·  Esc", Some(Message::Stop)));
+    }
     // Stop belongs to the reply on screen. For another chat it is in the note about that chat.
-    let (glyph, label, message): (Element<Message>, _, _) = if app.busy() && !app.away() {
+    let (glyph, label, message): (Element<Message>, _, _) = if app.busy() && !app.away() && !adds {
         let tint = if app.stopping() {
             skin.muted
         } else {
@@ -2720,12 +2731,14 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
             icon("\u{e74a}", 16.).into(),
             if app.away() {
                 "You can send this when the other reply is done"
+            } else if adds {
+                "Tell Core now  ·  Enter"
             } else if app.edit.is_some() {
                 "Resend  ·  Enter"
             } else {
                 "Send  ·  Enter"
             },
-            (ready && app.may_generate()).then_some(Message::Send),
+            (adds || ready && app.may_generate()).then_some(Message::Send),
         )
     };
     let submit = Press::new(
@@ -2760,6 +2773,8 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
         (notice, skin.ink)
     } else if app.stopping() && !app.away() {
         ("Stopping…", skin.muted)
+    } else if adds {
+        ("Core reads this after its current step and goes on.", skin.muted)
     } else if app.busy() && ready {
         (if app.away() { "You can send this when the reply in the other chat is done." } else { "You can send this when the reply finishes." }, skin.muted)
     } else {
@@ -2776,6 +2791,7 @@ fn composer(app: &CoreApp, skin: Skin, show_hint: bool) -> Element<'_, Message> 
     container(
         column![
             (!app.busy_here() && !app.sidebar_open()).then(|| working_note(app, skin)).flatten(),
+            app.in_core().then(|| work::programs(app, skin)).flatten(),
             app.in_core().then(|| core::plan(app, skin)).flatten(),
             form,
             (app.notice.is_some() || (show_hint && app.height > 610.))

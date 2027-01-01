@@ -27,10 +27,19 @@ def test_crash_log_keeps_places_and_leaves_out_words(tmp_path):
     assert (tmp_path/"crash.log").stat().st_size < 1000
 
 
-def test_polystrata_is_found_under_both_folder_names(tmp_path, monkeypatch):
+def test_the_newest_known_polystrata_is_used(tmp_path, monkeypatch):
     monkeypatch.setattr(managed.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(managed, "RELEASES", tuple((managed.hashlib.sha256(name.encode()).hexdigest(), "x") for name in ("new", "old")))
+
+    def install(folder, text):
+        place = tmp_path/folder/"terminal"
+        (place/"serve").mkdir(parents=True)
+        (place/"serve/server.py").write_text(text)
+        return place
     assert managed.home() == tmp_path/"Core/PolyStrata/terminal"
-    (tmp_path/"AI Harness/PolyStrata/terminal").mkdir(parents=True)
-    assert managed.home() == tmp_path/"AI Harness/PolyStrata/terminal"
-    (tmp_path/"Core/PolyStrata/terminal").mkdir(parents=True)
-    assert managed.home() == tmp_path/"Core/PolyStrata/terminal"
+    old = install("AI Harness/PolyStrata", "old")
+    assert managed.home() == old
+    install("Core/PolyStrata", "something else")
+    assert managed.home() == old
+    assert install("Core/PolyStrata 2", "new") == managed.home()
+

@@ -18,7 +18,7 @@ from . import system as machine
 from .contracts import (
     AnswerCheck, AppError, ContextReport, GenerationEvent, InferenceRound, Metric, PolicyReport, ProgressNote, PromptMessage, ToolRun, WorkReport,
 )
-from . import core_review
+from . import core_review, core_rules
 from .core_context import Working, budget_for, paired, shrink, tokens
 from .core_evidence import Ledger, kind_of
 from .core_tools import CHANGERS, PERMISSION, READERS, Space, remembered, tidy_backups, tools_for, tree, undo, walked, working_folder
@@ -45,6 +45,8 @@ UNSEEN = ("The user sees neither this note nor the reply you just wrote. End wit
 FOLLOW_UP = 10     # model steps to settle what the second reading raised, before Core asks for an end
 # Half of this for "high" led to many more, smaller steps and took longer. The first step, which plans the work, gets twice as much.
 THINKING = {"low": 512, "default": 1024, "high": 2048, "xhigh": 6144}
+# A request with many rules is thought through before the first code, and once more when the work is compared with them.
+PLANNING, COMPARING = 6, 3
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
 
 AUDIT = re.compile(r"\b(?:audit|review|inspect|assess|critique|find (?:the |any |all )?(?:bugs|problems|issues|mistakes)|(?:any|what|which) (?:bugs|problems|issues))\b", re.I)
@@ -69,7 +71,7 @@ How to work:
 - Read the error and fix its cause. After two failed tries, change the approach.
 - For work with three or more steps, send update_plan first. A step is done when a tool showed it. After research, put the facts that the code must respect in its facts, then build and test each one. Prefer official sources.
 - Before a group of tool calls, write one short sentence about what you are doing.
-- Commands are {shell}. They cannot answer prompts, and programs that keep running are stopped at the time limit. Long output is shortened for you, so do not cut it with Select-Object -Last: it hides everything when a command hangs. Output and errors come back separately, so do not redirect them. Quote output in its order.
+- Commands are {shell}. They cannot answer prompts and stop at the time limit. Start a server with background true, and stop it with background_program when nobody needs it. Long output is shortened for you, so do not cut it with Select-Object -Last: it hides everything when a command hangs. Output and errors come back separately, so do not redirect them. Quote output in its order.
 - Ask the user only when the answer changes what you do. Never delete, overwrite or publish anything the user did not ask for. Never stop programs by name: that hits Core and what the user has open.
 - If the user declines a step, do not try the same thing another way. Continue without it or ask.
 - Old tool results may be cleared. Read the file again when you need it.
@@ -220,6 +222,11 @@ async def start(harness, chat, action, settings, provider, config, disconnected)
     if fresh or not working.items:
         listing, known = await asyncio.gather(walked(lambda root, stop: tree(root, 2, stop, 120), folder), asyncio.to_thread(oriented, folder))
         text = f"The working folder at the start (data):\n{share(listing.text, 5000)}\n{known and known + chr(10)}\n{text}"
+    rules = await asyncio.to_thread(core_rules.rules, current.content, folder) if action.mode != "continue" and chat.access != "read" else []
+    if len(rules) >= core_rules.MANY:
+        text += "\n\n" + core_rules.PLANNING.format(count=len(rules))
+    if running := harness.programs.of(chat.id).running():
+        text += "\n\n(Core: still running in the background: " + "; ".join(f"program {program.number}: {program.command[:160]}" for program in running) + ")"
     if JUDGING and AUDIT.search(current.content):
         text += f"\n\n({JUDGING})"
     working.items.append(PromptMessage(role="user", content=text, images=current.images))
@@ -248,9 +255,9 @@ async def start(harness, chat, action, settings, provider, config, disconnected)
     space.backups = data / "core-backups" / assistant.id
     await asyncio.to_thread(tidy_backups, space.backups.parent)
     prepared = Prepared([PromptMessage(role="system", content=system)], context, settings, tuple(offered))
-    job = Job(chat.id, assistant, [*history, assistant.model_copy(deep=True)], asyncio.Queue(), prepared)
+    job = Job(chat.id, assistant, [*history, assistant.model_copy(deep=True)], asyncio.Queue(), prepared, hears=True)
     harness.job = job
-    turn = Turn(harness, job, provider, model, space, working, window, checking=checking)
+    turn = Turn(harness, job, provider, model, space, working, window, checking=checking, rules=rules)
     job.task = asyncio.create_task(turn.run(), name=f"core:{assistant.id}")
     return job
 
@@ -267,7 +274,7 @@ def unfinished(facts) -> str:
 class Turn:
     """One request, from the first look to the final reply."""
 
-    def __init__(self, harness, job, provider, model, space, working, window, *, checking=True):
+    def __init__(self, harness, job, provider, model, space, working, window, *, checking=True, rules=()):
         self.harness, self.job, self.provider, self.model = harness, job, provider, model
         self.space, self.working, self.window = space, working, window
         self.message, self.settings, self.tools = job.assistant, job.prepared.settings, job.prepared.tools
@@ -275,7 +282,7 @@ class Turn:
         self.budget = budget_for(self.settings, window)
         self.started = self.saved = monotonic()
         self.context = ToolContext(self.settings, request=job.visible_messages[-2].content)
-        self.context.state.update(space=space, approve=self.approve, web=WebTurn(), chat=job.conversation_id, message=self.message.id)
+        self.context.state.update(space=space, approve=self.approve, web=WebTurn(), chat=job.conversation_id, message=self.message.id, programs=harness.programs.of(job.conversation_id))
         self.approving = asyncio.Lock()
         self.used = 0
         # What was asked since anything changed. Asking again would give the same result.
@@ -287,6 +294,8 @@ class Turn:
         self.context.state.update(ledger=self.ledger, plan=list(working.facts.plan))
         self.checking = checking and space.access != "read"
         self.review: core_review.Review | None = None
+        self.rules = list(rules) if len(rules) >= core_rules.MANY else []
+        self.compared = False  # the work was held against each of them
         self.reading, self.stage = False, "working"
         self.reminded = self.researched = False
         self.finished = ""     # a reply that only waits for the plan to be brought up to date
@@ -597,6 +606,20 @@ class Turn:
             self.working.items.append(PromptMessage(role="assistant", content=said))
         self.working.items.append(PromptMessage(role="user", content=text))
 
+    def hear(self) -> bool:
+        """What the user said since the last step joins the request."""
+        words, self.job.said = self.job.said, []
+        for text in words:
+            self.message.updates.append(ProgressNote(text=text[:4000], tools=len(self.message.tool_runs), user=True))
+            self.working.facts.add_to_request(text)
+            self.ledger.request += "\n\n" + text
+            self.tell("", f"The user adds while you work:\n{text}\n\nFollow this from now on. Where it differs from the earlier request, it counts. Keep what is done and still fits, and go on working.")
+        if words:
+            self.reminded = False
+            self.emit("progress", updates=[note.model_copy() for note in self.message.updates])
+            self.keep()
+        return bool(words)
+
     def keep(self):
         """The steps so far survive a crash or a power cut, not only a clean stop."""
         if not self.reading:
@@ -624,6 +647,11 @@ class Turn:
             if self.review.points:
                 self.stage, self.reminded, facts.defects, self.standing = "fixing", False, self.review.listed(), draft
                 return core_review.ANSWER.format(points=self.review.points)
+        if self.rules and not self.compared and self.review is None and self.checking and may_run and ledger.code:
+            self.compared, self.reminded, self.stage, self.standing = True, False, "checking", draft
+            self.note("The program is written. Now I compare it with each rule of your request.")
+            self.publish()
+            return core_rules.CHECK.format(rules=core_rules.listed(self.rules))
         self.stage = "working"
         return None
 
@@ -679,14 +707,19 @@ class Turn:
             last = step + 1 == ROUNDS or self.followed > FOLLOW_UP + 6
             if self.followed == FOLLOW_UP + 1:
                 self.followed += 1
-                self.tell("", "That is enough time for the points of the second reading. Take out test code that does not work, run the project's own tests "
+                self.tell("", "That is enough time for this check. Take out test code that does not work, run the project's own tests "
                               "once more, then write the final reply. Name what you could not settle.")
-            extra, self.harder = 2 if self.harder else 1, False
+            self.hear()
+            extra, self.harder = 2 if self.harder or step == 0 else 1, False
+            if self.rules and not self.ledger.code:
+                extra = PLANNING
+            elif self.stage == "checking":
+                extra = COMPARING
             if last:
                 self.tell("", "You have reached the step limit for one request. Reply now without tools: what is done, what is not, and the next step.")
             try:
                 terminal, text, thought, calling = await self.ask(
-                    max(256, thinking // (1 + stalls)) if stalls else thinking * (1 if self.settings.reasoning_budget_tokens else 2 if step == 0 else extra),
+                    max(256, thinking // (1 + stalls)) if stalls else thinking * (1 if self.settings.reasoning_budget_tokens else extra),
                     calls=not last)
             except AppError as error:
                 if trouble >= 2 or not getattr(error, "unseen", False) or error.status not in (502, 503):
@@ -698,6 +731,8 @@ class Turn:
                     self.reset_answer(kept)
                     self.tell("", "Your last tool call was not valid. Send it again with complete JSON arguments.")
                 continue
+            if self.stage == "checking":
+                self.stage = "fixing"
             reason = terminal.finish_reason
             calls = [item for item in terminal.replay if isinstance(item, ToolCall)]
             if calls:
@@ -726,12 +761,13 @@ class Turn:
                     # Only the plan was behind. When that is all the model corrects, the reply it wrote stands and is not written again.
                     draft, self.finished = self.finished, ""
                     if all(call.name == "update_plan" for call in accepted) and all(step.get("status") == "done" for step in self.working.facts.plan):
-                        if not (missing := await self.before_done(draft)):
+                        if not (missing := await self.before_done(draft)) and not self.job.said:
                             self.reset_answer(draft)
                             self.message.finish_reason = "stop"
                             return draft
-                        self.tell("", missing)
-                        self.keep()
+                        if missing:
+                            self.tell("", missing)
+                            self.keep()
                         continue
                 if len(calls) > len(accepted):
                     self.working.items.append(PromptMessage(role="user", content=f"Only the first {CALLS_AT_ONCE} calls of that step ran."))
@@ -774,6 +810,12 @@ class Turn:
                 kept, stalls = "", 0
                 self.keep()
                 continue
+            if self.job.said and not last:
+                # The user said something while the reply was written. The reply becomes a line of the timeline and the work goes on.
+                self.note(kept + text)
+                self.working.items.append(PromptMessage(role="assistant", content=text))
+                kept = ""
+                continue
             self.working.items.append(PromptMessage(role="assistant", content=text))
             self.message.finish_reason = "length" if reason == "length" else "stop"
             return kept + text
@@ -794,9 +836,12 @@ class Turn:
                     # The work was finished before the second reading. Trouble afterwards must not take the reply away.
                     if not self.standing or job.cancel_requested:
                         raise
-                    self.review.trouble = f"The points of the second reading are not settled: {error}"
-                    answer = self.standing + "\n\n**Not settled:** a second reading raised points that Core could not finish. Files may have changed since this reply was written."
+                    if self.review:
+                        self.review.trouble = f"The points of the second reading are not settled: {error}"
+                    answer = self.standing + "\n\n**Not settled:** " + ("a second reading raised points that Core could not finish." if self.review else
+                                                                       "Core could not finish comparing the work with each rule of your request.") + " Files may have changed since this reply was written."
                     message.finish_reason = "stop"
+            job.hears = False
             request = self.working.facts.requests[-1] if self.working.facts.requests else ""
             earlier, shown, found = said_before(job.visible_messages), answer, []
             if included(self.settings, self.window):
@@ -835,6 +880,8 @@ class Turn:
             message.status, message.finish_reason, message.error = "error", "error", "Core stopped after an unexpected error."
         finally:
             try:
+                job.hears = False
+                self.hear()     # Words that came too late for this reply still reach the next one.
                 for run in message.tool_runs:
                     if run.status == "running":
                         failed(run, "cancelled", "Stopped before it finished.")

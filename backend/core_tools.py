@@ -27,6 +27,7 @@ from . import system
 from .contracts import AppError, Contract
 from .core_context import WRITTEN
 from .core_evidence import as_planned, problem_in
+from .core_programs import MOST, Programs
 from .core_files import SHOWN, Touched, Watch, only_reads
 from .tool_registry import Tool, ToolContext, ToolFailure, ToolLimits
 from .web_tools import WEB
@@ -685,6 +686,7 @@ class RunArguments(Contract):
     folder: Annotated[str, Field(max_length=1000, description="Where to run it. The working folder when left out.")] = "."
     seconds: Annotated[int, Field(ge=1, le=COMMAND_LIMIT, description="Time limit")] = COMMAND_SECONDS
     expect: Annotated[list[int], Field(max_length=4, description="Exit codes besides 0 that are correct here")] = []
+    background: Annotated[bool, Field(description="For a program that keeps running, such as a server. It goes on while you work")] = False
 
 
 class CommandFile(Contract):
@@ -704,9 +706,14 @@ class RunResult(Contract):
     expected: bool = False
     files: list[CommandFile] = []
     more_files: int = 0
+    program: int | None = None      # the number of a program in the background
+    running: bool = False
 
 
 def told(value: RunResult) -> str:
+    if value.program is not None:
+        state = f"Program {value.program} runs in the background" if value.running else f"Program {value.program} has ended with exit code {value.exit_code}"
+        return f"{state} ({value.seconds:.0f} s).\n{value.output or 'No new output.'}"
     state = f"Stopped after {value.seconds:.0f} s without finishing" if value.timed_out else f"Exit code {value.exit_code}"
     if value.exit_code and value.expected:
         state += ", as expected"
@@ -819,6 +826,8 @@ def watched(space: Space, command: str):
 async def run_command(args, context):
     space = space_of(context)
     context.state.pop("touched", None)
+    if args.background:
+        return await start_program(args, context)
     watch = await asyncio.to_thread(watched, space, args.command)
     try:
         result = await run_shell(args, context)
@@ -843,21 +852,66 @@ def unwrapped(text: str) -> str:
     return WRAPPED.sub(r"\1", text.replace("\r\n", "\n")) if "NativeCommandError" in text else text
 
 
-async def run_shell(args, context):
+def shell(args, context):
+    """Starts one command in a shell of its own."""
     if system.WINDOWS:
         start = [shutil.which("powershell.exe") or "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-Command", LAUNCH]
         environment = clean_environment() | {"CC_SCRIPT": PRELUDE + args.command + ENDING}
     else:
         start, environment = [shutil.which("bash") or "/bin/sh", "-c", args.command], clean_environment()
-    # Two streams, each kept in its own order. What is shown while it runs is both as they arrive.
-    started, output, errors, both = monotonic(), Tail(), Tail(), Tail()
-    shown_at = 0.0
-    live = context.state.get("live")
-    process = await asyncio.create_subprocess_exec(
+    return asyncio.create_subprocess_exec(
         *start,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         cwd=str(current(args.folder, space_of(context))), env=environment, creationflags=system.QUIET,
         start_new_session=not system.WINDOWS)
+
+
+# Programs in the background ----------------------------------------------------------------------------------------
+
+def look(program) -> RunResult:
+    ended = not program.running
+    code = None if program.process.returncode is None else ctypes.c_int32(program.process.returncode).value
+    text = squeezed(ESCAPES.sub("", program.news()).replace("\r\n", "\n")).strip()
+    return RunResult(exit_code=code if ended else None, output=without_keys(unwrapped(middle(text))), seconds=program.seconds, expected=not ended or program.stopped or not code,
+                     program=program.number, running=not ended)
+
+
+def middle(text: str) -> str:
+    return text if len(text) <= OUTPUT_HEAD + OUTPUT_TAIL else f"{text[:OUTPUT_HEAD]}\n… {len(text) - OUTPUT_HEAD - OUTPUT_TAIL} characters left out …\n{text[-OUTPUT_TAIL:]}"
+
+
+async def start_program(args, context):
+    programs = context.state.setdefault("programs", Programs())
+    if not programs.room():
+        raise ToolFailure("too_many", f"{MOST} programs already run in the background. Stop one of them first.")
+    return look(await programs.start(lambda: shell(args, context), args.command, args.folder))
+
+
+class ProgramArguments(Contract):
+    number: Annotated[int, Field(ge=1, description="The number of the program")]
+    action: Annotated[Literal["read", "stop"], Field(description="Read its new output, or stop it")] = "read"
+    seconds: Annotated[int, Field(ge=0, le=60, description="How long to wait for new output")] = 5
+
+
+async def use_program(args, context):
+    programs = context.state.get("programs")
+    program = programs.find(args.number) if programs else None
+    if program is None:
+        known = ", ".join(str(number) for number in programs.all) if programs and programs.all else "none"
+        raise ToolFailure("missing", f"There is no program with that number. Known numbers: {known}.")
+    if args.action == "stop":
+        await program.stop()
+    else:
+        await program.news_within(args.seconds)
+    return look(program)
+
+
+async def run_shell(args, context):
+    # Two streams, each kept in its own order. What is shown while it runs is both as they arrive.
+    started, output, errors, both = monotonic(), Tail(), Tail(), Tail()
+    shown_at = 0.0
+    live = context.state.get("live")
+    process = await shell(args, context)
 
     async def listen(stream, kept):
         import codecs
@@ -954,6 +1008,10 @@ RUN = Tool(
     RunArguments, RunResult, run_command, permission=PERMISSION, side_effects=True, activity="Running a command",
     limits=ToolLimits(timeout=COMMAND_LIMIT + 30, argument_bytes=40_000, result_bytes=200_000), feedback=told, resolve=runnable, needs_approval=asks_to_run,
     success=lambda value: value.expected and not value.timed_out)
+PROGRAM = Tool(
+    "background_program", "Background program", "Read the new output of a program that you started in the background, or stop it.",
+    ProgramArguments, RunResult, use_program, permission=PERMISSION, side_effects=True, activity="Looking at a running program",
+    limits=ToolLimits(timeout=75, result_bytes=200_000), feedback=told, success=lambda value: value.expected)
 PLAN = Tool(
     "update_plan", "Plan", "Show the user your plan for work with three or more steps, and note what research found. Send the whole list again when a step changes.",
     PlanArguments, PlanResult, update_plan, permission=PERMISSION, side_effects=True, activity="Planning",
@@ -961,12 +1019,12 @@ PLAN = Tool(
 
 def tools_for(access: str) -> tuple[Tool, ...]:
     """A read-only chat is not even told about the rest."""
-    return tuple(tool for tool in CORE_TOOLS if access != "read" or tool.name not in ("write_file", "edit_file", "run_command"))
+    return tuple(tool for tool in CORE_TOOLS if access != "read" or tool.name not in ("write_file", "edit_file", "run_command", "background_program"))
 
 
 READERS = ("list_files", "find_files", "search_text", "read_file")
 CHANGERS = ("write_file", "edit_file")
-CORE_TOOLS = (LIST, FIND, SEARCH_FILES, READ_FILE, WRITE, EDIT, RUN, PLAN, *WEB)
+CORE_TOOLS = (LIST, FIND, SEARCH_FILES, READ_FILE, WRITE, EDIT, RUN, PROGRAM, PLAN, *WEB)
 
 
 # Undo --------------------------------------------------------------------------------------------------------------
