@@ -1,8 +1,10 @@
 # Release notes
 
-## 0.1.0-alpha.11 · December 30, 2026
+## 0.1.0-alpha.11 · January 1, 2027
 
-Most of what is new here was tested with stand-ins, not with every real service, model or account. Please report what breaks.
+Much of what is new here was tested with stand-ins, not with every real service, model or account. Please report what breaks.
+
+**Not tested for real yet:** pictures and video, connectors, GGUF files, API keys, and a spoken conversation with a real microphone. Pilot's more exact clicks on large screens have not been tried with a model. Nobody has used Core on macOS or Linux by hand.
 
 ### Added
 
@@ -42,7 +44,11 @@ Most of what is new here was tested with stand-ins, not with every real service,
 
 ### Improved
 
-- **Pilot:** it also recognizes common words for delete, buy, pay and send in about fifteen other languages.
+- **Pilot, faster:** it reads only what changed on the screen, and plays simple games without asking the model before each click.
+- **Pilot, more exact:** it gets sharper pictures of large windows, a near miss lands on the button next to it, and it notices a missed click even when an ad moves on the page.
+- **Pilot, better at reading and typing:** it puts loose letters on a page back together, and does not type the same text twice in typing games.
+- **Pilot, listening:** something new you say comes before the old plan. It also recognizes common words for delete, buy, pay and send in about fifteen other languages.
+- **Graphics memory with PolyStrata:** Core starts the engine again between two requests when a lot of memory has come free, when the card stays full, or when Windows has moved part of the model to slow memory. A running task goes on.
 - **llama.cpp:** Core asks it for the exact size of a prompt instead of estimating it, can limit how long a model thinks, and offers the finer sampling settings. Chat names continue the chat, so the next message does not have to be read again.
 
 ## 0.1.0-alpha.10 · December 30, 2026
